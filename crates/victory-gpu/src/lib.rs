@@ -18,6 +18,9 @@
 
 // mac: `VICTORY_AB`, one switch flipped while the game runs; plain std,
 // so its tests run everywhere.
+// Condition variable waits a lost wake cannot hold forever (VICTORY_CV_SLICES; from the
+// VIctory-macOS M1 Max work). Plain std, so its tests run everywhere.
+pub mod cv;
 mod ab;
 #[cfg(windows)]
 mod ambient;

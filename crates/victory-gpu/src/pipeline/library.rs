@@ -143,7 +143,7 @@ impl Names {
     fn hold<'a>(&'a self, name: &'a str) -> Held<'a> {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         while held.as_ref().is_some_and(|h| h.contains(name)) {
-            held = self.released.wait(held).unwrap_or_else(|e| e.into_inner());
+            held = crate::cv::wait(&self.released, held);
         }
         held.get_or_insert_default().insert(name.to_owned());
         Held { names: self, name }

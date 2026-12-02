@@ -248,7 +248,7 @@ pub(crate) fn present(
     {
         let mut pending = PENDING_PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
         while *pending >= 1 {
-            pending = PRESENT_CV.wait(pending).unwrap_or_else(|e| e.into_inner());
+            pending = crate::cv::wait_watched(&PRESENT_CV, pending);
         }
         *pending += 1;
     }
@@ -296,7 +296,7 @@ pub(crate) fn flush_submits() {
     let (lock, cv) = &*pair;
     let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
     while !*done {
-        done = cv.wait(done).unwrap_or_else(|e| e.into_inner());
+        done = crate::cv::wait(cv, done);
     }
 }
 
@@ -610,7 +610,7 @@ fn workers() {
                 let job = {
                     let mut q = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
                     while q.is_empty() {
-                        q = SUBMIT_CV.wait(q).unwrap_or_else(|e| e.into_inner());
+                        q = crate::cv::wait_watched(&SUBMIT_CV, q);
                     }
                     let first = q.pop_front().unwrap();
                     // Coalesce an Uploads job with an immediately-following non-empty Batch,
