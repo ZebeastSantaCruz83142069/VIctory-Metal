@@ -158,7 +158,7 @@ pub fn asked_render_scale(output: Option<(u32, u32)>) -> Option<f32> {
             let s = parse_render_size(&spec, output);
             if s.is_none() {
                 eprintln!(
-                    "VIctory: VICTORY_RENDER_SIZE={spec}: expected <w>x<h> of the output's shape ({}x{}) at 0.5 to 2.0 of it, at most {}x{}",
+                    "VIctory: VICTORY_RENDER_SIZE={spec}: expected <w>x<h> of the output's shape ({}x{}) at 0.2 to 2.0 of it, at most {}x{}",
                     output.0, output.1, MAX_RENDER.0, MAX_RENDER.1
                 );
             }
@@ -169,7 +169,7 @@ pub fn asked_render_scale(output: Option<(u32, u32)>) -> Option<f32> {
             let s = parse_render_scale(&spec).filter(|&s| fits(output, s));
             if s.is_none() {
                 eprintln!(
-                    "VIctory: VICTORY_RENDER_SCALE={spec}: expected 0.5 to 2.0, a render size of at most {}x{} for the output {}x{}",
+                    "VIctory: VICTORY_RENDER_SCALE={spec}: expected 0.2 to 2.0, a render size of at most {}x{} for the output {}x{}",
                     MAX_RENDER.0, MAX_RENDER.1, output.0, output.1
                 );
             }
@@ -185,19 +185,25 @@ fn fits(output: (u32, u32), scale: f32) -> bool {
     w <= MAX_RENDER.0 && h <= MAX_RENDER.1
 }
 
-/// 0.5 to 2.0 (0.5: half the output's width and height; above 1.0 a
-/// render size larger than the output). The title's own clamp is 0.2 to
-/// 1.0; above 1.0 [`OWN_SCALE_CLAMP`] is lifted with it.
+/// The lowest render scale: the title's own clamp (0.2 to 1.0). It was 0.5
+/// until 2 December 2026; a 3840x2160 output, whose interface is laid out
+/// at the size the title draws it (see "Interface size"), needs 0.2667 to
+/// render 1024x576 as an M1 Max does at a 1280x720 output and 0.8.
+pub const MIN_SCALE: f32 = 0.2;
+
+/// [`MIN_SCALE`] to 2.0 (0.5: half the output's width and height; above
+/// 1.0 a render size larger than the output). Above 1.0
+/// [`OWN_SCALE_CLAMP`] is lifted with the title's own clamp.
 pub fn parse_render_scale(spec: &str) -> Option<f32> {
     spec.trim()
         .parse::<f32>()
         .ok()
-        .filter(|s| (0.5..=2.0).contains(s))
+        .filter(|s| (MIN_SCALE..=2.0).contains(s))
 }
 
 /// `<w>x<h>` for `output`: the scale whose [`render_size`] is exactly that
 /// (the title has one scale for both sides, so the size must have the
-/// output's shape), 0.5 to 2.0, within [`MAX_RENDER`].
+/// output's shape), [`MIN_SCALE`] to 2.0, within [`MAX_RENDER`].
 pub fn parse_render_size(spec: &str, output: (u32, u32)) -> Option<f32> {
     let (w, h) = spec.trim().split_once(['x', 'X'])?;
     let size: (u32, u32) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
@@ -206,7 +212,7 @@ pub fn parse_render_size(spec: &str, output: (u32, u32)) -> Option<f32> {
     [first, first.next_up()]
         .into_iter()
         .find(|&s| render_size(output, s) == size)
-        .filter(|&s| (0.5..=2.0).contains(&s) && fits(output, s))
+        .filter(|&s| (MIN_SCALE..=2.0).contains(&s) && fits(output, s))
 }
 
 /// `VICTORY_UPSCALER=<kind>`: 6 (the title's own) or 7 (FidelityFX).
@@ -644,14 +650,17 @@ mod tests {
         assert_eq!(parse_render_scale("0.67"), Some(0.67));
         assert_eq!(parse_render_scale("0.5"), Some(0.5));
         assert_eq!(parse_render_scale("1"), Some(1.0));
-        assert_eq!(parse_render_scale("0.4"), None);
+        assert_eq!(parse_render_scale("0.4"), Some(0.4));
+        assert_eq!(parse_render_scale("0.2667"), Some(0.2667));
+        assert_eq!(render_size((3840, 2160), 0.2667), (1024, 576));
+        assert_eq!(parse_render_scale("0.19"), None);
         assert_eq!(parse_render_scale("1.5"), Some(1.5));
         assert_eq!(parse_render_scale("2.5"), None);
     }
 
     /// `VICTORY_RENDER_SIZE`: 2560x1440 for the 1920x1080 output (the
     /// notmytempo comparison), exactly as the title truncates it; sizes of
-    /// another shape, outside 0.5 to 2.0 or past the largest tested one
+    /// another shape, outside [`MIN_SCALE`] to 2.0 or past the largest tested one
     /// are refused.
     #[test]
     fn render_sizes_parse() {
@@ -663,7 +672,8 @@ mod tests {
         assert_eq!(render_size((3840, 2160), own), (2560, 1440));
         assert_eq!(render_size((1920, 1080), 2.0 / 3.0), (1280, 720));
         assert_eq!(parse_render_size("2560x1080", (1920, 1080)), None);
-        assert_eq!(parse_render_size("800x450", (1920, 1080)), None);
+        assert_eq!(render_size((1920, 1080), parse_render_size("800x450", (1920, 1080)).unwrap()), (800, 450));
+        assert_eq!(parse_render_size("320x180", (1920, 1080)), None);
         assert_eq!(parse_render_size("3840x2160", (1280, 720)), None);
         assert_eq!(parse_render_size("2560", (1920, 1080)), None);
         // Every one of the title's sizes for every output it can reach.
@@ -671,7 +681,7 @@ mod tests {
             for want in MODES {
                 let ratio = want.0 as f32 / out.0 as f32;
                 let got = parse_render_size(&format!("{}x{}", want.0, want.1), out);
-                if (0.5..=2.0).contains(&ratio) && want.0 <= MAX_RENDER.0 {
+                if (MIN_SCALE..=2.0).contains(&ratio) && want.0 <= MAX_RENDER.0 {
                     let s = got.unwrap_or_else(|| panic!("{want:?} for {out:?}"));
                     assert_eq!(render_size(out, s), want, "{want:?} for {out:?}");
                 } else {
