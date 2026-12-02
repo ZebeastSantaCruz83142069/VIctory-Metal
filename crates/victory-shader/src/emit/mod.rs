@@ -858,6 +858,17 @@ pub struct Options {
     /// on the midpoint of two f16s (one f16 ulp; `lower::host16` says when).
     /// The shader cache keys on it. Mac.
     pub f16_host: bool,
+    /// f16 additions, subtractions, multiplications and multiply-adds as native
+    /// binary16 arithmetic where the program rounds to nearest even
+    /// (`lower::native16`; `VICTORY_NATIVE_F16=1`): exact where the host's
+    /// binary16 ALU rounds once to nearest even and keeps denormals (an M1
+    /// Max does). The shader cache keys on it. Mac.
+    pub native_f16: bool,
+    /// Shorter exact f16 roundings (`lower::f16_lean`; `VICTORY_F16_LEAN=1`):
+    /// the nearest-even narrowing done by an f32 addition, and the fused
+    /// `v_fma_f16` through a round-to-odd sum. The same bits. The shader cache
+    /// keys on it. Mac.
+    pub f16_lean: bool,
     /// Quad permutations of pixel and mesh programs (DPP `quad_perm`,
     /// `ds_swizzle_b32` within the quad) as one `QuadOp` where the pattern
     /// swaps lanes across X, Y or the diagonal, one `QuadReadLaneAt` where
@@ -1577,6 +1588,8 @@ fn emit_form_with(
             across: options.halves_across,
             wide_loads: options.wide_loads,
             f16_host: options.f16_host,
+            native_f16: options.native_f16,
+            f16_lean: options.f16_lean,
             quad_swap: options.quad_swap,
             bvh_miss: options.bvh_miss,
             descriptor_as_data: options.descriptor_as_data,

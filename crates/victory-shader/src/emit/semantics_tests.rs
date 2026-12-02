@@ -2938,6 +2938,18 @@ fn f16_arithmetic_rounds_once() {
     defect(p, F16_TWICE);
 }
 
+/// With `VICTORY_NATIVE_F16=1` (forced for the whole suite) the fused f16
+/// results the f32 shortcut rounds twice ([`F16_DOUBLE`]: `v_fmac_f16`,
+/// `v_pk_fma_f16`, `v_pk_fmac_f16`) round once, as the console's do: the host
+/// fuses `FMad.f16`. Without the switch this test has nothing to check.
+#[test]
+fn native_f16_rounds_fused_halves_once() {
+    if std::env::var("VICTORY_NATIVE_F16").as_deref() != Ok("1") {
+        return;
+    }
+    defect(sixteen_bit_probes(), F16_DOUBLE);
+}
+
 /// `s_min_*`/`s_max_*` set SCC to whether the first operand was chosen
 /// (RDNA2 ISA). Was a defect: SCC was `result != 0`.
 #[test]

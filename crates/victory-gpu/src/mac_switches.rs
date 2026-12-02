@@ -757,6 +757,38 @@ mod wide_load_tests {
     }
 }
 
+/// Whether f16 results take the shorter exact roundings
+/// (`victory_shader::emit::Options::f16_lean`, `lower::f16_lean` there): only
+/// with `VICTORY_F16_LEAN=1`. The same bits as the default forms.
+pub(crate) fn f16_lean() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_F16_LEAN").ok().as_deref(), false);
+        if on {
+            tracing::info!("VICTORY_F16_LEAN=1: f16 narrowing by an f32 addition, fused f16 multiply-adds through a round-to-odd sum");
+        }
+        on
+    })
+}
+
+/// Whether f16 sums, differences, products and multiply-adds are the host's
+/// binary16 arithmetic (`victory_shader::emit::Options::native_f16`,
+/// `lower::native16` there): only with `VICTORY_NATIVE_F16=1`. Exact where the
+/// host's binary16 ALU rounds once to nearest even and keeps denormals:
+/// measured on an M1 Max (2 December 2026, 1M operand triples biased toward
+/// rounding midpoints: fused multiply-add, product and sum 0 wrong), unlike
+/// the conversion `VICTORY_F16_HOST` relies on, which truncates there too.
+pub(crate) fn native_f16() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_NATIVE_F16").ok().as_deref(), false);
+        if on {
+            tracing::info!("VICTORY_NATIVE_F16=1: f16 sums, products and multiply-adds are the host's binary16 arithmetic");
+        }
+        on
+    })
+}
+
 /// From notmytempo (credit ryriiiigh): whether 16-bit float results are the
 /// host's conversion and the fused `v_fma_f16` an f32 multiply-add before it
 /// (`victory_shader::emit::Options::f16_host`, `lower::host16` there): only

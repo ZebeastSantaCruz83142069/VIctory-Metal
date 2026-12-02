@@ -663,6 +663,8 @@ fn lowered(body: &[u32], mac: Mac) -> lower::Lowered {
 fn mac(f16_host: bool) -> Mac {
     Mac {
         f16_host,
+        native_f16: false,
+        f16_lean: false,
         ..Mac::default()
     }
 }

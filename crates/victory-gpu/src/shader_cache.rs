@@ -423,6 +423,24 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And the shorter exact f16 roundings (`VICTORY_F16_LEAN=1`); off, nothing.
+    let key = if options.f16_lean {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"f16 lean");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And native binary16 arithmetic (`VICTORY_NATIVE_F16=1`); off, nothing.
+    let key = if options.native_f16 {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"native f16");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And typed accesses adding their view's gap (`VICTORY_METAL_TYPED_FOLD=1`);
     // off, nothing.
     let key = if options.typed_gap {
@@ -672,6 +690,8 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         halves_across: crate::mac_switches::across(),
         wide_loads: crate::mac_switches::wide_loads(),
         f16_host: crate::mac_switches::f16_host(),
+        native_f16: crate::mac_switches::native_f16(),
+        f16_lean: crate::mac_switches::f16_lean(),
         typed_gap: crate::mac_switches::typed_gap(),
         quad_swap: crate::mac_switches::quad_swap(),
         bvh_miss: crate::mac_switches::bvh_miss(),

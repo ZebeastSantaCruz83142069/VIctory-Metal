@@ -35,6 +35,8 @@ mod f64_sum;
 mod fast_math;
 mod halves;
 mod host16;
+mod f16_lean;
+mod native16;
 mod known;
 pub(crate) mod lds_order;
 pub(crate) mod lds_rounds;
@@ -3032,6 +3034,9 @@ impl<'a> Lower<'a> {
         if self.f16_host() {
             return self.narrow16_host(f);
         }
+        if self.mode16 == Some(0) && self.f16_lean() {
+            return self.narrow16_rne(f);
+        }
         let rtz = self.mode16 == Some(3);
         let c = self.cur;
         let x = self.as_int(f);
@@ -3110,6 +3115,9 @@ impl<'a> Lower<'a> {
     /// of two finite f16s is exact in f32. TwoSum recovers the error of the
     /// f32 addition so a rounded sum at an f16 midpoint can be resolved.
     fn fma_f16(&mut self, a: V, b: V, addend: V, clamp: bool) -> V {
+        if self.f16_lean() {
+            return self.fma_f16_odd(a, b, addend, clamp);
+        }
         let c = self.cur;
         let m = &mut self.s.m;
         let product = m.bin(c, Bin::Mul, a, b);
@@ -8060,6 +8068,49 @@ impl<'a> Lower<'a> {
             let f = self.fsrc(inst, 0)?;
             return float_result(self, f);
         }
+        let native = self.native16()
+            && v.omod == 0
+            && !v.clamp
+            && matches!(
+                name,
+                "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16" | "v_fma_f16" | "v_fmac_f16"
+            );
+        if native {
+            let half = |l: &mut Self, k: usize| -> Result<V, Why> {
+                let h = l.half_src(inst, k)?;
+                Ok(l.half_with(h, v.abs >> k & 1 != 0, v.neg >> k & 1 != 0))
+            };
+            let (a, b) = (half(self, 0)?, half(self, 1)?);
+            let r = match name {
+                "v_add_f16" => self.s.m.bin(c, Bin::Add, a, b),
+                "v_sub_f16" => self.s.m.bin(c, Bin::Sub, a, b),
+                "v_subrev_f16" => self.s.m.bin(c, Bin::Sub, b, a),
+                "v_mul_f16" => self.s.m.bin(c, Bin::Mul, a, b),
+                _ => {
+                    let acc = if name == "v_fmac_f16" {
+                        // The accumulator is the destination's half that is written.
+                        let Some(Operand::Vector { reg, .. }) = v.dst else {
+                            return Err("an accumulator");
+                        };
+                        let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
+                        let x = if v.opsel >> 3 & 1 != 0 {
+                            let k16 = self.s.m.i32(16);
+                            self.s.m.bin(c, Bin::LShr, x, k16)
+                        } else {
+                            x
+                        };
+                        let m = self.s.m.i32(0xFFFF);
+                        let x = self.s.m.bin(c, Bin::And, x, m);
+                        self.half_of(x)
+                    } else {
+                        half(self, 2)?
+                    };
+                    self.fma_half(a, b, acc)
+                }
+            };
+            let bits = self.bits_of(r);
+            return self.write_half(inst, bits, guard);
+        }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let r = match name {
@@ -8376,6 +8427,35 @@ impl<'a> Lower<'a> {
             return Err("modifiers on a packed integer operation");
         }
         let c = self.cur;
+        if float && !v.clamp && matches!(op, "add_f16" | "mul_f16" | "fma_f16" | "fmac_f16") && self.native16() {
+            let mut halves = Vec::new();
+            for high in [false, true] {
+                let mut xs = Vec::new();
+                for k in 0..n {
+                    let h = if op == "fmac_f16" {
+                        self.fmac_half(inst, k, high)?
+                    } else {
+                        self.packed_src(inst, k, high, true)?
+                    };
+                    let neg = if high { v.neg_hi } else { v.neg };
+                    xs.push(self.half_with(h, false, neg >> k & 1 != 0));
+                }
+                let r = match op {
+                    "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
+                    "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
+                    _ => self.fma_half(xs[0], xs[1], xs[2]),
+                };
+                halves.push(self.bits_of(r));
+            }
+            let k16 = self.s.m.i32(16);
+            let hi = self.s.m.bin(c, Bin::Shl, halves[1], k16);
+            let r = self.s.m.bin(c, Bin::Or, halves[0], hi);
+            let Some(Operand::Vector { reg, .. }) = v.dst else {
+                return Err("a packed result outside a VGPR");
+            };
+            self.write(inst, Reg::V(reg), r, guard);
+            return Ok(());
+        }
         let mut halves = Vec::new();
         for high in [false, true] {
             let mut xs = Vec::new();

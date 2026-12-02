@@ -199,6 +199,12 @@ pub(crate) struct Mac {
     /// where the host rounds to nearest even and keeps f16 denormals, but
     /// for a fused multiply-add whose f32 sum lands on an f16 midpoint.
     pub f16_host: bool,
+    /// Native binary16 arithmetic ([`super::native16`],
+    /// `emit::Options::native_f16`).
+    pub native_f16: bool,
+    /// Shorter exact f16 roundings ([`super::f16_lean`],
+    /// `emit::Options::f16_lean`).
+    pub f16_lean: bool,
     /// Quad permutations that are a swap, a broadcast or the identity as
     /// one quad operation or none ([`super::quad_swap`],
     /// `emit::Options::quad_swap`; from notmytempo). Exact.
