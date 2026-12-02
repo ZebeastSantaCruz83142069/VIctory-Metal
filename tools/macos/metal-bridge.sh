@@ -976,15 +976,49 @@ static int load_converter(char *err, size_t errlen)
 // Configure the shader converter with bounds checks, loop yield on Apple 9/10,
 // globally coherent views, FP64 emulation, and family workarounds for the
 // highest GPU family supported by the device (up to Apple 10).
+// VICTORY_METAL_MSC_COMPAT=<flags> (hex or decimal): the converter's
+// compatibility flags instead of the family's defaults below; 0 when unset.
+static uint64_t compat_override(void)
+{
+    static uint64_t value = ~0ull;
+    if (value == ~0ull) {
+        const char *raw = getenv("VICTORY_METAL_MSC_COMPAT");
+        value = raw && raw[0] ? strtoull(raw, NULL, 0) : 0;
+    }
+    return value;
+}
+
+// The flags of the first native-backend builds: bounds check 1, positions inf
+// to NaN 2, minimum LOD clamp 4, LOD bias 8 (below Apple 10), position
+// invariance 16, sample NaN to zero 32 (below Apple 10), D3DMetal's 0x80 and
+// 0x100 (below Apple 10), and 0x600.
+static uint64_t first_flags(int family)
+{
+    uint64_t flags = 1 | 2 | 4 | 16 | 0x80 | 0x600;
+    if (family < 1010) flags |= 8 | 32 | 0x100;
+    return flags;
+}
+
+// The flags conversions use. Apple 7 and 8 (M1, M2) leave out 8 | 32 | 0x100
+// (0x697): with them every frame of an M1 Max came out black, the world and
+// the interface's text alike, at 12 fps with the GPU busy (2 December 2026,
+// macOS 26.6.2); without them the picture is right (8.9 fps, Series X). The
+// backend was measured only on Apple 10, where they are off anyway. Flags
+// other than the first builds' join the IR cache key, so a cache made with
+// the old flags is not reused.
+static uint64_t compat_flags(void)
+{
+    if (compat_override()) return compat_override();
+    uint64_t flags = first_flags(gpu_family);
+    if (gpu_family < 1009) flags &= ~(uint64_t)(8 | 32 | 0x100);
+    return flags;
+}
+
 static void configure(IRCompiler *compiler)
 {
     int family = gpu_family;
     int yield = (family == 1009 || family == 1010);
-    // Bounds check 1, positions inf to NaN 2, minimum LOD clamp 4, LOD bias 8
-    // (below Apple 10), position invariance 16, sample NaN to zero 32 (below
-    // Apple 10), D3DMetal's 0x80 and 0x100 (below Apple 10), and 0x600.
-    uint64_t flags = 1 | 2 | 4 | 16 | 0x80 | 0x600;
-    if (family < 1010) flags |= 8 | 32 | 0x100;
+    uint64_t flags = compat_flags();
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);
     if (ir.MinimumFamily) ir.MinimumFamily(compiler, family);
     if (ir.Yield) ir.Yield(compiler, yield, yield ? 3 : 0, yield ? 128 : 0, yield ? 2048 : 0);
@@ -1035,6 +1069,10 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
     CC_SHA256_Init(&ctx);
     uint32_t hdr[3] = {(uint32_t)mode, (uint32_t)dual, (uint32_t)gpu_family};
     CC_SHA256_Update(&ctx, hdr, sizeof(hdr));
+    // Only flags other than the first builds' join the key, so caches made
+    // with those stay valid.
+    uint64_t compat = compat_flags();
+    if (compat != first_flags(gpu_family)) CC_SHA256_Update(&ctx, &compat, sizeof(compat));
     CC_SHA256_Update(&ctx, (const void *)(uintptr_t)dxil, (CC_LONG)len);
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256_Final(digest, &ctx);
