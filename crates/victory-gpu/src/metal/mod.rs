@@ -399,6 +399,19 @@ struct Presenting {
     cpu_ns: u64,
     since: Option<Instant>,
     size: (u64, u64),
+    /// mac: the last present, the longest frame since the last report, and
+    /// each frame's time when `VICTORY_FRAME_TIMES` is set (for p95/p99 over
+    /// a benchmark's frames, which 5 s means hide).
+    last: Option<Instant>,
+    longest_ns: u64,
+    times_ms: Vec<f32>,
+}
+
+/// mac: `VICTORY_FRAME_TIMES=1` adds every frame's time (present to present,
+/// ms) to the frame line.
+fn frame_times_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_FRAME_TIMES").is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off")))
 }
 
 /// How often the frame line is written.
@@ -431,6 +444,13 @@ impl Metal {
         unsafe { self.bridge.call(Call::Present, &mut args) };
         let now = Instant::now();
         let since = *p.since.get_or_insert(now);
+        if let Some(last) = p.last.replace(now) {
+            let ns = (now - last).as_nanos() as u64;
+            p.longest_ns = p.longest_ns.max(ns);
+            if frame_times_on() {
+                p.times_ms.push(ns as f32 / 1e6);
+            }
+        }
         p.frames += 1;
         p.cpu_ns += args.cpu_ns;
         if args.ok != 0 {
@@ -446,6 +466,8 @@ impl Metal {
             let (bytes, wraps, ..) = memory::counts();
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
+            let times = std::mem::take(&mut p.times_ms);
+            let times = times.iter().map(|t| format!("{t:.1}")).collect::<Vec<_>>().join(" ");
             tracing::info!(
                 frame,
                 fps = format_args!("{:.2}", frames / seconds),
@@ -453,15 +475,17 @@ impl Metal {
                 gpu_ms = format_args!("{gpu_ms:.1}"),
                 upload_ms = format_args!("{upload_ms:.1}"),
                 present_ms = format_args!("{:.2}", p.cpu_ns as f64 / 1e6 / frames),
+                longest_ms = format_args!("{:.1}", p.longest_ns as f64 / 1e6),
                 drawable = format_args!("{}x{}", p.size.0, p.size.1),
                 wrapped_mib = bytes >> 20,
                 wraps,
                 pipelines = ?crate::pipeline::metal::made(),
                 gpu_errors = self.errors(),
                 completed = self.completed(),
+                times_ms = %times,
                 "metal frame summary"
             );
-            (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
+            (p.frames, p.cpu_ns, p.since, p.longest_ns) = (0, 0, Some(now), 0);
         }
     }
 

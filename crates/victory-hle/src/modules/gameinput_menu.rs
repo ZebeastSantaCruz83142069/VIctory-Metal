@@ -246,12 +246,181 @@ impl State {
     }
 }
 
+/// `world+<seconds>:<key>[:<seconds held>]`: a key held that long after the
+/// world came up, not after input did. The start screens and the loading take
+/// 60 to 200 s on an M1 Max, so a timed walk lands on a start screen in one
+/// run and in the world in the next (a 2 December run walked on the account
+/// picker). The world: `WORLD_FRAMES` frames in a row with more than
+/// `WORLD_DRAWS` draws (start screens and loading draw 3 to 13 a frame, the
+/// world 500 and more); the first of them is when it came up.
+pub(super) const WORLD_DRAWS: u64 = 300;
+pub(super) const WORLD_FRAMES: u64 = 10;
+
+/// One `world+` entry: seconds after the world, key, seconds held. Or a
+/// `world-<every>:<key>` one: a press (`HOLD`) every `every` seconds after
+/// input came up until the world comes up (the start screens' and account
+/// picker's prompts, with no press left over to talk to someone in the
+/// world), as (-every, key, HOLD).
+pub(super) type WorldEntry = (f64, u8, f64);
+
+/// A `world+` or `world-` entry, or None if `entry` is not one or does not
+/// parse.
+pub(super) fn parse_world(entry: &str, key: impl Fn(&str) -> Option<u8>) -> Option<WorldEntry> {
+    if let Some(rest) = entry.trim().strip_prefix("world-") {
+        let (every, name) = rest.split_once(':')?;
+        let every = every.trim().parse::<f64>().ok().filter(|e| e.is_finite() && *e >= 2.0 * HOLD)?;
+        return Some((-every, key(name)?, HOLD));
+    }
+    let mut parts = entry.trim().strip_prefix("world+")?.split(':').map(str::trim);
+    let at = parts.next()?.parse::<f64>().ok().filter(|a| a.is_finite() && *a >= 0.0)?;
+    let vk = key(parts.next()?)?;
+    let held = match parts.next() {
+        Some(s) => s.parse::<f64>().ok().filter(|h| h.is_finite() && *h > 0.0)?,
+        None => HOLD,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((at, vk, held))
+}
+
+/// When the world came up, from the frames.
+#[derive(Debug, Default)]
+pub(super) struct World {
+    frame: u64,
+    /// Frames in a row over `WORLD_DRAWS`, and the first of them (seconds
+    /// after input came up, frame, draws).
+    run: u64,
+    first: Option<(f64, u64, u64)>,
+    /// Seconds after input came up.
+    pub(super) at: Option<f64>,
+}
+
+impl World {
+    /// A look at the frames `now` seconds after input came up: the log line,
+    /// the once the world is found.
+    pub(super) fn step(&mut self, now: f64, s: Sample) -> Option<String> {
+        if self.at.is_some() || s.frames <= self.frame {
+            return None;
+        }
+        if s.draws > WORLD_DRAWS {
+            // One per look at a new frame: frames between two looks (the
+            // first look may come long after the first frame) drew what
+            // nobody saw.
+            self.run += 1;
+            self.first.get_or_insert((now, s.frames, s.draws));
+        } else {
+            (self.run, self.first) = (0, None);
+        }
+        self.frame = s.frames;
+        if self.run < WORLD_FRAMES {
+            return None;
+        }
+        let (at, frame, draws) = self.first?;
+        self.at = Some(at);
+        Some(format!(
+            "VICTORY_KEYS world: the world came up at {at:.1} s after input came up (frame {frame}: {draws} \
+             draws; {WORLD_FRAMES} frames in a row over {WORLD_DRAWS}): world+ entries count from there"
+        ))
+    }
+
+    /// The keys of `entries` down `now` seconds after input came up.
+    pub(super) fn down<'a>(&self, now: f64, entries: &'a [WorldEntry]) -> impl Iterator<Item = u8> + 'a {
+        let since = self.at.map(|at| now - at);
+        entries
+            .iter()
+            .filter(move |&&(at, _, held)| match since {
+                // `world-`: before the world, the first `held` of every period.
+                None => at < 0.0 && now >= -at && now % -at < held,
+                Some(s) => at >= 0.0 && s >= at && s < at + held,
+            })
+            .map(|&(_, vk, _)| vk)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn key(name: &str) -> Option<u8> {
         super::super::virtual_key(name)
+    }
+
+    #[test]
+    fn world_entries_parse() {
+        assert_eq!(parse_world("world+12:W:3", key), Some((12.0, b'W', 3.0)));
+        assert_eq!(parse_world(" world+0.5:Enter ", key), Some((0.5, 0x0D, HOLD)));
+        assert_eq!(parse_world("world-10:Enter", key), Some((-10.0, 0x0D, HOLD)));
+        for bad in [
+            "12:W:3",
+            "world+:W",
+            "world+x:W",
+            "world+1:Space",
+            "world+1:W:0",
+            "world+1:W:2:3",
+            "world+-1:W",
+            "world-0.1:Enter",
+            "world-10",
+            "world-10:Space",
+        ] {
+            assert_eq!(parse_world(bad, key), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn before_the_world_presses_every_period_then_none() {
+        let entries = [(-10.0, 0x0D, HOLD), (2.0, b'W', 1.0)];
+        let mut w = World::default();
+        let down = |w: &World, now| w.down(now, &entries).collect::<Vec<_>>();
+        assert_eq!(down(&w, 5.0), Vec::<u8>::new());
+        assert_eq!(down(&w, 10.05), vec![0x0D]);
+        assert_eq!(down(&w, 10.3), Vec::<u8>::new());
+        assert_eq!(down(&w, 140.1), vec![0x0D]);
+        for f in 1..=10 {
+            w.step(150.0 + f as f64 * 0.1, Sample { frames: f, draws: 900, waiting: 0 });
+        }
+        assert_eq!(w.at, Some(150.1));
+        // In the world: no more presses, the world+ entries instead.
+        assert_eq!(down(&w, 160.05), Vec::<u8>::new());
+        assert_eq!(down(&w, 152.5), vec![b'W']);
+    }
+
+    #[test]
+    fn world_comes_up_after_frames_in_a_row() {
+        let mut w = World::default();
+        let s = |frames, draws| Sample { frames, draws, waiting: 0 };
+        // Start screens, then a loading frame over the line once, then the world.
+        assert_eq!(w.step(10.0, s(100, 12)), None);
+        assert_eq!(w.step(20.0, s(101, 900)), None);
+        assert_eq!(w.step(20.1, s(102, 11)), None);
+        for (i, f) in (200..209).enumerate() {
+            assert_eq!(w.step(60.0 + i as f64, s(f, 2000)), None);
+        }
+        // Asked again without a new frame: nothing new.
+        assert_eq!(w.step(68.5, s(208, 2000)), None);
+        let line = w.step(69.0, s(209, 2100)).unwrap();
+        assert!(line.contains("came up at 60.0 s") && line.contains("frame 200: 2000 draws"), "{line}");
+        assert_eq!(w.at, Some(60.0));
+        assert_eq!(w.step(70.0, s(210, 2000)), None);
+        let entries = [(5.0, b'W', 3.0), (7.0, b'L', 1.0)];
+        assert_eq!(w.down(64.9, &entries).collect::<Vec<_>>(), Vec::<u8>::new());
+        assert_eq!(w.down(65.0, &entries).collect::<Vec<_>>(), vec![b'W']);
+        assert_eq!(w.down(67.5, &entries).collect::<Vec<_>>(), vec![b'W', b'L']);
+        assert_eq!(w.down(68.0, &entries).collect::<Vec<_>>(), Vec::<u8>::new());
+        // Before the world nothing is down.
+        assert_eq!(World::default().down(100.0, &entries).count(), 0);
+    }
+
+    #[test]
+    fn world_first_look_late_counts_one_frame() {
+        let mut w = World::default();
+        let s = |frames| Sample { frames, draws: 1500, waiting: 0 };
+        assert_eq!(w.step(90.0, s(4000)), None);
+        for f in 4001..4009 {
+            assert_eq!(w.step(90.0 + (f - 4000) as f64 * 0.1, s(f)), None);
+        }
+        assert!(w.step(91.0, s(4009)).is_some());
+        assert_eq!(w.at, Some(90.0));
     }
 
     fn menu() -> Menu {

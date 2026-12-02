@@ -49,6 +49,48 @@ fn virtual_key(name: &str) -> Option<u8> {
     })
 }
 
+/// macOS port: adds the `world+` entries of `VICTORY_KEYS` that are down
+/// `now` after input came up (`menu::World`), and logs when the world came up
+/// whenever `VICTORY_KEYS` is set, so a benchmark can start its measured
+/// interval there.
+#[cfg(windows)]
+fn world_keys(now: Duration, down: &mut Vec<u8>) {
+    type Script = (Vec<menu::WorldEntry>, bool, Mutex<menu::World>);
+    static WORLD: LazyLock<Script> = LazyLock::new(|| {
+        let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
+        let entries = list
+            .split(',')
+            .filter(|e| e.trim().starts_with("world+") || e.trim().starts_with("world-"))
+            .filter_map(|entry| {
+                let parsed = menu::parse_world(entry, virtual_key);
+                if parsed.is_none() {
+                    tracing::warn!(entry, "VICTORY_KEYS: a world+/world- entry that does not parse; left out");
+                }
+                parsed
+            })
+            .collect();
+        (entries, !list.trim().is_empty(), Mutex::new(menu::World::default()))
+    });
+    let (entries, on, world) = &*WORLD;
+    if !on {
+        return;
+    }
+    let now = now.as_secs_f64();
+    let mut world = lock(world);
+    if world.at.is_none() {
+        let (frames, draws) = victory_gpu::queue::last_presented();
+        let sample = menu::Sample { frames, draws, waiting: 0 };
+        if let Some(line) = world.step(now, sample) {
+            tracing::info!("{line}");
+        }
+    }
+    for vk in world.down(now, entries) {
+        if !down.contains(&vk) {
+            down.push(vk);
+        }
+    }
+}
+
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
 pub const DEVICE_NOT_FOUND: HRESULT = 0x838A_0002_u32 as i32;
@@ -1466,6 +1508,7 @@ mod host {
             .filter(|&&(at, _, held)| (at..at + held).contains(&now))
             .map(|&(_, vk, _)| vk)
             .collect();
+        super::world_keys(now, &mut down);
         let mut menus = lock(menus);
         if !menus.is_empty() {
             let (frames, draws) = victory_gpu::queue::last_presented();
