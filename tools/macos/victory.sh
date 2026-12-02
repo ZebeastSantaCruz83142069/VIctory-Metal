@@ -81,8 +81,11 @@ fi
 export WINEPREFIX="${WINEPREFIX:-$ROOT/target/wineprefix-play}"
 export WINEDEBUG="${WINEDEBUG:--all}"
 export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
-# Rosetta tells the game about AVX and AVX2, which it may check for.
-export ROSETTA_ADVERTISE_AVX=1
+# Rosetta tells the game about AVX and AVX2, which it may check for, from macOS 27 on (or with
+# ROSETTA_ADVERTISE_AVX set). On macOS 26 Rosetta aborts the title ("unexpectedly need to EmulateForward on a
+# synchronous exception", VEX-coded instruction bytes) when an AVX instruction touches a fault-tracked page
+# (VICTORY_FAULT_TRACKING); measured on an M1 Max, macOS 26.6.2. Without it the game runs.
+[ "$(sw_vers -productVersion 2>/dev/null | cut -d. -f1)" -ge 27 ] 2>/dev/null && export ROSETTA_ADVERTISE_AVX="${ROSETTA_ADVERTISE_AVX:-1}"
 # VICTORY_METAL=1: the native Metal bridge (docs/metal/). Builds the Mac-side
 # dylib and injects it into Wine's process; victory.exe connects to it through
 # the file VICTORY_METAL_BOX names.

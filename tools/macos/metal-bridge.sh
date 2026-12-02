@@ -85,14 +85,22 @@ static void init_cache(void)
     if (getenv("VICTORY_METAL_NO_CACHE")) return;
     const char *raw = getenv("VICTORY_METAL_CACHE");
     if (!raw || !raw[0]) raw = getenv("VICTORY_CACHE_DIR");
-    if (!raw || !raw[0]) return;
     // Convert Wine Z:\... paths to POSIX /...
     char buf[1024];
     size_t i = 0, o = 0;
-    if ((raw[0] == 'Z' || raw[0] == 'z') && raw[1] == ':') i = 2;
-    for (; raw[i] && o + 1 < sizeof(buf); i++) buf[o++] = raw[i] == '\\' ? '/' : raw[i];
+    if (raw && (raw[0] == 'Z' || raw[0] == 'z') && raw[1] == ':') i = 2;
+    for (; raw && raw[i] && o + 1 < sizeof(buf); i++) buf[o++] = raw[i] == '\\' ? '/' : raw[i];
     buf[o] = 0;
-    if (buf[0] != '/') return;
+    // Neither names a Mac folder (unset, or a Windows path such as the default
+    // %LOCALAPPDATA%\victory\cache that victory.exe uses): keep the cache in
+    // ~/Library/Caches/victory-metal rather than none. Without it every start
+    // converted and compiled every pipeline again, and pipelines first seen in
+    // the world compiled cold mid-frame (hitches).
+    if (buf[0] != '/') {
+        const char *home = getenv("HOME");
+        if (!home || home[0] != '/') return;
+        snprintf(buf, sizeof(buf), "%s/Library/Caches/victory-metal", home);
+    }
     NSString *base = [NSString stringWithUTF8String:buf];
     NSString *tag = [NSString stringWithFormat:@"metal-cache-v1-f%d", gpu_family];
     NSString *root = [base stringByAppendingPathComponent:tag];
