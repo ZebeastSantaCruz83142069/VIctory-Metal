@@ -2397,6 +2397,23 @@ static struct {
     // pipeline, each dispatch's encoder overhead included.
     struct { u64 pipe, enc, calls; double ms; } bp[1024];
 } gt;
+// With VICTORY_METAL_GPU_TIMES: per compute pipeline, back-to-back dispatch pairs (the same pipeline twice with only
+// barriers or nothing between) with and without a title barrier between them. A pipeline whose pairs have none may
+// run concurrently under D3D12's rules (VICTORY_METAL_CONCURRENT_PIPES); printed with the 5 s report.
+static struct { u64 pipe, with_bar, without; } gt_pairs[256];
+static void gt_pair(u64 pipe, int barrier)
+{
+    os_unfair_lock_lock(&gt_lock);
+    u64 h = (pipe >> 4) * 0x9E3779B97F4A7C15ull;
+    for (int j = 0; j < 256; j++) {
+        int slot = (int)((h >> 56) + (u64)j) & 255;
+        if (gt_pairs[slot].pipe && gt_pairs[slot].pipe != pipe) continue;
+        gt_pairs[slot].pipe = pipe;
+        if (barrier) gt_pairs[slot].with_bar++; else gt_pairs[slot].without++;
+        break;
+    }
+    os_unfair_lock_unlock(&gt_lock);
+}
 static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n)
 {
     NSData *data = [sb resolveCounterRange:NSMakeRange(0, 2 * (NSUInteger)n)];
@@ -2468,6 +2485,20 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
             }
             fprintf(stderr, "%s\n", line);
         }
+        if (gt.last_ns) {
+            // The 10 pipelines with the most back-to-back pairs.
+            char line[1400]; int n = snprintf(line, sizeof line, "victory_metal: back-to-back dispatch pairs (5 s, with barrier/without):");
+            for (int r = 0; r < 10; r++) {
+                int best = -1;
+                for (int j = 0; j < 256; j++)
+                    if (gt_pairs[j].pipe && (best < 0 || gt_pairs[j].with_bar + gt_pairs[j].without > gt_pairs[best].with_bar + gt_pairs[best].without)) best = j;
+                if (best < 0 || !(gt_pairs[best].with_bar + gt_pairs[best].without) || n > (int)sizeof line - 60) break;
+                n += snprintf(line + n, sizeof line - n, " %#llx %llu/%llu;", gt_pairs[best].pipe, gt_pairs[best].with_bar, gt_pairs[best].without);
+                gt_pairs[best].with_bar = gt_pairs[best].without = 0;
+            }
+            fprintf(stderr, "%s\n", line);
+        }
+        memset(gt_pairs, 0, sizeof gt_pairs);
         memset(gt.bp, 0, sizeof gt.bp);
         memset(gt.sz, 0, sizeof gt.sz);
         memset(gt.ms, 0, sizeof gt.ms); memset(gt.enc, 0, sizeof gt.enc); memset(gt.calls, 0, sizeof gt.calls);
@@ -2510,6 +2541,7 @@ static NTSTATUS submit(void *p)
         id<MTLBlitCommandEncoder> blit = nil;
         id<MTLRenderCommandEncoder> render = nil;
         u64 cur_cpipe = 0, cur_ch0 = 0, cur_ch1 = 0;
+        u64 pair_last = 0; int pair_bar = 0;  // VICTORY_METAL_GPU_TIMES: the last dispatch's pipeline, a barrier since
         int cur_ctlab = 0, cur_rtlab[4] = {0, 0, 0, 0};
         u64 cur_rpipe = 0, cur_rdstate = ~0ull, cur_rh[4][2] = {{0}};
         u64 cur_raster[7] = {0}, cur_blend[2] = {0}, cur_sref[2] = {0};
@@ -2668,6 +2700,7 @@ static NTSTATUS submit(void *p)
             if (len == 0 || at + len > a->words) { ok = 0; break; }
             const u64 *o = w + at + 1;
             if (kind != K_PASS && kind != K_END_PASS) { if (adj && kind == K_BARRIER) atomic_fetch_add(&bp_bar, 1); adj = 0; }
+            if (kind != K_DISPATCH && kind != K_BARRIER) pair_last = 0;  // other work between: not back to back
             if (gt_cur && gt_cur->kind == 1 && render
                 && (kind == K_DRAW || kind == K_DRAW_INDEXED || kind == K_DRAW_MESH || kind == K_DRAW_GEOMETRY))
                 gt_cur->calls++;
@@ -2806,6 +2839,10 @@ static NTSTATUS submit(void *p)
             case K_DISPATCH:
                 if (len != 12) { ok = 0; break; }
                 atomic_fetch_add(&disp_n, 1);
+                if (gt_sb) {
+                    if (pair_last == o[0]) gt_pair(o[0], pair_bar);
+                    pair_last = o[0]; pair_bar = 0;
+                }
                 want_conc = serial_compute && conc_n && conc_pipe(o[0]);
                 // VICTORY_METAL_CONCURRENT_RUN=<n>: a run of n or more dispatches (with barriers between, which are kept) that
                 // would start a compute encoder goes to a concurrent one; shorter runs stay serial.
@@ -2852,6 +2889,7 @@ static NTSTATUS submit(void *p)
                 if (gt_sb && gt_enabled() == 2) END_COMPUTE
                 break;
             case K_BARRIER:
+                pair_bar = 1;
                 // Inside a compute encoder or a render pass, a memory barrier;
                 // skip redundant barriers with no intervening work (new encoders
                 // already synchronized via `waitForFence:`).
