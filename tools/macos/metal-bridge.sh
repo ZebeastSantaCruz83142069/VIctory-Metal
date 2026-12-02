@@ -2376,9 +2376,10 @@ static int gt_enabled(void)
     static int on = -1;
     if (on < 0) {
         on = 0;
-        if (getenv("VICTORY_METAL_GPU_TIMES") && [device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+        const char *gv = getenv("VICTORY_METAL_GPU_TIMES");
+        if (gv && [device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
             for (id<MTLCounterSet> cs in device.counterSets)
-                if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) { gt_set = cs; on = 1; }
+                if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) { gt_set = cs; on = atoi(gv) == 2 ? 2 : 1; }
         }
         fprintf(stderr, "victory_metal: GPU timestamps per encoder %s\n", on ? "on" : "off (VICTORY_METAL_GPU_TIMES unset or not supported)");
     }
@@ -2387,10 +2388,14 @@ static int gt_enabled(void)
 static os_unfair_lock gt_lock = OS_UNFAIR_LOCK_INIT;
 static struct {
     int clock_set; u64 cpu0, gpu0; double ns_per_tick;
-    double ms[2]; u64 enc[2], calls[2], submits, last_ns;
+    double ms[3]; u64 enc[3], calls[3], submits, last_ns;
     double top_ms[5]; struct gt_rec top[5];
     // Render passes summed per size (the top five hide how many small ones add up).
     struct { uint32_t w, h; u64 passes, draws; double ms; } sz[12];
+    // Compute encoders summed by their first pipeline. With VICTORY_METAL_GPU_TIMES=2 every dispatch
+    // gets an encoder of its own (same order: the fence between encoders), so this is GPU time per
+    // pipeline, each dispatch's encoder overhead included.
+    struct { u64 pipe, enc, calls; double ms; } bp[1024];
 } gt;
 static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n)
 {
@@ -2409,6 +2414,15 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
             double ms = (double)(b - a) * gt.ns_per_tick / 1e6;
             int k = rec[i].kind;
             gt.ms[k] += ms; gt.enc[k]++; gt.calls[k] += rec[i].calls;
+            if (k == 0 && rec[i].pipe) {
+                u64 h = (rec[i].pipe >> 4) * 0x9E3779B97F4A7C15ull;
+                for (int j = 0; j < 1024; j++) {
+                    int slot = (int)((h >> 54) + (u64)j) & 1023;
+                    if (gt.bp[slot].pipe && gt.bp[slot].pipe != rec[i].pipe) continue;
+                    gt.bp[slot].pipe = rec[i].pipe; gt.bp[slot].enc++; gt.bp[slot].calls += rec[i].calls; gt.bp[slot].ms += ms;
+                    break;
+                }
+            }
             if (k == 1) {
                 int b = -1;
                 for (int j = 0; j < 12; j++) if (gt.sz[j].passes && gt.sz[j].w == rec[i].w && gt.sz[j].h == rec[i].h) { b = j; break; }
@@ -2424,12 +2438,13 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
     u64 now = now_ns();
     if (now - gt.last_ns > 5000000000ull) {
         if (gt.last_ns) {
-            fprintf(stderr, "victory_metal: gpu times (5 s, %llu submits): compute %.0f ms in %llu encoders (%llu dispatches), render %.0f ms in %llu passes (%llu draws)\n",
-                    gt.submits, gt.ms[0], gt.enc[0], gt.calls[0], gt.ms[1], gt.enc[1], gt.calls[1]);
+            fprintf(stderr, "victory_metal: gpu times (5 s, %llu submits): compute %.0f ms in %llu encoders (%llu dispatches), render %.0f ms in %llu passes (%llu draws), blit %.0f ms in %llu encoders\n",
+                    gt.submits, gt.ms[0], gt.enc[0], gt.calls[0], gt.ms[1], gt.enc[1], gt.calls[1], gt.ms[2], gt.enc[2]);
             for (int j = 0; j < 5; j++) {
                 const struct gt_rec *r = &gt.top[j];
                 if (gt.top_ms[j] <= 0) continue;
                 if (r->kind == 0) fprintf(stderr, "victory_metal:   %6.2f ms compute, %u dispatches, first %ux%ux%u groups of %ux%ux%u, first pipeline %#llx\n", gt.top_ms[j], r->calls, r->gx, r->gy, r->gz, r->tx, r->ty, r->tz, r->pipe);
+                else if (r->kind == 2) fprintf(stderr, "victory_metal:   %6.2f ms blit\n", gt.top_ms[j]);
                 else fprintf(stderr, "victory_metal:   %6.2f ms render %ux%u, %u draws\n", gt.top_ms[j], r->w, r->h, r->calls);
             }
         }
@@ -2439,6 +2454,21 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                 n += snprintf(line + n, sizeof line - n, " %ux%u %llu passes %llu draws %.0f ms;", gt.sz[j].w, gt.sz[j].h, gt.sz[j].passes, gt.sz[j].draws, gt.sz[j].ms);
             fprintf(stderr, "%s\n", line);
         }
+        if (gt.last_ns) {
+            // The 12 pipelines with the most compute time.
+            char line[1400]; int n = snprintf(line, sizeof line, "victory_metal: compute by pipeline (5 s):");
+            for (int r = 0; r < 12; r++) {
+                int best = -1;
+                for (int j = 0; j < 1024; j++)
+                    if (gt.bp[j].pipe && gt.bp[j].ms >= 0 && (best < 0 || gt.bp[j].ms > gt.bp[best].ms)) best = j;
+                if (best < 0 || n > (int)sizeof line - 80) break;
+                n += snprintf(line + n, sizeof line - n, " %#llx %.0f ms %llu enc %llu disp;", gt.bp[best].pipe, gt.bp[best].ms,
+                              gt.bp[best].enc, gt.bp[best].calls);
+                gt.bp[best].ms = -1;
+            }
+            fprintf(stderr, "%s\n", line);
+        }
+        memset(gt.bp, 0, sizeof gt.bp);
         memset(gt.sz, 0, sizeof gt.sz);
         memset(gt.ms, 0, sizeof gt.ms); memset(gt.enc, 0, sizeof gt.enc); memset(gt.calls, 0, sizeof gt.calls);
         memset(gt.top_ms, 0, sizeof gt.top_ms); gt.submits = 0; gt.last_ns = now;
@@ -2525,7 +2555,17 @@ static NTSTATUS submit(void *p)
             if (enc_status) compute.label = [NSString stringWithFormat:@"compute #%d%s", enc_idx++, compute_conc ? " concurrent" : ""]; \
             [compute waitForFence:fence]; }
 #define BLIT if (!blit) { END_COMPUTE END_RENDER \
-            blit = [commands blitCommandEncoder]; atomic_fetch_add(&enc_blit, 1); \
+            if (gt_sb && gt_n < GT_MAX) { \
+                MTLBlitPassDescriptor *bpd = [MTLBlitPassDescriptor blitPassDescriptor]; \
+                bpd.sampleBufferAttachments[0].sampleBuffer = gt_sb; \
+                bpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2 * gt_n; \
+                bpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 2 * gt_n + 1; \
+                blit = [commands blitCommandEncoderWithDescriptor:bpd]; \
+                gt_cur = &gt_rec[gt_n++]; memset(gt_cur, 0, sizeof *gt_cur); gt_cur->kind = 2; \
+            } else { \
+                blit = [commands blitCommandEncoder]; \
+            } \
+            atomic_fetch_add(&enc_blit, 1); \
             if (enc_status) blit.label = [NSString stringWithFormat:@"blit #%d", enc_idx++]; \
             [blit waitForFence:fence]; }
         // Indirect commands + TLAB arguments: pre-size pooled scratch and TLAB
@@ -2809,6 +2849,7 @@ static NTSTATUS submit(void *p)
                 [compute dispatchThreadgroups:MTLSizeMake(o[5], o[6], o[7])
                         threadsPerThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
                 compute_dirty = 1;
+                if (gt_sb && gt_enabled() == 2) END_COMPUTE
                 break;
             case K_BARRIER:
                 // Inside a compute encoder or a render pass, a memory barrier;
@@ -3210,11 +3251,13 @@ static NTSTATUS submit(void *p)
                 break;
             case K_DOWNLOAD:
                 atomic_fetch_add(&cmd_download, 1);
-                if (len != 14) { ok = 0; break; }
+                // A 14th operand: blit options (1 the depth, 2 the stencil of a depth-stencil texture).
+                if (len != 14 && len != 15) { ok = 0; break; }
                 BLIT
                 [blit copyFromTexture:OBJ(o[0]) sourceSlice:o[2] sourceLevel:o[1] sourceOrigin:MTLOriginMake(o[3], o[4], o[5])
                            sourceSize:MTLSizeMake(o[6], o[7], o[8]) toBuffer:OBJ(o[9]) destinationOffset:o[10]
-               destinationBytesPerRow:o[11] destinationBytesPerImage:o[12]];
+               destinationBytesPerRow:o[11] destinationBytesPerImage:o[12]
+                              options:len == 15 ? (MTLBlitOption)o[13] : MTLBlitOptionNone];
                 break;
             case K_VERTEX_BUFFERS: {
                 if (len < 2 || !render || len != 2 + 4 * o[0]) { ok = 0; break; }

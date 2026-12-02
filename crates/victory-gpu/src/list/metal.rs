@@ -2633,6 +2633,40 @@ impl Recording {
                 if size.contains(&0) {
                     return true;
                 }
+                // The depth of a Depth32Float_Stencil8 texture into a
+                // Depth32Float one (GTA VI copies its 1024x576 scene depth,
+                // R32G8X24 to R32, every frame; it was dropped, 37,888 times in
+                // a 70-minute session on an M1 Max). Metal copies neither
+                // between those formats nor one plane texture to texture, so
+                // through a buffer: the depth read out with
+                // DepthFromDepthStencil, four bytes a texel, then into the
+                // destination. `VICTORY_DEPTH_PLANE_COPY=0` drops it as before.
+                if from.format == format::mtl::DEPTH32_FLOAT_STENCIL8
+                    && to.format == format::mtl::DEPTH32_FLOAT
+                    && depth_plane_copy()
+                    && let Some(buf) = {
+                        let row = u64::from(size[0]) * 4;
+                        let bytes = (row * u64::from(size[1]) * u64::from(size[2])) as usize;
+                        crate::metal::metal().and_then(|m| m.new_buffer(bytes.next_multiple_of(1 << 16)))
+                    }
+                {
+                    let row = u64::from(size[0]) * 4;
+                    let image = row * u64::from(size[1]);
+                    self.end_pass();
+                    self.use_depth_twin(&from, crate::metal::texture::DEPTH, false);
+                    self.use_depth_twin(&to, crate::metal::texture::DEPTH, true);
+                    let s = &mut self.current.stream;
+                    s.barrier();
+                    s.download_plane(from.handle, level, slice, origin, size, buf.handle, 0, row, image, false);
+                    s.barrier();
+                    s.upload(buf.handle, 0, row, image, to.handle, to_level, to_slice, at, size);
+                    s.barrier();
+                    to.gpu_wrote();
+                    self.current.keep.extend([from, to]);
+                    self.current.temp_buffers.push(TempBuffer(buf.handle));
+                    self.note_texback(dst.resource);
+                    return true;
+                }
                 // Formats that differ but hold texels of one size: through a
                 // view of the source in the destination's format.
                 let source = if from.format == to.format {
@@ -2787,6 +2821,13 @@ impl Recording {
         self.current.stream.barrier();
         all
     }
+}
+
+/// `VICTORY_DEPTH_PLANE_COPY=0`: depth-stencil to depth copies are dropped
+/// again, as before 2 December 2026 (on by default).
+fn depth_plane_copy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("VICTORY_DEPTH_PLANE_COPY").is_ok_and(|v| matches!(v.trim(), "0" | "off")))
 }
 
 /// A copy location for the dropped-copy line: for a subresource index, the

@@ -1009,3 +1009,50 @@ fn wrap_opens_write_watch_pages_for_gpu_writes() {
     // SAFETY: ours, no longer used.
     unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
 }
+
+/// GTA VI copies its scene depth (Depth32Float_Stencil8) into a Depth32Float
+/// texture every frame. Metal copies neither between those formats nor one
+/// plane texture to texture, so the list copies through a buffer, the depth
+/// read out with `DepthFromDepthStencil` (`Stream::download_plane`): each
+/// plane reads out, and the depth goes into a depth texture and back.
+#[test]
+fn a_depth_stencil_textures_planes_read_out_and_its_depth_copies_to_a_depth_texture() {
+    let name = "a_depth_stencil_textures_planes_read_out_and_its_depth_copies_to_a_depth_texture";
+    let Some(m) = bridge(name) else { return };
+    use format::mtl::{DEPTH32_FLOAT, DEPTH32_FLOAT_STENCIL8};
+    let (w, h) = (64u32, 32u32);
+    let ds = m
+        .texture(TextureArgs { kind: 2, format: DEPTH32_FLOAT_STENCIL8, width: 64, height: 32, usage: 1 | 4, storage: 2, ..Default::default() })
+        .expect("depth-stencil texture");
+    let d = m
+        .texture(TextureArgs { kind: 2, format: DEPTH32_FLOAT, width: 64, height: 32, usage: 1 | 4, storage: 2, ..Default::default() })
+        .expect("depth texture");
+    let out = Memory::new(1 << 16);
+    out.bytes().fill(0x55);
+    let wrap = m.wrap(out.at, out.len).expect("wrap");
+    let (row, image) = (u64::from(w) * 4, u64::from(w) * 4 * u64::from(h));
+    let mut s = Stream::default();
+    // The bridge's actions: load 1 clears, store 0 stores.
+    let a = stream::Attachment { texture: ds.handle, level: 0, slice: 0, load: 1, store: 0 };
+    s.pass(&[], Some((a, 0.25)), Some((a, 7)), (w, h), 1, 1);
+    s.end_pass();
+    s.barrier();
+    s.download_plane(ds.handle, 0, 0, [0; 3], [w, h, 1], wrap.handle, 0, row, image, false);
+    s.download_plane(ds.handle, 0, 0, [0; 3], [w, h, 1], wrap.handle, 0x8000, u64::from(w), u64::from(w * h), true);
+    s.barrier();
+    s.upload(wrap.handle, 0, row, image, d.handle, 0, 0, [0; 3], [w, h, 1]);
+    s.barrier();
+    s.download(d.handle, 0, 0, [0; 3], [w, h, 1], wrap.handle, 0x4000, row, image);
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    assert_eq!(m.errors(), 0);
+    let words = out.words();
+    let quarter = 0.25f32.to_bits();
+    let n = (w * h) as usize;
+    assert!(words[..n].iter().all(|&x| x == quarter), "depth plane: {:#x}", words[0]);
+    assert!(out.bytes()[0x8000..0x8000 + n].iter().all(|&x| x == 7), "stencil plane: {}", out.bytes()[0x8000]);
+    assert!(words[0x1000..0x1000 + n].iter().all(|&x| x == quarter), "depth texture: {:#x}", words[0x1000]);
+    for handle in [wrap.handle, d.handle, ds.handle] {
+        m.release(handle);
+    }
+}

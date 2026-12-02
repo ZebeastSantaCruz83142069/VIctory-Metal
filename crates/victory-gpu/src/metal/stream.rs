@@ -626,6 +626,34 @@ impl Stream {
         );
     }
 
+    /// [`Stream::download`] of one plane of a depth-stencil texture: its
+    /// depth (`stencil` false, four bytes a texel for Depth32Float_Stencil8)
+    /// or its stencil (one byte), as Metal's blit options
+    /// `DepthFromDepthStencil` (1) and `StencilFromDepthStencil` (2) read
+    /// them. The option rides in a 14th operand.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn download_plane(
+        &mut self,
+        texture: Handle,
+        level: u32,
+        slice: u32,
+        origin: [u32; 3],
+        size: [u32; 3],
+        buffer: Handle,
+        offset: u64,
+        row: u64,
+        image: u64,
+        stencil: bool,
+    ) {
+        let o = origin.map(u64::from);
+        let n = size.map(u64::from);
+        let option = if stencil { 2 } else { 1 };
+        self.push(
+            Kind::Download,
+            &[texture, u64::from(level), u64::from(slice), o[0], o[1], o[2], n[0], n[1], n[2], buffer, offset, row, image, option],
+        );
+    }
+
     /// Commands recorded.
     #[cfg(test)]
     pub(crate) fn commands(&self) -> usize {
