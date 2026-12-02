@@ -1,0 +1,19 @@
+[package]
+name = "geometry-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Mac-native probe (no Wine): converts VIctory's rectangle geometry shader
+# and a vertex shader with Metal Shader Converter's geometry emulation and
+# builds the mesh pipeline. Run: tools/metal/geometry-probe/run.sh <vs.dxbc>...
+[dependencies]
+victory-shader = { path = "../../../crates/victory-shader" }
+victory-metal-host = { path = "../../../crates/victory-metal-host" }
+victory-metal-proto = { path = "../../../crates/victory-metal-proto" }
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-metal = "0.3"
+dispatch2 = "0.3"
+
+[workspace]

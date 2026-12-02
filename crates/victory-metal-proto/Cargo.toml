@@ -1,0 +1,18 @@
+[package]
+name = "victory-metal-proto"
+description = "The command ring between victory.exe (PE, under Wine) and victory-metal-host (the Mac-side Metal dylib in the same process): layout, commands, and the PE-side client."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Memory", "Win32_System_Threading", "Win32_Foundation"] }
+
+[lints]
+workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Memory", "Win32_System_Threading", "Win32_Foundation", "Win32_Security"] }
+windows = { workspace = true, features = ["Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common", "Win32_System_Threading", "Win32_Foundation", "Win32_Security"] }

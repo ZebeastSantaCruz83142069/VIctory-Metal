@@ -1,0 +1,25 @@
+[package]
+name = "victory-metal-host"
+description = "The Mac side of VIctory's native Metal backend: an x86_64 dylib loaded into the Wine process that serves victory-metal-proto's command ring with Metal (macOS only; empty elsewhere)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+victory-metal-proto = { path = "../victory-metal-proto" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+blake3.workspace = true
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-metal = "0.3"
+block2 = "0.6"
+dispatch2 = "0.3"
+
+[lints]
+workspace = true
