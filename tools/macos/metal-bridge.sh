@@ -2306,6 +2306,42 @@ static float as_float(u64 bits)
 // The stages a fence or barrier waits for or covers in a render pass.
 static const MTLRenderStages ALL_RENDER = MTLRenderStageVertex | MTLRenderStageFragment | MTLRenderStageObject | MTLRenderStageMesh;
 
+// VICTORY_METAL_ENCODER_STATUS=1: command buffers ask for each encoder's
+// execution status, encoders are labelled by kind and index and every
+// pipeline change leaves a signpost, so a GPU fault names the encoder that
+// faulted and its last pipelines (handles: VICTORY_METAL_PIPE_NAMES=1 names
+// them by shaders). For finding what an address fault ran; off by default.
+static int enc_status_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("VICTORY_METAL_ENCODER_STATUS");
+        on = e && strcmp(e, "0") != 0;
+        if (on) fprintf(stderr, "victory_metal: encoder execution status on (VICTORY_METAL_ENCODER_STATUS)\n");
+    }
+    return on;
+}
+
+static void report_encoders(NSError *e)
+{
+    NSArray *infos = e.userInfo[MTLCommandBufferEncoderInfoErrorKey];
+    if (!infos.count) return;
+    int states[5] = {0};
+    for (id<MTLCommandBufferEncoderInfo> info in infos) {
+        NSInteger st = info.errorState;
+        if (st >= 0 && st < 5) states[st]++;
+        if (st != MTLCommandEncoderErrorStateFaulted) continue;
+        NSArray<NSString *> *sp = info.debugSignposts;
+        NSUInteger from = sp.count > 4 ? sp.count - 4 : 0;
+        NSMutableString *last = [NSMutableString string];
+        for (NSUInteger i = from; i < sp.count; i++) [last appendFormat:@" %@;", sp[i]];
+        fprintf(stderr, "victory_metal:   FAULTED encoder %s (%lu signposts, last:%s)\n", info.label.UTF8String ?: "?",
+                (unsigned long)sp.count, last.UTF8String);
+    }
+    fprintf(stderr, "victory_metal:   encoders: %lu (unknown %d, completed %d, affected %d, pending %d, faulted %d)\n",
+            (unsigned long)infos.count, states[0], states[1], states[2], states[3], states[4]);
+}
+
 // Report the first few command buffers that caused GPU errors (not the victims
 // of an earlier fault, code 1).
 static void report_error(id<MTLCommandBuffer> done, u64 serial)
@@ -2320,6 +2356,7 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial)
     say_memory("a GPU error");
     fprintf(stderr, "victory_metal: command buffer %llu failed: code %ld, %s\n", serial, (long)e.code,
             e.localizedDescription.UTF8String ?: "?");
+    if (enc_status_on()) report_encoders(e);
 }
 
 // 7: encodes one stream into one command buffer and commits it. `serial`
@@ -2417,7 +2454,17 @@ static NTSTATUS submit(void *p)
         // Encoded and committed under the submit lock, in one piece: fence
         // waits are ordered as encoded (see `present`).
         pthread_mutex_lock(&submit_lock);
-        id<MTLCommandBuffer> commands = [queue commandBufferWithUnretainedReferences];
+        id<MTLCommandBuffer> commands;
+        const int enc_status = enc_status_on();
+        int enc_idx = 0;
+        if (enc_status) {
+            MTLCommandBufferDescriptor *cbd = [MTLCommandBufferDescriptor new];
+            cbd.retainedReferences = NO;
+            cbd.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
+            commands = [queue commandBufferWithDescriptor:cbd];
+        } else {
+            commands = [queue commandBufferWithUnretainedReferences];
+        }
         id<MTLCounterSampleBuffer> gt_sb = nil;
         struct gt_rec gt_rec[GT_MAX];
         int gt_n = 0;
@@ -2475,9 +2522,11 @@ static NTSTATUS submit(void *p)
                 gt_cur = NULL; \
                 compute = [commands computeCommandEncoderWithDispatchType:(serial_compute && !want_conc) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
             } \
+            if (enc_status) compute.label = [NSString stringWithFormat:@"compute #%d%s", enc_idx++, compute_conc ? " concurrent" : ""]; \
             [compute waitForFence:fence]; }
 #define BLIT if (!blit) { END_COMPUTE END_RENDER \
             blit = [commands blitCommandEncoder]; atomic_fetch_add(&enc_blit, 1); \
+            if (enc_status) blit.label = [NSString stringWithFormat:@"blit #%d", enc_idx++]; \
             [blit waitForFence:fence]; }
         // Indirect commands + TLAB arguments: pre-size pooled scratch and TLAB
         // shared buffers in one pass so dispatches/draws use `setBufferOffset:`
@@ -2741,7 +2790,10 @@ static NTSTATUS submit(void *p)
                     gt_cur->gx = (uint32_t)o[5]; gt_cur->gy = (uint32_t)o[6]; gt_cur->gz = (uint32_t)o[7]; gt_cur->pipe = o[0];
                     gt_cur->tx = (uint32_t)o[8]; gt_cur->ty = (uint32_t)o[9]; gt_cur->tz = (uint32_t)o[10];
                 }
-                if (cur_cpipe != o[0]) { [compute setComputePipelineState:OBJ(o[0])]; cur_cpipe = o[0]; }
+                if (cur_cpipe != o[0]) {
+                    [compute setComputePipelineState:OBJ(o[0])]; cur_cpipe = o[0];
+                    if (enc_status) [compute insertDebugSignpost:[NSString stringWithFormat:@"pipe %#llx %llux%llux%llu", o[0], o[5], o[6], o[7]]];
+                }
                 if (o[1] && cur_ch0 != o[1]) { [compute setBuffer:OBJ(o[1]) offset:0 atIndex:0]; cur_ch0 = o[1]; }
                 if (o[2] && cur_ch1 != o[2]) { [compute setBuffer:OBJ(o[2]) offset:0 atIndex:1]; cur_ch1 = o[2]; }
                 if (tlab_ptr && o[4] && tlab_used + o[4] <= tlab_cap) {
@@ -3007,6 +3059,7 @@ static NTSTATUS submit(void *p)
                 }
                 render = [commands renderCommandEncoderWithDescriptor:pass];
                 if (!render) { ok = 0; break; }
+                if (enc_status) render.label = [NSString stringWithFormat:@"render #%d %llux%llu", enc_idx++, o[48], o[49]];
                 RESET_RENDER_CACHE();
                 [render waitForFence:fence beforeStages:ALL_RENDER];
                 pass_w = o[48];
@@ -3019,7 +3072,10 @@ static NTSTATUS submit(void *p)
                 break;
             case K_RENDER_PIPELINE:
                 if (len != 3 || !render) { ok = 0; break; }
-                if (cur_rpipe != o[0]) { [render setRenderPipelineState:OBJ(o[0])]; cur_rpipe = o[0]; }
+                if (cur_rpipe != o[0]) {
+                    [render setRenderPipelineState:OBJ(o[0])]; cur_rpipe = o[0];
+                    if (enc_status) [render insertDebugSignpost:[NSString stringWithFormat:@"pipe %#llx", o[0]]];
+                }
                 if (cur_rdstate != o[1]) { [render setDepthStencilState:o[1] ? OBJ(o[1]) : default_depth]; cur_rdstate = o[1]; }
                 break;
             case K_RASTER:

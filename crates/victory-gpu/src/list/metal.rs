@@ -2789,6 +2789,56 @@ impl Recording {
     }
 }
 
+/// A copy location for the dropped-copy line: for a subresource index, the
+/// level, slice and plane it names and what the texture is (console and
+/// Metal formats, size, mips, layers, levels left out, depth and stencil);
+/// for a footprint, its format, size and pitch.
+fn describe_location(loc: &super::CopyLocation) -> String {
+    let f = &loc.footprint;
+    if loc.kind == 1 {
+        return format!(
+            "footprint format={} {}x{}x{} pitch={} offset={} buffer={}",
+            f.format,
+            f.width,
+            f.height,
+            f.depth,
+            f.row_pitch,
+            f.offset,
+            crate::resource::buffer_bytes(loc.resource).is_some()
+        );
+    }
+    let index = f.offset as u32;
+    let Some((_, desc)) = crate::resource::texture_memory(loc.resource) else {
+        return format!("index={index} not a texture (null or buffer: {})", loc.resource.is_null());
+    };
+    let Some(t) = crate::metal::texture::texture(loc.resource) else {
+        return format!(
+            "index={index} console format={} {}x{}x{} mips={} dim={} flags={:#x}: no Metal texture",
+            desc.format, desc.width, desc.height, desc.depth_or_array_size, desc.mip_levels, desc.dimension, desc.flags
+        );
+    };
+    let (mips, layers) = (t.mips.max(1), if t.kind == 7 { 1 } else { t.depth_or_layers.max(1) });
+    format!(
+        "index={index} (level {} slice {} plane {}) console format={} mtl={} kind={} {}x{}x{} mips={} drop={} \
+         depth={} stencil={} target={} flags={:#x}",
+        index % mips,
+        index / mips % layers,
+        index / mips / layers,
+        desc.format,
+        t.format,
+        t.kind,
+        t.width,
+        t.height,
+        t.depth_or_layers,
+        t.mips,
+        t.drop,
+        crate::metal::format::has_depth(t.format),
+        crate::metal::format::has_stencil(t.format),
+        t.target,
+        desc.flags
+    )
+}
+
 extern "system" fn copy_texture_region(
     this: This,
     dst: *const super::CopyLocation,
@@ -2810,7 +2860,16 @@ extern "system" fn copy_texture_region(
             static DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if n < 16 || n % 1024 == 0 {
-                tracing::warn!(n, dst_kind = dst.kind, src_kind = src.kind, "metal: a texture copy was dropped");
+                tracing::warn!(
+                    n,
+                    dst_kind = dst.kind,
+                    src_kind = src.kind,
+                    dst = %describe_location(dst),
+                    src = %describe_location(src),
+                    at = ?[x, y, z],
+                    source_box = ?b,
+                    "metal: a texture copy was dropped"
+                );
             }
         }
     });

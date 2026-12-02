@@ -315,7 +315,7 @@ impl MetalPipeline {
             };
             let compute_samplers = vec![stage_samplers(Visibility::All)];
             return match m.compute_pipeline(&c) {
-                Ok(p) => Some(count_made(0, MetalPipeline {
+                Ok(p) => Some(count_made(0, shaders, MetalPipeline {
                     compute: true,
                     mesh: false,
                     handle: p.handle,
@@ -388,7 +388,7 @@ impl MetalPipeline {
         };
         let depth = if depth_used { m.depth_state(depth_args).unwrap_or(0) } else { 0 };
         let static_samplers = stages.iter().map(|&(_, v)| stage_samplers(v)).collect();
-        Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
+        Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, shaders, MetalPipeline {
             compute: false,
             mesh: is_mesh,
             handle: pipeline.handle,
@@ -406,8 +406,17 @@ impl MetalPipeline {
 }
 
 /// Counts a pipeline made of kind `kind` (compute, vertex, mesh, geometry).
-fn count_made(kind: usize, p: MetalPipeline) -> MetalPipeline {
+fn count_made(kind: usize, shaders: &[Arc<Shader>], p: MetalPipeline) -> MetalPipeline {
     MADE[kind].fetch_add(1, Ordering::Relaxed);
+    // mac: `VICTORY_METAL_PIPE_NAMES=1` names each pipeline's bridge handle by its shaders, so the bridge's
+    // per-encoder GPU times (`VICTORY_METAL_GPU_TIMES`) and fault reports (`VICTORY_METAL_ENCODER_STATUS`),
+    // which give handles, can be read as shaders.
+    static NAMES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *NAMES.get_or_init(|| std::env::var("VICTORY_METAL_PIPE_NAMES").is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off")))
+    {
+        let names: Vec<String> = shaders.iter().map(|s| format!("{} {}", s.stage, s.hash)).collect();
+        tracing::info!(handle = format_args!("{:#x}", p.handle), kind, shaders = ?names, "metal pipeline named");
+    }
     p
 }
 
