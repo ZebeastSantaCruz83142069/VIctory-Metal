@@ -862,7 +862,8 @@ static void fgt_encode_frames(id<MTLCommandBuffer> cb, FGFlow *flow, id<MTLTextu
         [r endEncoding];
     }
     if (!x) return;
-    if (![fgt_mfx encodePairTo:cb prev:tp curr:tc flow:flow]) {
+    id<MTLBuffer> stats = pair[0] ? fgt_si.stats : pair[1] ? fgt_se.stats : nil;
+    if (!stats || ![fgt_mfx encodePairTo:cb prev:tp curr:tc flow:flow stats:stats]) {
         fgt_problem("mfx-pair", "FGMetalFX encodePairTo returned NO (%s)", what);
         return;
     }
@@ -1416,6 +1417,7 @@ static void fgt_timing(const FGTScene *sc)
     BOOL x = fgt_mfx && [fgt_mfx supportsT:0.5f];
     for (int r = 0; r < total && fl; r++) {
         id<MTLTexture> p = r & 1 ? B : A, q = r & 1 ? A : B;
+        id<MTLBuffer> pairStats = nil;
         for (int s = S_FLOW; s < S_ALL; s++) {
             id<MTLCommandBuffer> cb = [fgt_queue commandBuffer];
             BOOL ok = NO;
@@ -1425,11 +1427,14 @@ static void fgt_timing(const FGTScene *sc)
             case S_FI: ok = fgt_si && [fgt_si encodeFrameTo:cb t:0.5f output:fgt_outtex[FGT_OURS][1]]; break;
             case S_PE: ok = fgt_se && [fgt_se encodePairTo:cb prev:p curr:q flow:fl]; break;
             case S_FE: ok = fgt_se && [fgt_se encodeFrameTo:cb t:1.5f output:fgt_outtex[FGT_OURS][3]]; break;
-            case S_PX: ok = x && [fgt_mfx encodePairTo:cb prev:p curr:q flow:fl]; break;
+            case S_PX: ok = x && pairStats && [fgt_mfx encodePairTo:cb prev:p curr:q flow:fl stats:pairStats]; break;
             case S_FX: ok = x && [fgt_mfx encodeFrameTo:cb t:0.5f output:fgt_outtex[FGT_MFX][1]]; break;
             }
             [cb commit];
-            if (fgt_wait(cb, names[s]) && ok && r >= 3) ms[s][n[s]++] = (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+            if (fgt_wait(cb, names[s]) && ok) {
+                if (s == S_PI) pairStats = fgt_si.stats;
+                if (r >= 3) ms[s][n[s]++] = (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+            }
         }
         fgt_keep(q);
     }

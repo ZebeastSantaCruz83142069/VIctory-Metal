@@ -167,10 +167,12 @@ static void fgp_presented(FGPace *p, double arrival, double target, double prese
 // Same contract as FGSynth's. supportsT: the times it can make (MetalFX may
 // only make t = 0.5); the core falls back to FGSynth for the others.
 - (BOOL)supportsT:(float)t;
+// Pass FGSynth.stats from encodePair for this exact pair, on the same queue.
 - (BOOL)encodePairTo:(id<MTLCommandBuffer>)cb
                 prev:(id<MTLTexture>)prev
                 curr:(id<MTLTexture>)curr
-                flow:(FGFlow *)flow;
+                flow:(FGFlow *)flow
+               stats:(id<MTLBuffer>)stats;
 - (BOOL)encodeFrameTo:(id<MTLCommandBuffer>)cb t:(float)t output:(id<MTLTexture>)output;
 @end
 

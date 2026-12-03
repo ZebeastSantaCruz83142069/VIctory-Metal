@@ -13,8 +13,8 @@ cat <<'OBJC'
 // (encodePair), one compute encoder:
 //   - colour: the core's prev and curr as they are when they are RGBA16Float with ShaderRead (the interpolator's
 //     colour format); else copied into a ring of two RGBA16Float textures of ours.
-//   - the scene-cut test (mean luma change over a 64 x 48 grid of pixels > FGSettings.cut), decided on the GPU;
-//     the pair after a cut resets the interpolator's history (shouldResetHistory), as does any break in the pairs.
+//   - FGSynth supplies the regional scene-cut and whole-frame fallback decisions for this pair.
+//     A cut, unreliable motion, or a break in the pairs resets the interpolator's temporal history.
 //   - motion: FGFlow's backward field (what is at curr pixel p is at p + backward in prev, in full-resolution
 //     pixels, x right, y down) is MetalFX's convention as it is: "each pixel's motion vector points to the location
 //     where that pixel is in the prevColorTexture"; an object that moves 10 pixels right and down has (-10, -10).
@@ -24,7 +24,7 @@ cat <<'OBJC'
 //     (VICTORY_METAL_FRAMEGEN_MFX_DEPTH=motion) nearer where the motion stands out from the frame's median motion.
 // Per frame (encodeFrame): MetalFX (camera: 60 degrees, w / h, near 0.1, far 1000; deltaTime the game's frame
 // interval) writes into a texture of ours, as the core's output lacks RenderTarget, and a kernel writes the core's
-// output from it: the nearer real frame on a scene cut, still pixels put back as they were.
+// output from it: the nearer real frame on a cut, a blend when motion is unreliable, or the interpolated picture.
 #if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
 #import <MetalFX/MetalFX.h>
 #include <dlfcn.h>
@@ -41,12 +41,11 @@ using namespace metal;
 
 #define FGX_N 256u
 
-// fgx_args in fg-metalfx.sh: sixteen 32-bit words.
+// fgx_args in fg-metalfx.sh.
 struct fgx_args {
     uint w, h;          // the frames' size
     uint fw, fh;        // the flow field's size
     float fscale;       // the flow field's stride in full-resolution pixels
-    float cut;          // the mean luma change taken as a scene cut
     float t;            // the generated frame's time: 0 prev, 1 curr
     float still;        // the largest channel change of a pixel that kept its colour
     float tau;          // keep 1: the largest difference from that colour of a MetalFX pixel that is put back
@@ -55,8 +54,6 @@ struct fgx_args {
     uint debug;         // FGSettings.debug: 2 shows the motion as colour
     float depth_flat;   // reversed-Z depths: 1 at the near plane, 0 at the far one
     float depth_near;
-    uint pair;          // the pair's number (low 24 bits), stamped into stats[5]
-    float pad0;
 };
 
 // A history texture into one of ours: RGBA16Float, the interpolator's colour format.
@@ -69,61 +66,28 @@ kernel void fgx_convert(texture2d<float, access::read> src [[texture(0)]],
     dst.write(src.read(p), p);
 }
 
-// One threadgroup of FGX_N threads, once per pair, into the pair's slot. stats: [0] the mean |luma change| over a
-// 64 x 48 grid of pixels, [1] 1 when that is a scene cut, [2] [3] the median backward motion over a 16 x 16 grid of
-// the field, [4] its mean length (pixels), [5] the pair's number, written last.
-kernel void fgx_stats(texture2d<float, access::read> prev [[texture(0)]],
-                      texture2d<float, access::read> curr [[texture(1)]],
-                      texture2d<float, access::read> flow [[texture(2)]],
-                      device float *stats [[buffer(1)]],
-                      constant fgx_args &a [[buffer(0)]],
-                      uint i [[thread_index_in_threadgroup]],
-                      uint lane [[thread_index_in_simdgroup]],
-                      uint sg [[simdgroup_index_in_threadgroup]],
-                      uint sgs [[simdgroups_per_threadgroup]])
+// Only the optional motion-derived depth uses this 16x16 sample of the field.
+// Cut and reliability decisions come from FGSynth's regional statistics.
+kernel void fgx_median(texture2d<float, access::read> flow [[texture(0)]],
+                       device float *median [[buffer(1)]],
+                       constant fgx_args &a [[buffer(0)]],
+                       uint i [[thread_index_in_threadgroup]])
 {
     threadgroup float2 mv[FGX_N];
-    threadgroup float part[2u * FGX_N];
-    float change = 0.0f;
-    for (uint k = i; k < 64u * 48u; k += FGX_N) {
-        float2 at = (float2(float(k % 64u), float(k / 64u)) + 0.5f) * float2(float(a.w), float(a.h)) /
-                    float2(64.0f, 48.0f);
-        uint2 p = min(uint2(at), uint2(a.w - 1u, a.h - 1u));
-        float l = abs(dot(curr.read(p).rgb - prev.read(p).rgb, float3(0.299f, 0.587f, 0.114f)));
-        change += isfinite(l) ? l : 0.0f;
-    }
     float2 at = (float2(float(i % 16u), float(i / 16u)) + 0.5f) * float2(float(a.fw), float(a.fh)) / 16.0f;
     float2 m = flow.read(min(uint2(at), uint2(a.fw - 1u, a.fh - 1u))).xy;
     if (!all(isfinite(m))) m = float2(0.0f);
     mv[i] = m;
-    float sc = simd_sum(change);
-    float sm = simd_sum(length(m));
-    if (lane == 0u) {
-        part[sg] = sc;
-        part[FGX_N + sg] = sm;
-    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // Each sample's rank among all (ties by index): one sample per axis has rank FGX_N / 2, the median.
+    // Break ties by index so exactly one lane supplies each component.
     uint rx = 0u, ry = 0u;
     for (uint j = 0u; j < FGX_N; j++) {
         float2 o = mv[j];
         rx += (o.x < m.x || (o.x == m.x && j < i)) ? 1u : 0u;
         ry += (o.y < m.y || (o.y == m.y && j < i)) ? 1u : 0u;
     }
-    if (rx == FGX_N / 2u) stats[2] = m.x;
-    if (ry == FGX_N / 2u) stats[3] = m.y;
-    if (i == 0u) {
-        float tc = 0.0f, tm = 0.0f;
-        for (uint k = 0u; k < sgs; k++) {
-            tc += part[k];
-            tm += part[FGX_N + k];
-        }
-        float mean = tc / (64.0f * 48.0f);
-        stats[0] = mean;
-        stats[1] = mean > a.cut ? 1.0f : 0.0f;
-        stats[4] = tm / float(FGX_N);
-        stats[5] = float(a.pair);
-    }
+    if (rx == FGX_N / 2u) median[0] = m.x;
+    if (ry == FGX_N / 2u) median[1] = m.y;
 }
 
 // MetalFX's motion and depth, w x h. FGFlow's backward texel covers the pixels p with p / fscale on it, so pixel
@@ -131,7 +95,7 @@ kernel void fgx_stats(texture2d<float, access::read> prev [[texture(0)]],
 kernel void fgx_motion(texture2d<float, access::sample> flow [[texture(0)]],
                        texture2d<float, access::write> motion [[texture(1)]],
                        texture2d<float, access::write> depth [[texture(2)]],
-                       device const float *stats [[buffer(1)]],
+                       device const float *median [[buffer(1)]],
                        constant fgx_args &a [[buffer(0)]],
                        uint2 p [[thread_position_in_grid]])
 {
@@ -146,7 +110,7 @@ kernel void fgx_motion(texture2d<float, access::sample> flow [[texture(0)]],
     if (a.depth_mode == 1u) {
         // Nearer where the motion differs from the frame's median motion: a still camera's moving objects, a
         // following camera's subject, parallax while strafing. Linear in 1 / z between the two planes.
-        float2 dom = float2(stats[2], stats[3]);
+        float2 dom = float2(median[0], median[1]);
         float lo = 2.0f + 0.05f * length(dom);
         d = mix(a.depth_flat, a.depth_near, smoothstep(lo, 4.0f * lo, length(m - dom)));
     }
@@ -168,13 +132,17 @@ kernel void fgx_compose(texture2d<float, access::read> made [[texture(0)]],
 {
     if (p.x >= a.w || p.y >= a.h) return;
     float4 c = curr.read(p);
+    c = float4(select(float3(0), c.rgb, isfinite(c.rgb)), 1);
+    float4 old = prev.read(p);
+    old = float4(select(float3(0), old.rgb, isfinite(old.rgb)), 1);
     if (stats[1] > 0.5f) {
-        out.write(a.t < 0.5f ? prev.read(p) : c, p);
+        out.write(a.t < 0.5f ? old : c, p);
         return;
     }
-    float4 r = made.read(p);
-    if (!all(isfinite(r))) r = mix(prev.read(p), c, a.t);
-    if (a.keep != 0u) {
+    bool fallback = stats[4] > 0.5f;
+    float4 r = fallback ? mix(old, c, a.t) : made.read(p);
+    if (!all(isfinite(r))) r = mix(old, c, a.t);
+    if (!fallback && a.keep != 0u && all(abs(old.rgb - c.rgb) <= a.still)) {
         bool still = true;
         int2 last = int2(int(a.w) - 1, int(a.h) - 1);
         for (int dy = -1; dy <= 1 && still; dy++) {
@@ -193,7 +161,7 @@ kernel void fgx_compose(texture2d<float, access::read> made [[texture(0)]],
         float2 m = motion.read(p).xy;
         r.rgb = mix(r.rgb, float3(0.5f + 0.5f * clamp(m / 32.0f, -1.0f, 1.0f), 0.5f), 0.5f);
     }
-    r.a = c.a;
+    r.a = 1;
     out.write(r, p);
 }
 MSL
@@ -202,18 +170,11 @@ cat <<'OBJC'
 // The kernels' fgx_args.
 typedef struct {
     uint32_t w, h, fw, fh;
-    float fscale, cut, t, still, tau;
+    float fscale, t, still, tau;
     uint32_t keep, depth_mode, debug;
     float depth_flat, depth_near;
-    uint32_t pair;
-    float pad0;
 } fgx_args;
-_Static_assert(sizeof(fgx_args) == 64, "fgx_args is sixteen 32-bit words, as in the kernels");
-
-// The stats buffer: two slots of 8 floats, by the pair's parity, so the CPU can read the pair before's (stamped
-// with its number) while the GPU writes this one's.
-#define FGX_STATS_FLOATS 8
-#define FGX_PAIR_MASK 0xFFFFFFu
+_Static_assert(sizeof(fgx_args) == 52, "fgx_args must match the Metal parameter block");
 
 // The camera MetalFX is told about; the game gives none.
 #define FGX_NEAR 0.1f
@@ -222,8 +183,8 @@ _Static_assert(sizeof(fgx_args) == 64, "fgx_args is sixteen 32-bit words, as in 
 // The flat depth plane's distance, and the nearest a motion-guessed depth gets.
 #define FGX_Z_FLAT 20.0f
 #define FGX_Z_NEAR 3.0f
-// The fgx_stats kernel's threads (FGX_N in the kernels).
-#define FGX_STATS_THREADS 256
+// The fgx_median kernel's threads (FGX_N in the kernels).
+#define FGX_MEDIAN_THREADS 256
 
 // Reversed-Z depth (1 at the near plane, 0 at the far one) of view distance z.
 static float fgx_depth_of(float z)
@@ -286,12 +247,14 @@ static id<MTLComputePipelineState> fgx_pipeline(id<MTLLibrary> library, NSString
     NSUInteger _w, _h;
     id _fi;                                     // id<MTLFXFrameInterpolator> (macOS 26)
     MTLTextureUsage _colorUsage;                // what the interpolator needs of a colour texture
-    id<MTLComputePipelineState> _convert, _stats, _motionKernel, _compose;
+    id<MTLComputePipelineState> _convert, _medianKernel, _motionKernel, _compose;
     MTLSize _group;                             // threads per threadgroup of the w x h kernels
     id<MTLTexture> _motion, _depth, _made;      // the interpolator's motion, depth and output (all w x h)
     id<MTLTexture> _ring[2];                    // RGBA16Float copies of the history, when it is not that
-    id<MTLBuffer> _statsBuf;                    // float[2][8]: fgx_stats, a slot per pair parity
-    id<MTLCommandBuffer> _statsWriter[2];        // a slot is safe for a CPU read only on completion
+    id<MTLBuffer> _median;                      // optional depth mode: private float[2]
+    id<MTLBuffer> _pairStats;                   // FGSynth's shared float[8], unique to this pair
+    id<MTLCommandBuffer> _pairWriter;           // ordered after the stats write, on the same queue
+    BOOL _resetAfterPair;
     fgx_args _a;
     // The pair (encodePair) and the interpolator's history.
     id<MTLTexture> _prev, _curr;                // the colour the interpolator reads: the core's, or the ring's
@@ -374,16 +337,13 @@ static id<MTLComputePipelineState> fgx_pipeline(id<MTLLibrary> library, NSString
             _made = fgx_texture(device, MTLPixelFormatRGBA16Float, w, h,
                                 fi.outputTextureUsage | MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite |
                                     MTLTextureUsageShaderRead);
-            _statsBuf = [device newBufferWithLength:2 * FGX_STATS_FLOATS * sizeof(float)
-                                            options:MTLResourceStorageModeShared |
-                                                    MTLResourceHazardTrackingModeTracked];
-            if (!_motion || !_depth || !_made || !_statsBuf) {
+            if (depth_mode)
+                _median = [device newBufferWithLength:2 * sizeof(float)
+                                              options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeTracked];
+            if (!_motion || !_depth || !_made || (depth_mode && !_median)) {
                 FG_LOG("metalfx: no memory for %lux%lu\n", (unsigned long)w, (unsigned long)h);
                 return nil;
             }
-            float *st = (float *)_statsBuf.contents;
-            memset(st, 0, 2 * FGX_STATS_FLOATS * sizeof(float));
-            st[5] = st[FGX_STATS_FLOATS + 5] = -1.0f; // stamped by no pair yet
 
             MTLCompileOptions *o = [MTLCompileOptions new];
             o.mathMode = MTLMathModeSafe; // so that isfinite() stays a test
@@ -394,13 +354,13 @@ static id<MTLComputePipelineState> fgx_pipeline(id<MTLLibrary> library, NSString
                 return nil;
             }
             _convert = fgx_pipeline(library, @"fgx_convert");
-            _stats = fgx_pipeline(library, @"fgx_stats");
+            if (depth_mode) _medianKernel = fgx_pipeline(library, @"fgx_median");
             _motionKernel = fgx_pipeline(library, @"fgx_motion");
             _compose = fgx_pipeline(library, @"fgx_compose");
-            if (!_convert || !_stats || !_motionKernel || !_compose) return nil;
-            if (_stats.maxTotalThreadsPerThreadgroup < FGX_STATS_THREADS) {
-                FG_LOG("metalfx: fgx_stats runs %lu threads per threadgroup, not %d\n",
-                       (unsigned long)_stats.maxTotalThreadsPerThreadgroup, FGX_STATS_THREADS);
+            if (!_convert || !_motionKernel || !_compose || (depth_mode && !_medianKernel)) return nil;
+            if (depth_mode && _medianKernel.maxTotalThreadsPerThreadgroup < FGX_MEDIAN_THREADS) {
+                FG_LOG("metalfx: fgx_median runs %lu threads per threadgroup, not %d\n",
+                       (unsigned long)_medianKernel.maxTotalThreadsPerThreadgroup, FGX_MEDIAN_THREADS);
                 return nil;
             }
             NSUInteger most = MIN(MIN(_convert.maxTotalThreadsPerThreadgroup,
@@ -412,7 +372,6 @@ static id<MTLComputePipelineState> fgx_pipeline(id<MTLLibrary> library, NSString
                 .w = (uint32_t)w,
                 .h = (uint32_t)h,
                 .fscale = 1.0f,
-                .cut = s->cut,
                 .t = 0.5f,
                 .still = 2.0f / 255.0f,
                 .tau = 0.125f,
@@ -435,6 +394,9 @@ static id<MTLComputePipelineState> fgx_pipeline(id<MTLLibrary> library, NSString
 - (void)reset
 {
     _havePair = _continues = NO;
+    _pairWriter = nil;
+    _pairStats = nil;
+    _resetAfterPair = YES;
     _madePair = 0;
     _lastCurr = _prev = _curr = nil;
     _ringCurr = -1;
@@ -447,7 +409,8 @@ static id<MTLComputePipelineState> fgx_pipeline(id<MTLLibrary> library, NSString
     return _fi && !_broken && fabsf(t - 0.5f) < 1e-3f;
 }
 
-- (BOOL)encodePairTo:(id<MTLCommandBuffer>)cb prev:(id<MTLTexture>)prev curr:(id<MTLTexture>)curr flow:(FGFlow *)flow
+- (BOOL)encodePairTo:(id<MTLCommandBuffer>)cb prev:(id<MTLTexture>)prev curr:(id<MTLTexture>)curr
+                flow:(FGFlow *)flow stats:(id<MTLBuffer>)stats
 {
     _havePair = NO;
     // The interpolator's history: its prevColorTexture must hold what its colorTexture held at its last encode.
@@ -463,7 +426,7 @@ static id<MTLComputePipelineState> fgx_pipeline(id<MTLLibrary> library, NSString
     _pairTime = now;
     _lastCurr = curr;
     _pair++;
-    if (!_fi || _broken || !cb || !flow) return NO;
+    if (!_fi || _broken || !cb || !flow || stats.length < 8 * sizeof(float) || stats.storageMode != MTLStorageModeShared) return NO;
     id<MTLTexture> back = flow.backward;
     NSUInteger fs = flow.flowScale;
     if (!back || fs == 0 || back.width == 0 || back.height == 0 || !(back.usage & MTLTextureUsageShaderRead) ||
@@ -493,9 +456,7 @@ static id<MTLComputePipelineState> fgx_pipeline(id<MTLLibrary> library, NSString
     a.fw = (uint32_t)back.width;
     a.fh = (uint32_t)back.height;
     a.fscale = (float)fs;
-    a.pair = (uint32_t)(_pair & FGX_PAIR_MASK);
     [enc setBytes:&a length:sizeof a atIndex:0];
-    [enc setBuffer:_statsBuf offset:(_pair & 1) * FGX_STATS_FLOATS * sizeof(float) atIndex:1];
     MTLSize grid = MTLSizeMake(_w, _h, 1);
     if (direct) {
         _prev = prev;
@@ -515,18 +476,31 @@ static id<MTLComputePipelineState> fgx_pipeline(id<MTLLibrary> library, NSString
         _curr = _ring[k];
         _ringCurr = k;
     }
-    [enc setComputePipelineState:_stats];
-    [enc setTexture:prev atIndex:0];
-    [enc setTexture:curr atIndex:1];
-    [enc setTexture:back atIndex:2];
-    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(FGX_STATS_THREADS, 1, 1)];
+    if (_medianKernel) {
+        [enc setBuffer:_median offset:0 atIndex:1];
+        [enc setComputePipelineState:_medianKernel];
+        [enc setTexture:back atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(FGX_MEDIAN_THREADS, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    } else {
+        const float zero[2] = {0, 0};
+        [enc setBytes:zero length:sizeof zero atIndex:1];
+    }
     [enc setComputePipelineState:_motionKernel];
     [enc setTexture:back atIndex:0];
     [enc setTexture:_motion atIndex:1];
     [enc setTexture:_depth atIndex:2];
     [enc dispatchThreads:grid threadsPerThreadgroup:_group];
     [enc endEncoding];
-    _statsWriter[_pair & 1] = cb;
+    // Only a finished writer makes an earlier pair's shared result CPU-readable.
+    // Reset conservatively on an unfinished or failed pair; never wait for it.
+    _resetAfterPair = YES;
+    if (_pairWriter.status == MTLCommandBufferStatusCompleted && _pairStats) {
+        const float *before = (const float *)_pairStats.contents;
+        _resetAfterPair = before[1] > 0.5f || before[4] > 0.5f;
+    }
+    _pairStats = stats;
+    _pairWriter = cb;
     _continues = continues;
     _havePair = YES;
     return YES;
@@ -560,14 +534,7 @@ static id<MTLComputePipelineState> fgx_pipeline(id<MTLLibrary> library, NSString
             fi.aspectRatio = (float)_w / (float)_h;
             fi.depthReversed = YES;
             fi.uiTextureComposited = NO;
-            // A fresh history unless the interpolator's last frame was of the pair just before this one, and after
-            // a scene cut (the header's example of a reset). The GPU decides cuts, so this is the pair before's
-            // verdict, read with no wait: by now its command buffer has almost always completed, and its stamp
-            // says whether it has (if not, no reset for it, as before).
-            const float *before = (const float *)_statsBuf.contents + ((_pair - 1) & 1) * FGX_STATS_FLOATS;
-            BOOL cutBefore = _statsWriter[(_pair - 1) & 1].status == MTLCommandBufferStatusCompleted &&
-                             before[5] == (float)((_pair - 1) & FGX_PAIR_MASK) && before[1] > 0.5f;
-            fi.shouldResetHistory = !(_continues && _madePair != 0 && _madePair + 1 == _pair) || cutBefore;
+            fi.shouldResetHistory = !(_continues && _madePair != 0 && _madePair + 1 == _pair) || _resetAfterPair;
             BOOL encoded = YES;
             @try {
                 [fi encodeToCommandBuffer:cb];
@@ -590,7 +557,7 @@ static id<MTLComputePipelineState> fgx_pipeline(id<MTLLibrary> library, NSString
         a.t = t;
         [enc setComputePipelineState:_compose];
         [enc setBytes:&a length:sizeof a atIndex:0];
-        [enc setBuffer:_statsBuf offset:(_pair & 1) * FGX_STATS_FLOATS * sizeof(float) atIndex:1];
+        [enc setBuffer:_pairStats offset:0 atIndex:1];
         [enc setTexture:_made atIndex:0];
         [enc setTexture:_prev atIndex:1];
         [enc setTexture:_curr atIndex:2];
@@ -629,9 +596,10 @@ static id<MTLComputePipelineState> fgx_pipeline(id<MTLLibrary> library, NSString
     return NO;
 }
 
-- (BOOL)encodePairTo:(id<MTLCommandBuffer>)cb prev:(id<MTLTexture>)prev curr:(id<MTLTexture>)curr flow:(FGFlow *)flow
+- (BOOL)encodePairTo:(id<MTLCommandBuffer>)cb prev:(id<MTLTexture>)prev curr:(id<MTLTexture>)curr
+                flow:(FGFlow *)flow stats:(id<MTLBuffer>)stats
 {
-    (void)cb; (void)prev; (void)curr; (void)flow;
+    (void)cb; (void)prev; (void)curr; (void)flow; (void)stats;
     return NO;
 }
 
