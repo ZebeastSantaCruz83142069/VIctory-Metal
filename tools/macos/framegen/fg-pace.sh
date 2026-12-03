@@ -65,6 +65,7 @@ enum {
     fgp_i_deviation = 25,// typical deviation in that interval
     fgp_i_menu = 26,     // speed band for disabling in a fast menu
 
+    fgp_i_submit_ticks = 27, // configured compositor lead, in refreshes
     fgp_i_late = 19,    // fgp_presented: timed presents' lateness, refreshes (average; -1 none yet)
 };
 
@@ -77,6 +78,7 @@ static void fgp_init(FGPace *p, const FGSettings *s, double refresh)
     p->priv[fgp_i_extrap] = s && s->extrapolate;
     p->priv[fgp_i_allowed] = p->priv[fgp_i_mult];
     p->priv[fgp_i_target] = s ? s->target_fps : 0;
+    p->priv[fgp_i_submit_ticks] = s && s->lead_ticks > 1 ? fmin(s->lead_ticks, 4) : 1;
     p->priv[fgp_i_lead] = 1.0;
     p->priv[fgp_i_once] = p->priv[fgp_i_late] = -1;
 }
@@ -179,7 +181,7 @@ static int fgp_auto(FGPace *p, double now, double dt, int first, double when[4],
         return 1;
     }
 
-    double lead = now + refresh;
+    double lead = now + refresh * p->priv[fgp_i_submit_ticks];
     double start = fgp_grid_ceil(fmax(lead, p->last_shown + refresh), step);
     double horizon = lead + *mean + *dev;
     // A fractional ratio uses the alternating count of actual ticks in the

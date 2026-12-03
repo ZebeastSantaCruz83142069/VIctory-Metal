@@ -33,6 +33,7 @@ typedef struct {
     int target_fps;   // FRAMEGEN=auto targets 30 or 40 shown fps, with x4 as the ceiling
     int extrapolate;  // VICTORY_METAL_FRAMEGEN_MODE=extrap: 1; =interp (default): 0
     int metalfx;      // VICTORY_METAL_FRAMEGEN_BACKEND=metalfx: 1 (MetalFX when supported, else ours); default 0
+    int lead_ticks;   // optional compositor submission lead, in screen refreshes (1..4)
     int flow_scale;   // VICTORY_METAL_FRAMEGEN_FLOW_SCALE: the flow field's stride in pixels, 2 or 4 (default 2)
     int search;       // VICTORY_METAL_FRAMEGEN_SEARCH: coarsest level's search radius in its pixels, 1..8 (default 4)
     float cut;        // VICTORY_METAL_FRAMEGEN_CUT: mean luma change (0..1) taken as a scene cut (default 0.15)
@@ -66,6 +67,7 @@ static const FGSettings *fg_settings(void)
         s.extrapolate = m && strcmp(m, "extrap") == 0;
         const char *b = getenv("VICTORY_METAL_FRAMEGEN_BACKEND");
         s.metalfx = b && strcmp(b, "metalfx") == 0;
+        s.lead_ticks = fg_env_int("VICTORY_METAL_FRAMEGEN_LEAD_TICKS", 1, 1, 4);
         s.flow_scale = fg_env_int("VICTORY_METAL_FRAMEGEN_FLOW_SCALE", 2, 2, 4) >= 3 ? 4 : 2;
         s.search = fg_env_int("VICTORY_METAL_FRAMEGEN_SEARCH", 4, 1, 8);
         const char *c = getenv("VICTORY_METAL_FRAMEGEN_CUT");
@@ -89,7 +91,7 @@ typedef struct {
     double interval;    // the smoothed game frame interval in seconds; 0 until known
     double last_shown;  // the latest show time handed out
     uint64_t frames;    // real frames seen
-    double priv[27];    // the part's own state (history of intervals and so on)
+    double priv[28];    // the part's own state (history of intervals and so on)
 } FGPace;
 
 static void fgp_init(FGPace *p, const FGSettings *s, double refresh);

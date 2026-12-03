@@ -60,6 +60,7 @@ and depth and 1280x720 colour. On an idle GPU it took 2.0-2.3 ms per interpolate
 |---|---|---|---|
 | `VICTORY_METAL_FRAMEGEN` | 0 (off) | 2, 3, 4, auto | Ceiling on frames shown per game frame. The auto scheduler uses up to four frames on the requested display cadence. 0 and 1 mean off; larger values are clamped to 4 |
 | `VICTORY_METAL_FRAMEGEN_TARGET` | 30 | 30, 40 | Requested display rate for auto mode, rounded to a whole number of refreshes |
+| `VICTORY_METAL_FRAMEGEN_LEAD_TICKS` | 1 | 1–4 | Refreshes of advance for the display worker to submit a drawable. Multi-item groups keep their spacing. The experiment requests the actual target with Metal and measures it against hardware timestamps. |
 | `VICTORY_METAL_FRAMEGEN_QUALITY` | 0 | 0, 1 | Sample fractional motion with bilinear filtering (0) or bounded Catmull–Rom filtering (1). Both paths preserve static pixels |
 | `VICTORY_METAL_FRAMEGEN_MEASURE_OFF` | 0 | 0, 1 | Enable display timestamps and real-frame latency measurement on the ordinary present path |
 | `VICTORY_METAL_FRAMEGEN_QA` | 0 | 0, 1 | Diagnostic comparison of an interpolated midpoint with a held-out real game frame |

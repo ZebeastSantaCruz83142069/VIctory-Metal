@@ -90,7 +90,7 @@ static id<MTLCommandQueue> fg_display_queue;
 static id<MTLSharedEvent> fg_gen_event, fg_render_event;
 static u64 fg_sequence, fg_epoch, fg_latest_ready, fg_render_serial;
 static int fg_in_flight;
-static double fg_refresh, fg_last_target, fg_ready_delay;
+static double fg_refresh, fg_submit_lead, fg_last_target, fg_ready_delay;
 
 #import <AppKit/NSWindow.h>
 #import <AppKit/NSView.h>
@@ -569,7 +569,7 @@ static void *fg_worker(void *arg)
             // subsequent target on the same cadence after its actual commit.
             g->when[i] = fgp_grid_ceil(fmax(g->when[i], fg_last_target + fg_refresh), g->period);
         }
-        double delay = g->when[i] - fg_refresh - CACurrentMediaTime();
+        double delay = g->when[i] - fg_submit_lead - CACurrentMediaTime();
         if (delay > 0.) {
             // Recheck once per refresh so a new group's forced real present
             // preempts the old sleep. At steady state only the final short
@@ -604,6 +604,9 @@ static BOOL fg_start(void)
         fg_pending = [NSMutableArray new];
         fg_init_queue = dispatch_queue_create("victory.framegen.init", DISPATCH_QUEUE_SERIAL);
         fg_refresh = fg_layer_refresh > 0 ? fg_layer_refresh : 1. / 120.;
+        fg_submit_lead = fg_refresh * fg_settings()->lead_ticks;
+        if (fg_settings()->lead_ticks > 1)
+            FG_LOG("display submission lead: %d refreshes (%.2f ms)\n", fg_settings()->lead_ticks, 1000. * fg_submit_lead);
         pthread_t worker;
         if (fg_display_queue && fg_gen_event && fg_render_event && !pthread_create(&worker, NULL, fg_worker, NULL)) {
             pthread_detach(worker);
@@ -712,10 +715,18 @@ static void fg_publish(fg_group *g, id<MTLCommandBuffer> cb, id<MTLBuffer> stats
     g->context->readyAt = ready;
     fg_ready_delay = ready - g->arrival;
     if (g->period > 0.) {
-        double start = fgp_grid_ceil(fmax(ready + fg_refresh, fg_last_target + fg_refresh), g->period);
+        double start = fgp_grid_ceil(fmax(ready + fg_submit_lead, fg_last_target + fg_refresh), g->period);
         for (int i = 0; i < g->count; i++) g->when[i] = start + i * g->period;
     } else {
         for (int i = 0; i < g->count; i++) if (g->when[i]) g->when[i] += fg_ready_delay;
+        if (fg_submit_lead > fg_refresh && g->count > 1) {
+            // The first immediate slot nominally displayed a refresh after
+            // readiness. Give the whole sequence the compositor lead while
+            // preserving its planned intervals and the two-drawable limit.
+            if (!g->when[0]) g->when[0] = ready + fg_refresh;
+            double shift = fmax(0., ready + fg_submit_lead - g->when[0]);
+            for (int i = 0; i < g->count; i++) g->when[i] += shift;
+        }
     }
     g->arrival = ready;
     [fg_pending addObject:g]; // the original producer lease now belongs to the worker
