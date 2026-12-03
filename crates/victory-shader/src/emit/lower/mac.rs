@@ -301,6 +301,15 @@ pub(crate) struct Mac {
     /// `mtl/msclab`: the 441-read dilate 4.8 ms, 0.17-0.49 ms with one per
     /// row of 21 reads). Only where the program already uses the heap.
     pub read_blocks: u8,
+    /// The zero tests of a legacy multiply (`v_mul_legacy_f32` and the
+    /// legacy multiply-adds: `0 × anything = +0`, a denormal operand counting
+    /// as zero) as the host's float compares with 0.0 instead of tests of the
+    /// exponent bits (`emit::clean::LEGACY_FCMP`, `VICTORY_LEGACY_FCMP=1`).
+    /// The same results where the host's compares read a denormal as zero,
+    /// as the M1 Max's do (harness `mtl/den`); a multiply, two compares and
+    /// a select instead of a multiply, two masks, two integer compares, an
+    /// or and a select.
+    pub legacy_fcmp: bool,
 }
 
 thread_local! {

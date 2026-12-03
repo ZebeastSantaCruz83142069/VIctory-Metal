@@ -1082,6 +1082,9 @@ pub mod clean {
     pub const READ_BLOCKS_SHIFT: u32 = 18;
     pub const READ_BLOCKS_MAX: u32 = 63;
     pub const READ_BLOCKS: u32 = READ_BLOCKS_MAX << READ_BLOCKS_SHIFT;
+    /// Not a pass: the zero tests of legacy multiplies as the host's float
+    /// compares (`lower::Mac::legacy_fcmp`, `VICTORY_LEGACY_FCMP=1`).
+    pub const LEGACY_FCMP: u32 = 1 << 24;
 }
 
 /// Metal's limit on a mesh shader's outputs per thread group, in bytes
@@ -1628,6 +1631,7 @@ fn emit_form_with(
             loose_minmax: options.shader_clean & clean::LOOSE_MINMAX != 0,
             loose_med3: options.shader_clean & clean::LOOSE_MED3 != 0,
             read_blocks: ((options.shader_clean & clean::READ_BLOCKS) >> clean::READ_BLOCKS_SHIFT) as u8,
+            legacy_fcmp: options.shader_clean & clean::LEGACY_FCMP != 0,
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {

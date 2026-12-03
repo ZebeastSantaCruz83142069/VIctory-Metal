@@ -3374,12 +3374,21 @@ impl<'a> Lower<'a> {
     /// `0 × anything = 0`, as in D3D9. As on RDNA2, a denormal operand counts
     /// as zero, so the test is on the exponent bits rather than a float
     /// compare (whose result would depend on the host's denormal mode).
+    /// Mac ([`Mac::legacy_fcmp`]): the host's float compares, which read a
+    /// denormal as zero on Apple GPUs.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         if let Some(r) = self.legacy_mul_known(a, b) {
             return r;
         }
         let c = self.cur;
         let m = self.s.m.bin(c, Bin::Mul, a, b);
+        if self.x.mac.legacy_fcmp {
+            let fzero = self.s.m.f32(0);
+            let az = self.s.m.cmp(c, pred::OEQ, a, fzero);
+            let bz = self.s.m.cmp(c, pred::OEQ, b, fzero);
+            let z = self.s.m.bin(c, Bin::Or, az, bz);
+            return self.s.m.select(c, z, fzero, m);
+        }
         let exp = self.s.m.i32(0x7F80_0000);
         let izero = self.s.m.i32(0);
         let is_zero = |l: &mut Self, v: V| {

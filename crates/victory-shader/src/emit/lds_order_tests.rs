@@ -52,6 +52,7 @@ const ORDER: Mac = Mac {
     loose_minmax: false,
     loose_med3: false,
     read_blocks: 0,
+    legacy_fcmp: false,
 };
 
 /// `v_mov_b32 v<dst>, <k>`.

@@ -348,6 +348,17 @@ fn known_operands_take_fewer_instructions() {
     assert!(max_one < min_one, "{max_one} {min_one}");
 }
 
+/// Mac (`Mac::legacy_fcmp`): a legacy multiply of two unknown operands
+/// takes fewer instructions with float compares; one with a known operand
+/// under `fast_math` is as before.
+#[test]
+fn legacy_float_compares_take_fewer_instructions() {
+    let body = [vop2(V_MUL_LEGACY_F32, 0, vg(2), 1)];
+    let off = lowered(&body, Mac::default()).shape.instructions;
+    let on = lowered(&body, Mac { legacy_fcmp: true, ..Mac::default() }).shape.instructions;
+    assert!(on < off, "{off} -> {on}");
+}
+
 #[test]
 fn unknown_operands_translate_as_without_the_switch() {
     for (what, body) in [

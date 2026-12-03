@@ -711,6 +711,17 @@ pub(crate) fn shader_clean() -> u32 {
         // every N image, buffer or global reads (the cache keys on N).
         let blocks = std::env::var("VICTORY_READ_BLOCKS").ok();
         let passes = passes | read_blocks_bits(blocks.as_deref());
+        // `VICTORY_LEGACY_FCMP=1`: legacy multiplies' zero tests as the
+        // host's float compares (exact where those read denormals as zero).
+        let passes = passes
+            | if setting(std::env::var("VICTORY_LEGACY_FCMP").ok().as_deref(), false) {
+                victory_shader::emit::clean::LEGACY_FCMP
+            } else {
+                0
+            };
+        if passes & victory_shader::emit::clean::LEGACY_FCMP != 0 {
+            tracing::info!("VICTORY_LEGACY_FCMP=1: legacy multiplies test their operands for zero with float compares");
+        }
         if passes & victory_shader::emit::clean::READ_BLOCKS != 0 {
             tracing::info!(
                 every = (passes & victory_shader::emit::clean::READ_BLOCKS) >> victory_shader::emit::clean::READ_BLOCKS_SHIFT,
@@ -807,6 +818,8 @@ mod shader_clean_tests {
         assert_eq!(read_blocks_bits(Some(" 21 ")), 21 << READ_BLOCKS_SHIFT);
         assert_eq!(read_blocks_bits(Some("63")), READ_BLOCKS);
         assert_eq!(READ_BLOCKS & (ALL | LOOSE_MINMAX | LOOSE_MED3), 0);
+        use victory_shader::emit::clean::LEGACY_FCMP;
+        assert_eq!(LEGACY_FCMP & (ALL | LOOSE_MINMAX | LOOSE_MED3 | READ_BLOCKS), 0);
     }
 }
 
