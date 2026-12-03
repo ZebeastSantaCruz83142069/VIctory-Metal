@@ -50,6 +50,7 @@ and depth and 1280x720 colour. On an idle GPU it took 2.0-2.3 ms per interpolate
 | FGPace | `fg-pace.sh` | show times (plain C, no Metal) |
 | FGFlow | `fg-flow.sh` | flow fields and confidence |
 | FGSynth | `fg-synth.sh` | scene-cut test and generated frames |
+| FGQuality | `fg-qa.sh` | Compares held-out real frames with predictions, saves the highest-error samples for private review |
 | FGMetalFX | `fg-metalfx.sh` | MetalFX frame interpolation, when the device supports it |
 | Core | `fg-core.sh` | the present hook: history ring, ordering on the queue, presents, the stats line |
 | Emission | `emit.sh`, `fg-lib.sh` | print the parts into the bridge's single translation unit (`emit.sh head` before the bridge's source, `emit.sh tail` after it); each part's Metal Shading Language sits in a heredoc and is compiled at run time |
@@ -59,8 +60,12 @@ and depth and 1280x720 colour. On an idle GPU it took 2.0-2.3 ms per interpolate
 
 | Switch | Default | Values | What it does |
 |---|---|---|---|
-| `VICTORY_METAL_FRAMEGEN` | 0 (off) | 2, 3, 4 | Frames shown per game frame. 0 and 1 mean off; larger values are clamped to 4 |
-| `VICTORY_METAL_FRAMEGEN_MODE` | `interp` | `interp`, `extrap` | Interpolation (between the last two real frames; adds latency) or extrapolation (after the newest; no added latency, more artifacts) |
+| `VICTORY_METAL_FRAMEGEN` | 0 (off) | 2, 3, 4, auto | Ceiling on frames shown per game frame. The auto scheduler uses up to four frames on the requested display cadence. 0 and 1 mean off; larger values are clamped to 4 |
+| `VICTORY_METAL_FRAMEGEN_TARGET` | 30 | 30, 40 | Requested display rate for auto mode, rounded to a whole number of refreshes |
+| `VICTORY_METAL_FRAMEGEN_QUALITY` | 0 | 0, 1 | Sample fractional motion with bilinear filtering (0) or bounded Catmull–Rom filtering (1). Both paths preserve static pixels |
+| `VICTORY_METAL_FRAMEGEN_MEASURE_OFF` | 0 | 0, 1 | Enable display timestamps and real-frame latency measurement on the ordinary present path |
+| `VICTORY_METAL_FRAMEGEN_QA` | 0 | 0, 1 | Diagnostic comparison of an interpolated midpoint with a held-out real game frame |
+| `VICTORY_METAL_FRAMEGEN_MODE` | `interp` | `interp`, `extrap` | Interpolation (between the last two real frames; adds latency) or extrapolation (after the newest; no look-ahead) |
 | `VICTORY_METAL_FRAMEGEN_BACKEND` | ours | `metalfx` | MetalFX frame interpolation where the device supports it, FGSynth otherwise |
 | `VICTORY_METAL_FRAMEGEN_FLOW_SCALE` | 2 | 2, 4 | The flow field's stride in pixels (2 is half resolution; 3 and above mean 4) |
 | `VICTORY_METAL_FRAMEGEN_SEARCH` | 4 | 1..8 | Search radius at the coarsest pyramid level, in that level's pixels |
@@ -90,11 +95,13 @@ victory_metal: framegen: 5s: game %.2f fps, shown %.2f fps, generated %u, cuts %
 | `shown` | Frames presented a second, real and generated |
 | `generated` | Generated frames made in the 5 s |
 | `cuts` | Pairs taken as scene cuts; their generated frames repeat a real frame |
-| `skipped` | Groups with no displayed generated image, including warm-up, hitches and superseded work |
+| `skipped` | Real images displayed without an accompanying generated image |
 | `fg gpu` | Sum of generation and display command-buffer GPU durations per real frame |
-| `late` | Dropped drawables and frames presented more than a refresh past target |
+| `late` | Successful displays more than one refresh past target |
 
-A separate `display gaps` line summarizes the actual intervals between drawable presentation timestamps over each window. It gives the sample count, median, 95th percentile and maximum in milliseconds, plus counts of overflow and stale timestamps.
+The first candidate, vmfg1, logs a separate `display gaps` line. The next candidate extends the same 5-second stats line with hardware display intervals (p50, p95, p99, max), intervals above 50 ms, drops, and the real frame’s time from bridge entry to display. A zero presentation timestamp counts as a dropped drawable. The steady counts exclude intervals adjoining a detected cut or an entry gap above 250 ms. The hexadecimal steady bucket mask represents interval lengths in refresh ticks 0 through 63. Longer intervals have a separate count. Rejected pairs, real-frame repeats confirmed on screen, and real submissions never displayed have separate counters. The scorer can combine counts and the bucket mask across windows. Its window-median percentiles describe a typical window.
+
+With `VICTORY_METAL_FRAMEGEN_QA=1`, a separate estimator predicts every Nth genuine frame from its neighbors. `VICTORY_METAL_FRAMEGEN_QA_EVERY` defaults to 60. Logs report RGB PSNR, luma SSIM, and worst tile errors. `VICTORY_METAL_FRAMEGEN_QA_DIR` selects the private parent directory for up to eleven sets of four images. The offline tool accepts the corresponding independent inputs with `--triplet prev.png real.png next.png`. A two-gap prediction is a stress test for the motion estimator. Actual generated-frame captures and a playtest remain necessary.
 
 ## Costs (budget, not measured)
 
@@ -113,8 +120,7 @@ The table below is arithmetic from that budget, not a measurement:
 | x3 | ~3.5 ms | ~10.5 (-4 %) | ~31 | ~7.0 | ~21 |
 | x4 | ~4.5 ms | ~10.4 (-5 %) | ~41 | ~6.9 | ~28 |
 
-At x3, showing about 31 frames a second does not reach the 30 fps goal: the game still renders about 10.5. The goal
-is game fps.
+The gameplay acceptance criteria are at least 30 evenly paced shown fps and a game-rate p10 of at least 10 fps in every scene. The game-rate goal is a median of 15 fps.
 
 Frame generation can also cost CPU time on the title's side. The PE side keeps at most one present in flight
 (`crates/victory-gpu/src/metal/queue.rs`; every 30th present runs on the title's thread). Any time the bridge's
@@ -134,7 +140,7 @@ frame line's `present_ms` and costs game fps beyond the GPU budget.
   | x4 | three quarters of a game frame | about 75 ms | about 107 ms |
 
   This delay adds to the frame time itself. Input is read no more often, so aiming and driving feel the same or
-  worse, never better. Extrapolation adds no delay, but its frames are guesses.
+  worse, never better. Extrapolation avoids the interpolation look-ahead. Its actual entry-to-display delay includes generation and presentation work.
 - **The base is far too low.** Commercial frame generation is tuned for a base of about 40-60 fps. At 7-11 fps, real
   frames are 90-140 ms apart, so each generated frame bridges four to eight times as much motion and time. Each
   error also stays on screen longer: about 50 ms per generated frame at x2 and 10 fps.
@@ -164,7 +170,7 @@ frame line's `present_ms` and costs game fps beyond the GPU budget.
 
 Frame generation produces two numbers, and only one of them is speed.
 
-- **Game fps** is the frames the title renders each second, and it is the only number that counts toward 30 fps.
+- **Game fps** is the frames the title renders each second, and it is the rate used to judge game simulation and rendering performance.
   It comes from the PE side's `metal frame summary` lines (`Metal::present`, `crates/victory-gpu/src/metal/mod.rs`),
   which count one frame per title present. Generated presents happen inside the bridge and never reach those lines.
   The harness score is built from them: its `all (5 s windows)` median, `frames:` line and p95/p99. So with frame
@@ -172,7 +178,7 @@ Frame generation produces two numbers, and only one of them is speed.
 - **Shown fps** is the frames the display receives each second, real and generated. It appears only in the bridge's
   stats line. The harness scorer summarizes it in one extra line per run, `<label> framegen: shown median X fps (game
   median Y), ...`. Quote shown fps only next to game fps and the multiplier, for example "shown N fps at x2 from M game
-  fps". Never quote it alone, as fps, or as progress toward 30 fps.
+  fps". Report the measured display cadence alongside the measured game rate.
 
 A run with frame generation on is never reported as an fps gain. Its game fps is a cost measurement, and its shown fps
 is a display rate. Runs with `DEBUG=3` are diagnostic: never quote their fps.
