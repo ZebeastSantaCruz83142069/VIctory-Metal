@@ -92,6 +92,116 @@ static u64 fg_sequence, fg_epoch, fg_latest_ready, fg_render_serial;
 static int fg_in_flight;
 static double fg_refresh, fg_last_target, fg_ready_delay;
 
+#import <AppKit/NSWindow.h>
+#import <AppKit/NSView.h>
+// Opt-in display observations. Dispatch AppKit reads to the main thread with
+// at most one outstanding request. Never touch window ordering or the layer.
+static BOOL fg_ld_enabled(void)
+{
+    static dispatch_once_t once;
+    static BOOL enabled;
+    dispatch_once(&once, ^{
+        const char *v = getenv("VICTORY_METAL_FRAMEGEN_LAYER_DIAG");
+        enabled = v && !strcmp(v, "1");
+    });
+    return enabled;
+}
+
+static _Atomic u64 fg_ld_armed, fg_ld_positive, fg_ld_zero;
+static void fg_ld_window(double request)
+{
+    static _Atomic u64 lastSecond;
+    static _Atomic BOOL pending;
+    u64 second = (u64)request;
+    if (atomic_load(&lastSecond) == second || atomic_exchange(&lastSecond, second) == second ||
+        atomic_exchange(&pending, YES)) return;
+
+    dispatch_async(dispatch_get_main_queue(), ^{ @autoreleasepool {
+        // Follow the layer's AppKit attachment on the main thread. Wine's
+        // opaque view handle can vary between driver versions.
+        NSView *view = nil;
+        for (CALayer *p = layer; p && !view; p = p.superlayer) {
+            id delegate = p.delegate;
+            if ([delegate isKindOfClass:NSClassFromString(@"NSView")]) view = delegate;
+        }
+        NSWindow *window = view.window;
+        NSScreen *screen = window.screen;
+        NSRect visible = view ? view.visibleRect : NSMakeRect(0, 0, 0, 0);
+        NSRect frame = window ? window.frame : NSMakeRect(0, 0, 0, 0);
+        NSNumber *screenNumber = screen.deviceDescription[@"NSScreenNumber"];
+        unsigned levels = 0;
+        BOOL hidden = NO;
+        double opacity = 1.;
+        for (CALayer *p = layer; p; p = p.superlayer) {
+            levels++;
+            hidden |= p.hidden;
+            opacity *= p.opacity;
+        }
+        FG_LOG("layer window: t=%.6f request=%.6f window=%ld ordered=%d mini=%d occlusion=%lu partlyVisible=%d activeSpace=%d windowAlpha=%.3f"
+               " screen=%ld maxHz=%ld frame=%.0f,%.0f,%.0f,%.0f viewHidden=%d viewVisible=%.0fx%.0f"
+               " sameLayer=%d delegateIsView=%d layerDepth=%u layerHidden=%d layerOpacity=%.3f"
+               " bounds=%.0fx%.0f scale=%.2f drawable=%.0fx%.0f sync=%d transaction=%d maxDrawables=%lu timeout=%d"
+               " callbacksArmed=%llu positive=%llu zero=%llu\n",
+               CACurrentMediaTime(), request, window ? (long)window.windowNumber : -1L,
+               window.visible, window.miniaturized, (unsigned long)window.occlusionState,
+               !!(window.occlusionState & NSWindowOcclusionStateVisible), window.onActiveSpace, window.alphaValue,
+               screenNumber ? screenNumber.longValue : -1L, (long)screen.maximumFramesPerSecond,
+               frame.origin.x, frame.origin.y, frame.size.width, frame.size.height,
+               view.hiddenOrHasHiddenAncestor, visible.size.width, visible.size.height,
+               view.layer == layer, (id)layer.delegate == view, levels, hidden, opacity, layer.bounds.size.width,
+               layer.bounds.size.height, layer.contentsScale, layer.drawableSize.width, layer.drawableSize.height,
+               layer.displaySyncEnabled, layer.presentsWithTransaction, (unsigned long)layer.maximumDrawableCount,
+               layer.allowsNextDrawableTimeout, atomic_load(&fg_ld_armed), atomic_load(&fg_ld_positive), atomic_load(&fg_ld_zero));
+        atomic_store(&pending, NO);
+    }});
+}
+
+// Read detailed host times for two adjacent groups in every 64. For the
+// ordinary/legacy queues, the group key is the PE present's frame number.
+// ready is the FG publish time. atTime is zero for immediate presentation;
+// scoreTarget is the independent target used by the late statistic.
+
+
+static struct fg_ld_item fg_ld_begin(const char *route, u64 group, int item, BOOL real, double entry, double ready)
+{
+    struct fg_ld_item t = {.route=route, .group=group, .item=item, .real=real, .entry=entry, .ready=ready};
+    t.sampled = group < 3 || (group & 63) < 2;
+    if (t.sampled) t.acquire = CACurrentMediaTime();
+    return t;
+}
+
+static void fg_ld_acquired(struct fg_ld_item *t, id<CAMetalDrawable> d)
+{
+    t->acquired = CACurrentMediaTime();
+    t->drawable = (unsigned long)d.drawableID;
+}
+
+static void fg_ld_trace(const struct fg_ld_item *t, const char *outcome, double commit)
+{
+    FG_LOG("layer submit: route=%s group=%llu item=%d drawable=%lu real=%d outcome=%s entry=%.6f ready=%.6f"
+           " acquire=%.6f acquired=%.6f commit=%.6f atTime=%.6f scoreTarget=%.6f\n", t->route, t->group, t->item,
+           t->drawable, t->real, outcome, t->entry, t->ready, t->acquire, t->acquired, commit, t->atTime, t->scoreTarget);
+}
+
+static void fg_ld_arm(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, struct fg_ld_item t)
+{
+    atomic_fetch_add(&fg_ld_armed, 1);
+    // Logging callbacks capture only values. Delivery can be out of order.
+    [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
+        double at = shown.presentedTime;
+        if (at > 0.) atomic_fetch_add(&fg_ld_positive, 1);
+        else atomic_fetch_add(&fg_ld_zero, 1);
+        if (t.sampled)
+            FG_LOG("layer presented: route=%s group=%llu item=%d drawable=%lu presented=%.6f callback=%.6f\n",
+                   t.route, t.group, t.item, t.drawable, at, CACurrentMediaTime());
+    }];
+    if (t.sampled) [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        FG_LOG("layer gpu: route=%s group=%llu item=%d drawable=%lu start=%.6f end=%.6f callback=%.6f status=%ld\n",
+               t.route, t.group, t.item, t.drawable, done.GPUStartTime, done.GPUEndTime,
+               CACurrentMediaTime(), (long)done.status);
+    }];
+}
+
 static BOOL fg_measure_off(void)
 {
     static dispatch_once_t once;
@@ -349,7 +459,11 @@ static void fg_draw(id<MTLRenderCommandEncoder> enc, id<MTLTexture> picture, id<
 // and every wait for the display happen here, outside both bridge locks.
 static void fg_display(fg_group *g, int i)
 {
+    struct fg_ld_item trace = {0};
+    BOOL layerDiag = fg_ld_enabled();
+    if (layerDiag) trace = fg_ld_begin("paced", g->serial, i, g->images[i] == g->slot->history, g->entry, g->arrival);
     id<CAMetalDrawable> d = [layer nextDrawable];
+    if (trace.sampled) fg_ld_acquired(&trace, d);
     id<MTLCommandBuffer> cb = d ? [fg_display_queue commandBuffer] : nil;
     if (cb) [cb encodeWaitForEvent:fg_gen_event value:g->serial];
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -368,6 +482,7 @@ static void fg_display(fg_group *g, int i)
         g->slot->users--;
         fg_finish_locked(g);
         pthread_mutex_unlock(&fg_lock);
+        if (trace.sampled) fg_ld_trace(&trace, !d ? "no-drawable" : !enc ? "no-encoder" : "cancelled", 0.);
         if (!enc) fg_warn(fg_warn_draw, @"could not acquire a drawable or its render encoder");
         return;
     }
@@ -426,8 +541,15 @@ static void fg_display(fg_group *g, int i)
         pthread_cond_signal(&fg_wake);
         pthread_mutex_unlock(&fg_lock);
     }];
+    if (layerDiag) {
+        trace.atTime = target > now ? target : 0.;
+        trace.scoreTarget = requested;
+        fg_ld_arm(cb, d, trace);
+    }
     if (target > now) [cb presentDrawable:d atTime:target]; else [cb presentDrawable:d];
+    double commit = trace.sampled ? CACurrentMediaTime() : 0.;
     [cb commit];
+    if (trace.sampled) fg_ld_trace(&trace, "submitted", commit);
 }
 
 static void *fg_worker(void *arg)
@@ -515,13 +637,17 @@ static void fg_legacy_wait(id<MTLCommandBuffer> cb)
         [cb encodeWaitForEvent:fg_render_event value:serial];
 }
 
-static void fg_legacy_present(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, double entry)
+static void fg_legacy_present(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, double entry, struct fg_ld_item *trace)
 {
     pthread_mutex_lock(&fg_lock);
     double now = CACurrentMediaTime();
     double target = fg_last_target > now ? fg_last_target + fg_refresh : now;
     double requested = target > now ? target : now + fg_refresh;
     BOOL hitch = fg_entry_hitch;
+    if (trace->sampled) {
+        trace->atTime = target > now ? target : 0.;
+        trace->scoreTarget = requested;
+    }
     fg_last_target = target;
     pthread_mutex_unlock(&fg_lock);
     [drawable addPresentedHandler:^(id<MTLDrawable> d) {

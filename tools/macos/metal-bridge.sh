@@ -576,6 +576,21 @@ static double fg_layer_refresh;
 static BOOL fg_measure_off(void);
 static void *metal_view;
 
+struct fg_ld_item {
+    const char *route;
+    u64 group;
+    unsigned long drawable;
+    int item;
+    BOOL real, sampled;
+    double entry, ready, acquire, acquired, atTime, scoreTarget;
+};
+static BOOL fg_ld_enabled(void);
+static void fg_ld_window(double request);
+static struct fg_ld_item fg_ld_begin(const char *route, u64 group, int item, BOOL real, double entry, double ready);
+static void fg_ld_acquired(struct fg_ld_item *t, id<CAMetalDrawable> d);
+static void fg_ld_trace(const struct fg_ld_item *t, const char *outcome, double commit);
+static void fg_ld_arm(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, struct fg_ld_item t);
+
 // The layer's size in pixels from its bounds, on the main thread; set as
 // its drawable size when it differs (the window was resized).
 static CGSize fit_layer(void)
@@ -890,13 +905,15 @@ static void fg_off_frame(double entry);
 static void fg_missed_real(void);
 static void fg_off_drawable(id<CAMetalDrawable> drawable, double entry);
 static void fg_legacy_wait(id<MTLCommandBuffer> cb);
-static void fg_legacy_present(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, double entry);
+static void fg_legacy_present(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, double entry, struct fg_ld_item *trace);
 static NTSTATUS present(void *p)
 {
     BOOL fg_active = fg_settings()->multiplier >= 2;
     u64 active_start = fg_active ? now_ns() : 0;
     BOOL measure_off = !fg_active && fg_measure_off();
-    double entry = (fg_active || measure_off) ? CACurrentMediaTime() : 0.;
+    BOOL layerDiag = fg_ld_enabled();
+    double entry = (fg_active || measure_off || layerDiag) ? CACurrentMediaTime() : 0.;
+    if (layerDiag && layer) fg_ld_window(entry);
     if (tl_on()) { os_unfair_lock_lock(&tl_lock); double nowt = tl_now();
         if (tl_phead && nowt - tl_pres[(tl_phead - 1) % 32] > 0.045 && nowt - tl_slow_at > 6.0 && nowt - tl_last_dump > 2.0) { tl_slow = 1; tl_slow_at = nowt; }
         tl_pres[tl_phead++ % 32] = nowt; os_unfair_lock_unlock(&tl_lock); }
@@ -914,9 +931,13 @@ static NTSTATUS present(void *p)
         u64 start = fg_active ? active_start : now_ns();
         if (a->refit) fit_layer();
         u64 asked = now_ns();
+        struct fg_ld_item trace = {0};
+        if (layerDiag) trace = fg_ld_begin(fg_active ? "legacy" : "off", a->frame, 0, YES, entry, 0.);
         id<CAMetalDrawable> drawable = [layer nextDrawable];
+        if (trace.sampled) fg_ld_acquired(&trace, drawable);
         a->waited_ns = now_ns() - asked;
         if (!drawable) {
+            if (trace.sampled) fg_ld_trace(&trace, "no-drawable", 0.);
             if (fg_active || measure_off) fg_missed_real();
             a->cpu_ns = now_ns() - start;
             return 0;
@@ -976,13 +997,16 @@ static NTSTATUS present(void *p)
                             (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
             }
         }];
-        if (fg_active) fg_legacy_present(commands, drawable, entry);
+        if (layerDiag) fg_ld_arm(commands, drawable, trace);
+        if (fg_active) fg_legacy_present(commands, drawable, entry, &trace);
         else {
             if (measure_off) fg_off_drawable(drawable, entry);
             [commands presentDrawable:drawable];
         }
+        double commit = trace.sampled ? CACurrentMediaTime() : 0.;
         [commands commit];
         pthread_mutex_unlock(&submit_lock);
+        if (trace.sampled) fg_ld_trace(&trace, "submitted", commit);
         a->width = target.width;
         a->height = target.height;
         a->cpu_ns = now_ns() - start;
