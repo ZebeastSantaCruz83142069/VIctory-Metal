@@ -1,7 +1,7 @@
 #line 2 "framegen-test/framegen_test.m"
 // framegen-test: an offline test of the frame generator's parts
 // (tools/macos/framegen: FGFlow, FGSynth, FGMetalFX) on synthetic frame pairs
-// with known motion, made from real 1280x720 frames named on the command line.
+// with known motion, or on a real prev/mid/next triplet with a held-out middle frame.
 // run.sh compiles it after `emit.sh head` as one translation unit: the contract
 // (fg-api.sh) and the parts come first, and the #line above makes compiler
 // messages name this file. README.md describes the cases, the checks and the
@@ -684,7 +684,7 @@ static NSMutableArray *fgt_kept;
 // could come back at the same address with other content, so the last few are kept.
 static void fgt_keep(id<MTLTexture> t)
 {
-    [fgt_kept addObject:t];
+    if (t) [fgt_kept addObject:t];
     while (fgt_kept.count > 6) [fgt_kept removeObjectAtIndex:0];
 }
 
@@ -707,6 +707,10 @@ static id<MTLTexture> fgt_upload(const FGTImg *im, const FGTFormat *f)
     id<MTLTexture> t = [fgt_dev newTextureWithDescriptor:d];
     NSUInteger bpr = (NSUInteger)im->w * 4;
     id<MTLBuffer> b = [fgt_dev newBufferWithLength:bpr * (NSUInteger)im->h options:MTLResourceStorageModeShared];
+    if (!t || !b.contents) {
+        fgt_problem("upload", "cannot allocate plane texture or upload buffer");
+        return nil;
+    }
     uint8_t *p8 = b.contents;
     uint32_t *p32 = b.contents;
     for (size_t i = 0, n = (size_t)im->w * im->h; i < n; i++) {
@@ -733,6 +737,10 @@ static id<MTLBuffer> fgt_read(id<MTLBlitCommandEncoder> e, id<MTLTexture> t, NSU
 {
     NSUInteger bpr = fgt_bpr(t.width, bpp);
     id<MTLBuffer> b = [fgt_dev newBufferWithLength:bpr * t.height options:MTLResourceStorageModeShared];
+    if (!b || !e) {
+        fgt_problem("readback", "cannot allocate readback buffer or blit encoder");
+        return nil;
+    }
     [e copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(t.width, t.height, 1)
               toBuffer:b destinationOffset:0 destinationBytesPerRow:bpr destinationBytesPerImage:bpr * t.height];
     return b;
@@ -831,11 +839,11 @@ static void fgt_fill_oracle(const FGTCase *c)
 // from the extrapolating one), FGMetalFX's when `xout`, and a copy of each
 // frame into a new shared buffer (out, xout; by t).
 static void fgt_encode_frames(id<MTLCommandBuffer> cb, FGFlow *flow, id<MTLTexture> tp, id<MTLTexture> tc, int v,
-                              __strong id<MTLBuffer> *out, __strong id<MTLBuffer> *xout, const char *what)
+                              __strong id<MTLBuffer> *out, __strong id<MTLBuffer> *xout, int first, int end, const char *what)
 {
     int x = xout && fgt_mfx;
     id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
-    for (int k = 0; k < FGT_NT; k++)
+    for (int k = first; k < end; k++)
         for (int j = 0; j < 1 + x; j++) {
             id<MTLTexture> t = fgt_outtex[j ? FGT_MFX : v][k];
             [e copyFromBuffer:fgt_nan sourceOffset:0 sourceBytesPerRow:FGT_W * 8 sourceBytesPerImage:FGT_W * FGT_H * 8
@@ -849,7 +857,7 @@ static void fgt_encode_frames(id<MTLCommandBuffer> cb, FGFlow *flow, id<MTLTextu
         pair[i] = [s encodePairTo:cb prev:tp curr:tc flow:flow];
         if (!pair[i]) fgt_problem("synth-pair", "FGSynth encodePairTo returned NO (%s, %s instance)", what, i ? "extrapolating" : "interpolating");
     }
-    for (int k = 0; k < FGT_NT; k++) {
+    for (int k = first; k < end; k++) {
         int ex = fgt_t[k] > 1;
         FGSynth *s = ex ? fgt_se : fgt_si;
         if (!s || !pair[ex]) continue;
@@ -867,7 +875,7 @@ static void fgt_encode_frames(id<MTLCommandBuffer> cb, FGFlow *flow, id<MTLTextu
         fgt_problem("mfx-pair", "FGMetalFX encodePairTo returned NO (%s)", what);
         return;
     }
-    for (int k = 0; k < FGT_NT; k++) {
+    for (int k = first; k < end; k++) {
         if (![fgt_mfx supportsT:(float)fgt_t[k]]) continue;
         if (![fgt_mfx encodeFrameTo:cb t:(float)fgt_t[k] output:fgt_outtex[FGT_MFX][k]]) {
             fgt_problem("mfx-frame", "FGMetalFX encodeFrameTo returned NO (%s, t=%.3f)", what, fgt_t[k]);
@@ -1009,7 +1017,7 @@ static void fgt_write_png(const char *name, const uint8_t *rgba, int w, int h)
         CGImageDestinationAddImage(d, im, NULL);
         ok = CGImageDestinationFinalize(d);
     }
-    if (!ok) fprintf(stderr, "framegen-test: cannot write %s\n", path);
+    if (!ok) fgt_problem("write-png", "cannot write %s", path);
     if (d) CFRelease(d);
     if (url) CFRelease(url);
     if (im) CGImageRelease(im);
@@ -1127,7 +1135,7 @@ static void fgt_run_case(const FGTScene *sc, const FGTCase *c, const FGTFormat *
             if (fgt_flow.confidence) rc = fgt_read(e, fgt_flow.confidence, 2);
             [e endEncoding];
         }
-        if (ok) fgt_encode_frames(cb2, fgt_flow, tp, tc, FGT_OURS, out[FGT_OURS], out[FGT_MFX], what);
+        if (ok) fgt_encode_frames(cb2, fgt_flow, tp, tc, FGT_OURS, out[FGT_OURS], out[FGT_MFX], 0, FGT_NT, what);
         [cb2 commit];
         int g1 = fgt_wait(cb1, what), g2 = fgt_wait(cb2, what);
         if (g1 && g2 && ok) {
@@ -1144,7 +1152,7 @@ static void fgt_run_case(const FGTScene *sc, const FGTCase *c, const FGTFormat *
         fgt_fill_oracle(c);
         id<MTLCommandBuffer> cb3 = [fgt_queue commandBuffer];
         cb3.label = @"framegen-test oracle";
-        fgt_encode_frames(cb3, fgt_oracle, tp, tc, FGT_ORACLE, out[FGT_ORACLE], fgt_flow ? NULL : out[FGT_MFX], what);
+        fgt_encode_frames(cb3, fgt_oracle, tp, tc, FGT_ORACLE, out[FGT_ORACLE], fgt_flow ? NULL : out[FGT_MFX], 0, FGT_NT, what);
         [cb3 commit];
         if (fgt_wait(cb3, what)) {
             if (!R->have_st && !R->have_ste) {
@@ -1463,11 +1471,132 @@ static void fgt_timing(const FGTScene *sc)
     for (int s = 0; s < S_N; s++) free(ms[s]);
 }
 
+// The triplet predicts the held-out real frame from its immediate neighbors.
+// Score all three images on the same full RGB domain, including disocclusions.
+typedef struct { int x, y; double peak, mean, repeat, blend; } FGTTileError;
+
+static void fgt_triplet_tiles(const FGTImg *g, const FGTImg *mid, const FGTImg *prev, const FGTImg *blend)
+{
+    enum { side = 16, count = 5 };
+    FGTTileError worst[count] = {0};
+    int used = 0;
+    for (int y = 0; y < mid->h; y += side) {
+        for (int x = 0; x < mid->w; x += side) {
+            FGTTileError tile = {.x = x, .y = y};
+            int samples = 0;
+            for (int j = y; j < MIN(y + side, mid->h); j++) {
+                for (int i = x; i < MIN(x + side, mid->w); i++) {
+                    const float *pred = fgt_px(g, i, j), *truth = fgt_px(mid, i, j);
+                    const float *rep = fgt_px(prev, i, j), *mix = fgt_px(blend, i, j);
+                    for (int k = 0; k < 3; k++) {
+                        double error = 255.0 * fabs(pred[k] - truth[k]);
+                        tile.peak = fmax(tile.peak, error);
+                        tile.mean += error;
+                        tile.repeat = fmax(tile.repeat, 255.0 * fabs(rep[k] - truth[k]));
+                        tile.blend = fmax(tile.blend, 255.0 * fabs(mix[k] - truth[k]));
+                        samples++;
+                    }
+                }
+            }
+            tile.mean /= samples;
+            int rank = 0;
+            while (rank < used && (worst[rank].peak > tile.peak ||
+                   (worst[rank].peak == tile.peak && worst[rank].mean >= tile.mean))) rank++;
+            if (rank == count) continue;
+            if (used < count) used++;
+            for (int k = used - 1; k > rank; k--) worst[k] = worst[k - 1];
+            worst[rank] = tile;
+        }
+    }
+    puts("  largest 16x16 tile errors, top-left (x,y), absolute RGB in 8-bit codes");
+    for (int k = 0; k < used; k++) {
+        FGTTileError t = worst[k];
+        printf("    (%4d,%3d) generated max %6.2f mean %6.2f, repeat max %6.2f, blend max %6.2f\n",
+               t.x, t.y, t.peak, t.mean, t.repeat, t.blend);
+    }
+}
+
+static void fgt_triplet_score(const char *name, const FGTImg *im, const FGTImg *mid)
+{
+    char b[16];
+    double peak;
+    double psnr = fgt_psnr(im, mid, NULL, &peak);
+    printf("  %-12s PSNR %s dB, luma SSIM %.5f, max RGB error %.2f codes\n",
+           name, fgt_db(b, psnr), fgt_ssim(im, mid), peak * 255.0);
+}
+
+static int fgt_triplet(const char *const paths[3])
+{
+    FGTImg frames[3] = {0}, blend = {0};
+    const char *const roles[] = {"prev", "mid", "next"};
+    int status = 0;
+    for (int i = 0; i < 3; i++) {
+        char desc[256];
+        if (!fgt_load(paths[i], &frames[i], desc, sizeof desc)) { status = 2; break; }
+        fgt_quantize(&frames[i], 8);
+        printf("triplet %s: %s (%s)\n", roles[i], paths[i], desc);
+    }
+    if (!status) {
+        FGTImg *prev = &frames[0], *mid = &frames[1], *next = &frames[2];
+        // The measured middle frame stays on the CPU; only endpoints enter the generator.
+        id<MTLTexture> a = fgt_upload(prev, &fgt_formats[0]), b = fgt_upload(next, &fgt_formats[0]);
+        id<MTLCommandBuffer> cb = [fgt_queue commandBuffer];
+        cb.label = @"framegen-test real triplet";
+        __strong id<MTLBuffer> out[FGT_NT] = {nil}, fx[FGT_NT] = {nil};
+        BOOL ok = a && b && !fgt_has_problem("gpu-error") && [fgt_flow encodeTo:cb prev:a curr:b] && fgt_flow_contract();
+        if (ok) fgt_encode_frames(cb, fgt_flow, a, b, FGT_OURS, out, fx, 1, 2, "real triplet");
+        [cb commit];
+        ok = fgt_wait(cb, "real triplet") && ok;
+        if (!ok || !out[1] || (fgt_mfx && !fx[1])) status = 1;
+        if (ok && out[1]) {
+            blend = fgt_img(mid->w, mid->h);
+            for (size_t i = 0; i < (size_t)mid->w * mid->h * 4; i++)
+                blend.p[i] = (prev->p[i] + next->p[i]) * 0.5f;
+            printf("triplet t=0.5, %dx%d RGBA8 endpoints, reference = real middle\n", mid->w, mid->h);
+            fgt_triplet_score("repeat-prev", prev, mid);
+            fgt_triplet_score("blend-50/50", &blend, mid);
+            for (int v = 0; v < (fgt_mfx ? 2 : 1); v++) {
+                id<MTLBuffer> buf = v ? fx[1] : out[1];
+                if (!buf) continue;
+                int bad;
+                FGTImg im = fgt_from_half(buf, &bad);
+                if (bad) {
+                    fprintf(stderr, "triplet %s: %d unwritten or nonfinite pixels\n", v ? "metalfx" : "ours", bad);
+                    status = 1;
+                } else {
+                    const char *who = v ? "metalfx" : "ours";
+                    fgt_triplet_score(who, &im, mid);
+                    fgt_triplet_tiles(&im, mid, prev, &blend);
+                    if (fgt_opt.out && fgt_opt.png) {
+                        char name[64];
+                        snprintf(name, sizeof name, "triplet-%s.png", who);
+                        fgt_png_img(name, &im, NULL);
+                        snprintf(name, sizeof name, "triplet-%s-diff4.png", who);
+                        fgt_png_img(name, &im, mid);
+                    }
+                }
+                fgt_free(&im);
+            }
+            float stats[8];
+            if (fgt_read_stats(fgt_si, stats))
+                printf("triplet pair: mean |dY| %.4f, cut %.0f, motion %.2f px, failed matches %.3f, fallback %.0f\n",
+                       stats[0], stats[1], stats[2], stats[3], stats[4]);
+        }
+    }
+    for (int i = 0; i < fgt_nchecks; i++) if (!fgt_checks[i].state && !status) status = 1;
+    for (int i = 0; i < 3; i++) fgt_free(&frames[i]);
+    fgt_free(&blend);
+    printf("framegen-test triplet: %s\n", status ? "FAILED" : "measured");
+    return status;
+}
+
 // ---------------------------------------------------------------- main
 
 static void fgt_usage(FILE *f)
 {
     fprintf(f, "usage: framegen-test [options] IMAGE...\n"
+               "       framegen-test [options] --triplet PREV MID NEXT\n"
+               "                         compare real MID with a t=0.5 prediction from PREV and NEXT\n"
                "  --out DIR              write PNGs into DIR (default: none)\n"
                "  --crop X,Y,W,H         take this rectangle of every image first; a 2560x1496 window\n"
                "                         capture of the 1280x720 plane: 0,56,2560,1440\n"
@@ -1505,11 +1634,18 @@ int main(int argc, const char **argv)
         setvbuf(stdout, NULL, _IOLBF, 0);
         const char **images = calloc((size_t)argc, sizeof *images);
         int nimages = 0;
+        const char *triplet[3] = {NULL};
         for (int i = 1; i < argc; i++) {
             const char *a = argv[i];
             if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
                 fgt_usage(stdout);
                 return 0;
+            } else if (!strcmp(a, "--triplet")) {
+                if (triplet[0] || i + 3 >= argc) {
+                    fprintf(stderr, "framegen-test: --triplet takes one PREV MID NEXT group\n");
+                    return 2;
+                }
+                for (int j = 0; j < 3; j++) triplet[j] = argv[++i];
             } else if (!strcmp(a, "--out")) {
                 fgt_opt.out = fgt_arg(argc, argv, &i);
             } else if (!strcmp(a, "--crop")) {
@@ -1558,7 +1694,7 @@ int main(int argc, const char **argv)
                 images[nimages++] = a;
             }
         }
-        if (!nimages) {
+        if ((!nimages && !triplet[0]) || (nimages && triplet[0])) {
             fgt_usage(stderr);
             return 2;
         }
@@ -1585,9 +1721,30 @@ int main(int argc, const char **argv)
         fgt_set_x = fgt_set, fgt_set_x.metalfx = 1;
         fgt_flow = [[FGFlow alloc] initWithDevice:fgt_dev width:FGT_W height:FGT_H settings:&fgt_set];
         fgt_si = [[FGSynth alloc] initWithDevice:fgt_dev width:FGT_W height:FGT_H settings:&fgt_set];
-        fgt_se = [[FGSynth alloc] initWithDevice:fgt_dev width:FGT_W height:FGT_H settings:&fgt_set_e];
+        if (!triplet[0]) fgt_se = [[FGSynth alloc] initWithDevice:fgt_dev width:FGT_W height:FGT_H settings:&fgt_set_e];
         fgt_mfx_supported = [FGMetalFX supportedOn:fgt_dev];
         if (fgt_mfx_supported) fgt_mfx = [[FGMetalFX alloc] initWithDevice:fgt_dev width:FGT_W height:FGT_H settings:&fgt_set_x];
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:FGT_W height:FGT_H mipmapped:NO];
+        d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        d.storageMode = MTLStorageModePrivate;
+        for (int v = 0; v < FGT_NV; v++) {
+            for (int k = 0; k < FGT_NT; k++) {
+                if (triplet[0] && (k != 1 || v == FGT_ORACLE || (v == FGT_MFX && !fgt_mfx))) continue;
+                fgt_outtex[v][k] = [fgt_dev newTextureWithDescriptor:d];
+                if (!fgt_outtex[v][k]) { fprintf(stderr, "framegen-test: cannot allocate output texture\n"); return 1; }
+            }
+        }
+        fgt_nan = [fgt_dev newBufferWithLength:FGT_W * FGT_H * 8 options:MTLResourceStorageModeShared];
+        uint16_t *nan = fgt_nan.contents;
+        if (!nan) { fprintf(stderr, "framegen-test: cannot allocate output sentinel\n"); return 1; }
+        for (size_t i = 0; i < (size_t)FGT_W * FGT_H * 4; i++) nan[i] = 0x7e00;
+        if (triplet[0]) {
+            if (!fgt_queue || !fgt_flow || !fgt_si || (fgt_mfx_supported && !fgt_mfx)) {
+                fprintf(stderr, "framegen-test: could not initialize triplet generator\n");
+                return 1;
+            }
+            return fgt_triplet(triplet);
+        }
         fgt_oracle = [[FGTOracleFlow alloc] initOracleWithDevice:fgt_dev width:FGT_W height:FGT_H scale:(NSUInteger)fgt_set.flow_scale];
         fgt_check(fgt_flow != nil, "FGFlow is made%s", fgt_flow ? "" : ": init returned nil (a stub)");
         fgt_check(fgt_si && fgt_se, "FGSynth is made, interpolating and extrapolating%s", fgt_si && fgt_se ? "" : ": init returned nil (a stub)");
@@ -1596,14 +1753,6 @@ int main(int argc, const char **argv)
         printf("parts: FGFlow %s, FGSynth %s, FGMetalFX %s\n", fgt_flow ? "made" : "STUB (init returned nil)",
                fgt_si && fgt_se ? "made" : "STUB (init returned nil)", !fgt_mfx_supported ? "not supported" : fgt_mfx ? "made" : "STUB (init returned nil)");
 
-        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:FGT_W height:FGT_H mipmapped:NO];
-        d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-        d.storageMode = MTLStorageModePrivate;
-        for (int v = 0; v < FGT_NV; v++)
-            for (int k = 0; k < FGT_NT; k++) fgt_outtex[v][k] = [fgt_dev newTextureWithDescriptor:d];
-        fgt_nan = [fgt_dev newBufferWithLength:FGT_W * FGT_H * 8 options:MTLResourceStorageModeShared];
-        uint16_t *nan = fgt_nan.contents;
-        for (size_t i = 0; i < (size_t)FGT_W * FGT_H * 4; i++) nan[i] = 0x7e00;
         fgt_make_hud();
 
         int loaded = 0;
