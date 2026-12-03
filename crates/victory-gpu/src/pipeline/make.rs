@@ -53,6 +53,9 @@ pub(crate) struct Pending {
     /// whether a draw has used it yet.
     pub(crate) key: String,
     used: AtomicBool,
+    /// mac (`VICTORY_SHADER_AB`): a twin's pipeline, whose graphics state is
+    /// this one's (the state owns pointers into itself, so it is not copied).
+    graphics_of: Option<Arc<Pending>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -91,7 +94,36 @@ impl Pending {
             metal: OnceLock::new(),
             skipped_shader,
             used: AtomicBool::new(false),
+            graphics_of: None,
         }
+    }
+
+    /// mac (`VICTORY_SHADER_AB`, `crate::shader_ab`): `a`'s twin, made from
+    /// `shaders` (each `a` shader's side-B twin) with `a`'s graphics state.
+    pub(crate) fn twin(shaders: Vec<Arc<Shader>>, a: &Arc<Pending>) -> Pending {
+        let made = OnceLock::new();
+        if a.skipped_shader.is_some() {
+            let _ = made.set(None);
+        }
+        Pending {
+            screen: a.screen,
+            key: format!("{}#b", a.key),
+            shaders,
+            graphics: None,
+            queued: AtomicBool::new(false),
+            now: AtomicBool::new(false),
+            taken: AtomicBool::new(false),
+            made,
+            metal: OnceLock::new(),
+            skipped_shader: a.skipped_shader.clone(),
+            used: AtomicBool::new(false),
+            graphics_of: Some(a.clone()),
+        }
+    }
+
+    /// Its graphics state, or its original's (a twin's).
+    fn graphics(&self) -> Option<&GraphicsState> {
+        self.graphics.as_deref().or_else(|| self.graphics_of.as_ref().and_then(|a| a.graphics.as_deref()))
     }
 
     fn make(&self) {
@@ -99,7 +131,7 @@ impl Pending {
             let (started, cpu) = (Instant::now(), super::thread_cpu());
             if crate::metal::on() {
                 let made = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    super::metal::MetalPipeline::new(&self.shaders, self.graphics.as_deref())
+                    super::metal::MetalPipeline::new(&self.shaders, self.graphics())
                 })) {
                     Ok(m) => m,
                     Err(e) => {
@@ -121,7 +153,7 @@ impl Pending {
                 let _ = self.metal.set(made);
                 return None;
             }
-            let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+            let made = HostPipeline::new(&self.shaders, self.graphics());
             #[cfg(feature = "diagnostics")]
             log_built(&self.key);
             let (user, kernel) = super::thread_cpu_since(cpu);
@@ -297,6 +329,15 @@ pub(crate) fn early(p: &Arc<Pending>) {
     if p.made.get().is_none() && !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, false);
+    }
+}
+
+/// mac (`VICTORY_SHADER_AB`): starts twin `b` along with its original `a`
+/// if [`early`] started `a` (the twin of a pipeline first used later starts
+/// at that use, `super::metal_pipeline_side`).
+pub(crate) fn early_twin(b: &Arc<Pending>, a: &Pending) {
+    if a.queued.load(Ordering::Relaxed) && b.made.get().is_none() && !b.shaders.is_empty() {
+        start(b, false);
     }
 }
 

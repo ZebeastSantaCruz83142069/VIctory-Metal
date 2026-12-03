@@ -152,6 +152,7 @@ pub mod root;
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
+mod shader_ab;
 #[cfg(windows)]
 mod shadow;
 #[cfg(any(windows, test))]

@@ -278,6 +278,25 @@ about three times too large from the top left corner (`crates/victory-loader/src
 save, 2 December): it does not size the HUD. A render scale down to 0.2 (the title's own floor) is now accepted, so a
 3840x2160 output can render 1024x576 (`VICTORY_RENDER_SCALE=0.2667`). The known-working alternative is a 3840x2160 output with a lower render scale (about 15 % slower on an M5).
 
+## Comparing translation switches within a run (`VICTORY_SHADER_AB`)
+
+Separate runs of one setting differ by up to 13 % in the cell, and `VICTORY_AB` refuses switches that change shader
+translation. With `VICTORY_SHADER_AB=<changes>` (`crates/victory-gpu/src/shader_ab.rs`) every pipeline gets a twin
+translated with those changes, and `VICTORY_AB=none:10` flips which one the lists record with every 10 s. `<changes>`
+names switches such as `LEGACY_FCMP`, `-LOOSE_MINMAX` or `LEAN` (the seven translator switches of the lean set).
+`crate::ab` was armed by the host's draw count, which the Metal route never moves, so `VICTORY_AB` had not flipped
+there before; it is now armed by title draws.
+
+Still camera, cell, M1 Max (vmb37):
+
+| Run | Side B against side A | Pairs | Result |
+|---|---|---|---|
+| A/A (twins translated as side A already is) | median -0.35 % (-1.2..+0.4) | 8 | the method is unbiased to about 0.5 % |
+| `LEAN` against the launcher's `VICTORY_LOOSE_MINMAX=1` set | median +0.32 % (-17.3..+9.4) | 13 | no gain |
+
+The lean set's better score in separate runs (11.16 against 9.5-10.8) was noise. Twins make every pipeline twice, so
+the first minute after the world is slower with the switch on.
+
 ## Notes for comparisons
 
 - The output size sets the render size: at 1280x720 the title renders 853x480 (its own 2/3); `VICTORY_RENDER_SCALE=0.8`

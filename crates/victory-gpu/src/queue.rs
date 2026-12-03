@@ -839,8 +839,13 @@ extern "system" fn present(
     crate::render_size::presented(frame);
     // mac: `VICTORY_AB` (`crate::ab`): the frame's lines name the side its
     // work ran on, and the side may flip here for the frames after.
+    // On the Metal route the host draws nothing: the title's draws arm it.
     #[cfg(windows)]
-    crate::ab::present(frame, crate::draw::drawn, crate::mac_switches::ab_blocked);
+    crate::ab::present(
+        frame,
+        || if crate::metal::on() { crate::list::title_draws() } else { crate::draw::drawn() },
+        crate::mac_switches::ab_blocked,
+    );
     #[cfg(windows)]
     account_frame(frame);
     #[cfg(windows)]

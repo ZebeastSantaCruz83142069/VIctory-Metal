@@ -90,6 +90,9 @@ impl std::fmt::Debug for Shader {
 
 /// Every container seen, by full content hash.
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+/// mac (`VICTORY_SHADER_AB`, [`crate::shader_ab`]): each shader's twin, translated with side B's options.
+#[cfg(windows)]
+static SHADERS_B: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
@@ -122,6 +125,16 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             })
             .clone()
     };
+    // mac: its twin for side B, while the bytes are at hand (`VICTORY_SHADER_AB`).
+    #[cfg(windows)]
+    if crate::shader_ab::on() {
+        SHADERS_B
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .entry(*full.as_bytes())
+            .or_insert_with(|| Shader::own(stage, bytes, crate::shader_ab::options()));
+    }
     // Written outside the lock every pipeline creation takes.
     #[cfg(windows)]
     if created {
@@ -514,7 +527,7 @@ struct LinkedPair {
 }
 
 #[cfg(windows)]
-type LinkedKey = ([u8; 32], Option<[u8; 32]>);
+type LinkedKey = ([u8; 32], Option<[u8; 32]>, bool);
 
 #[cfg(windows)]
 impl Shader {
@@ -543,7 +556,9 @@ pub(crate) fn translate_linked(
     ps: Option<&Shader>,
 ) -> Option<(Arc<Shader>, Option<Arc<Shader>>)> {
     static LINKED: Mutex<Option<HashMap<LinkedKey, Option<LinkedPair>>>> = Mutex::new(None);
-    let key = (ms.full_hash, ps.map(|p| p.full_hash));
+    // A shader with options of its own (a `VICTORY_SHADER_AB` twin) links
+    // under them, apart from the shared ones.
+    let key = (ms.full_hash, ps.map(|p| p.full_hash), ms.options.is_some());
     if let Some(hit) = LINKED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -554,7 +569,7 @@ pub(crate) fn translate_linked(
             .as_ref()
             .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
     }
-    let options = crate::shader_cache::runtime_options();
+    let options = ms.options.unwrap_or_else(crate::shader_cache::runtime_options);
     let (translated, from_cache) = crate::shader_cache::host_linked(
         &ms.full_hash,
         ps.map(|p| &p.full_hash),
@@ -661,6 +676,10 @@ struct Pipeline {
     /// after ([`alpha_light`]; always false while it is off).
     #[cfg(windows)]
     alpha_light: bool,
+    /// mac (`VICTORY_SHADER_AB`): its twin made from side B's translations
+    /// ([`metal_pipeline_side`]); none while the switch is off.
+    #[cfg(windows)]
+    host_b: Option<Arc<make::Pending>>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -717,6 +736,26 @@ pub(crate) fn metal_pipeline<'a>(this: This) -> Option<&'a metal::MetalPipeline>
         return None;
     }
     make::ready_metal(&pipeline(this).host)
+}
+
+/// [`metal_pipeline`] for a list recording on `VICTORY_AB` side `b`: with
+/// `VICTORY_SHADER_AB` set, side B's is the twin ([`crate::shader_ab`]).
+#[cfg(windows)]
+pub(crate) fn metal_pipeline_side<'a>(this: This, b: bool) -> Option<&'a metal::MetalPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    match (&p.host_b, b) {
+        (Some(twin), true) => make::ready_metal(twin),
+        (Some(twin), false) => {
+            // The twin starts with its original's first use, so that it is
+            // made by the time the side flips.
+            make::begin(twin);
+            make::ready_metal(&p.host)
+        }
+        (None, _) => make::ready_metal(&p.host),
+    }
 }
 
 /// How a dispatch counted in threads (`DispatchX` with flag 0x20) runs
@@ -1045,6 +1084,21 @@ fn hand_out(
     };
     #[cfg(windows)]
     make::early(&host);
+    // mac (`VICTORY_SHADER_AB`): the twin, from each shader's side-B twin
+    // (not for the builder's own forms), made beside it from the start.
+    #[cfg(windows)]
+    let host_b = (crate::shader_ab::on() && threads.is_none())
+        .then(|| {
+            let twins = SHADERS_B.lock().unwrap_or_else(|e| e.into_inner());
+            let twins = twins.as_ref()?;
+            shaders.iter().map(|s| twins.get(&s.full_hash).cloned()).collect::<Option<Vec<_>>>()
+        })
+        .flatten()
+        .map(|b| Arc::new(make::Pending::twin(b, &host)));
+    #[cfg(windows)]
+    if let Some(b) = &host_b {
+        make::early_twin(b, &host);
+    }
     #[cfg(windows)]
     if builder {
         builder::note(&host, threads.is_some());
@@ -1078,6 +1132,8 @@ fn hand_out(
         ray_pass,
         #[cfg(windows)]
         alpha_light,
+        #[cfg(windows)]
+        host_b,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

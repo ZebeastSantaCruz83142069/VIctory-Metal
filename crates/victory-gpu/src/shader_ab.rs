@@ -1,0 +1,189 @@
+//! mac: translation switches compared within one run (`VICTORY_SHADER_AB`, `VICTORY_GPU=metal`).
+//!
+//! `VICTORY_AB` (`crate::ab`) flips a runtime switch every few seconds so that one run measures both sides of it in
+//! the same scene; it refuses switches that change shader translation, since a pipeline is made once. Separate runs
+//! of one setting differ by up to 13 % in the cell (harness ASTRA-LOG, 2 December), so a translation switch worth a
+//! few percent cannot be judged from separate runs. With `VICTORY_SHADER_AB=<changes>` every title pipeline gets a
+//! twin made from translations with this run's options changed as `<changes>` says (side B; side A is this run's
+//! options as the environment sets them), and a list records with the twins while its `VICTORY_AB` side is B. Set
+//! `VICTORY_AB=none:<seconds>` to flip the side (`none` changes nothing else); the frame lines name each frame's side
+//! as with any `VICTORY_AB` run (harness `vm-ab2.py`).
+//!
+//! `<changes>`: names separated by commas, each turning a translation switch on, or off with a leading `-`:
+//! `LEGACY_FCMP`, `GROUP_FENCE`, `LOOSE_MINMAX`, `LOOSE_MED3`, `SHADER_CLEAN` (every clean-up pass), `FAST_MATH`,
+//! `FAST_FLUSH`, `HALVES_FAST_FIRST`, `NATIVE_F16`, `F16_LEAN`, `READ_BLOCKS=<n>` (`-READ_BLOCKS` for none), and
+//! `LEAN` for the first seven together (the lean set of the 3 December runs). Both sides' translations are cached under their own keys; the twins are
+//! made beside the pipelines from the start (twice the pipeline work while the world loads). Diagnostics: off when
+//! unset, and then nothing changes but one load of a `OnceLock` per twin lookup.
+//!
+//! Plain std apart from the options, so its tests run everywhere.
+
+use std::sync::OnceLock;
+
+use victory_shader::emit::{Options, clean};
+
+/// One change `VICTORY_SHADER_AB` names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+    Clean(u32, bool),
+    ReadBlocks(u32),
+    FastMath(bool),
+    FastFlush(bool),
+    FastFirst(bool),
+    NativeF16(bool),
+    F16Lean(bool),
+}
+
+/// The changes `text` names, or why it names none.
+fn parse(text: &str) -> Result<Vec<Change>, String> {
+    let mut out = Vec::new();
+    for item in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (on, name) = match item.strip_prefix('-') {
+            Some(rest) => (false, rest.trim()),
+            None => (true, item.strip_prefix('+').unwrap_or(item).trim()),
+        };
+        let upper = name.to_ascii_uppercase();
+        let (key, value) = match upper.split_once('=') {
+            Some((k, v)) => (k.trim().to_owned(), Some(v.trim().to_owned())),
+            None => (upper.clone(), None),
+        };
+        match key.as_str() {
+            "LEGACY_FCMP" => out.push(Change::Clean(clean::LEGACY_FCMP, on)),
+            "GROUP_FENCE" => out.push(Change::Clean(clean::GROUP_FENCE, on)),
+            "LOOSE_MINMAX" => out.push(Change::Clean(clean::LOOSE_MINMAX, on)),
+            "LOOSE_MED3" => out.push(Change::Clean(clean::LOOSE_MINMAX | clean::LOOSE_MED3, on)),
+            "SHADER_CLEAN" => out.push(Change::Clean(clean::ALL, on)),
+            "FAST_MATH" => out.push(Change::FastMath(on)),
+            "FAST_FLUSH" => out.push(Change::FastFlush(on)),
+            "HALVES_FAST_FIRST" => out.push(Change::FastFirst(on)),
+            "NATIVE_F16" => out.push(Change::NativeF16(on)),
+            "F16_LEAN" => out.push(Change::F16Lean(on)),
+            "READ_BLOCKS" => {
+                let n = if on {
+                    match value.as_deref().map(str::parse::<u32>) {
+                        Some(Ok(n)) if (1..=clean::READ_BLOCKS_MAX).contains(&n) => n,
+                        _ => return Err(format!("READ_BLOCKS needs =1..={}", clean::READ_BLOCKS_MAX)),
+                    }
+                } else {
+                    0
+                };
+                out.push(Change::ReadBlocks(n));
+            }
+            "LEAN" => out.extend([
+                Change::Clean(clean::LOOSE_MINMAX, on),
+                Change::Clean(clean::LEGACY_FCMP, on),
+                Change::Clean(clean::GROUP_FENCE, on),
+                Change::Clean(clean::ALL, on),
+                Change::FastMath(on),
+                Change::FastFlush(on),
+                Change::FastFirst(on),
+            ]),
+            _ => return Err(format!("{name}: not a translation switch VICTORY_SHADER_AB knows")),
+        }
+    }
+    if out.is_empty() {
+        return Err("names no change".into());
+    }
+    Ok(out)
+}
+
+/// `a` with `changes` made.
+fn apply(a: Options, changes: &[Change]) -> Options {
+    let mut b = a;
+    for c in changes {
+        match *c {
+            Change::Clean(bits, true) => b.shader_clean |= bits,
+            Change::Clean(bits, false) => b.shader_clean &= !bits,
+            Change::ReadBlocks(n) => {
+                b.shader_clean = (b.shader_clean & !clean::READ_BLOCKS) | (n << clean::READ_BLOCKS_SHIFT);
+            }
+            Change::FastMath(on) => b.fast_math = on,
+            Change::FastFlush(on) => b.fast_flush = on,
+            Change::FastFirst(on) => b.halves_fast_first = on,
+            Change::NativeF16(on) => b.native_f16 = on,
+            Change::F16Lean(on) => b.f16_lean = on,
+        }
+    }
+    b
+}
+
+/// The changes, when the switch is set, names some, and the Metal route runs.
+fn changes() -> Option<&'static [Change]> {
+    static CHANGES: OnceLock<Option<Vec<Change>>> = OnceLock::new();
+    CHANGES
+        .get_or_init(|| {
+            let text = std::env::var("VICTORY_SHADER_AB").ok()?;
+            #[cfg(windows)]
+            if !crate::metal::on() {
+                tracing::warn!("VICTORY_SHADER_AB is for the Metal route (VICTORY_GPU=metal): off");
+                return None;
+            }
+            match parse(&text) {
+                Ok(c) => {
+                    tracing::info!(changes = ?c, "VICTORY_SHADER_AB: every pipeline gets a twin translated with these changes, used while VICTORY_AB's side is B");
+                    if std::env::var("VICTORY_AB").is_err() {
+                        tracing::warn!("VICTORY_SHADER_AB without VICTORY_AB=none:<seconds>: the side never flips, the twins go unused");
+                    }
+                    Some(c)
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "VICTORY_SHADER_AB refused: off");
+                    None
+                }
+            }
+        })
+        .as_deref()
+}
+
+/// Whether pipelines get twins.
+pub(crate) fn on() -> bool {
+    changes().is_some()
+}
+
+/// Side B's translation options: this run's with the changes made.
+#[cfg(windows)]
+pub(crate) fn options() -> Options {
+    static B: OnceLock<Options> = OnceLock::new();
+    *B.get_or_init(|| apply(crate::shader_cache::runtime_options(), changes().unwrap_or(&[])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_turn_switches_on_and_off() {
+        let c = parse("LEGACY_FCMP, -loose_minmax,FAST_MATH, read_blocks=16").unwrap();
+        assert_eq!(
+            c,
+            vec![
+                Change::Clean(clean::LEGACY_FCMP, true),
+                Change::Clean(clean::LOOSE_MINMAX, false),
+                Change::FastMath(true),
+                Change::ReadBlocks(16),
+            ]
+        );
+        let a = Options { shader_clean: clean::LOOSE_MINMAX | (3 << clean::READ_BLOCKS_SHIFT), ..Options::default() };
+        let b = apply(a, &c);
+        assert_eq!(b.shader_clean, clean::LEGACY_FCMP | (16 << clean::READ_BLOCKS_SHIFT));
+        assert!(b.fast_math && !b.fast_flush);
+        assert_eq!(apply(b, &parse("-READ_BLOCKS,-LEGACY_FCMP").unwrap()).shader_clean, 0);
+    }
+
+    #[test]
+    fn lean_is_the_seven_together() {
+        let b = apply(Options::default(), &parse("LEAN").unwrap());
+        assert_eq!(b.shader_clean, clean::LOOSE_MINMAX | clean::LEGACY_FCMP | clean::GROUP_FENCE | clean::ALL);
+        assert!(b.fast_math && b.fast_flush && b.halves_fast_first && !b.native_f16);
+        let a = apply(b, &parse("-LEAN").unwrap());
+        assert_eq!((a.shader_clean, a.fast_math, a.fast_flush, a.halves_fast_first), (0, false, false, false));
+    }
+
+    #[test]
+    fn unknown_names_and_bad_values_are_refused() {
+        assert!(parse("BOUNDS").is_err());
+        assert!(parse("READ_BLOCKS").is_err());
+        assert!(parse("READ_BLOCKS=99").is_err());
+        assert!(parse(" , ").is_err());
+    }
+}

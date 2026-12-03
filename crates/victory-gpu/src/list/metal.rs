@@ -290,6 +290,9 @@ pub(crate) struct Recording {
     /// The root views the last [`Recording::arguments`] put in its bytes.
     arg_fixes: ArgFixes,
     pipeline: usize,
+    /// mac: the list's `VICTORY_AB` side (`crate::ab`), which picks
+    /// `VICTORY_SHADER_AB`'s twin pipelines ([`Recording::metal_pipeline`]).
+    ab: bool,
     /// Graphics (0) and compute (1) root arguments.
     roots: [Vec<Root>; 2],
     /// The view and sampler heaps.
@@ -359,6 +362,7 @@ fn with_state(this: This, f: impl FnOnce(&mut Recording)) {
     let list = unsafe { &*this.cast::<List>() };
     let mut r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
     let r = r.get_or_insert_with(Recording::default);
+    r.ab = list.ab.load(std::sync::atomic::Ordering::Relaxed);
     f(&mut *r);
 }
 
@@ -369,6 +373,7 @@ fn with(this: This, f: impl FnOnce(&mut Recording)) {
     let list = unsafe { &*this.cast::<List>() };
     let mut r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
     let r = r.get_or_insert_with(Recording::default);
+    r.ab = list.ab.load(std::sync::atomic::Ordering::Relaxed);
     let epoch = crate::metal::memory::move_epoch();
     if r.current.move_epoch == 0 {
         r.current.move_epoch = epoch;
@@ -394,6 +399,11 @@ pub(crate) fn segments(this: This) -> Vec<Arc<Segment>> {
 }
 
 impl Recording {
+    /// The bound pipeline's Metal pipeline on this list's side.
+    fn metal_pipeline<'a>(&self) -> Option<&'a crate::pipeline::metal::MetalPipeline> {
+        crate::pipeline::metal_pipeline_side(self.pipeline as This, self.ab)
+    }
+
     fn reset_pass_state(&mut self) {
         self.pass_rpipe = None;
         self.pass_raster = None;
@@ -1211,7 +1221,7 @@ impl Recording {
     /// expands per-vertex input-layout rectangle buffers (`p.rect_inputs`) into shared
     /// Metal staging buffers for a triangle-list draw of `rects * 6` vertices from 0.
     fn bind_draw_rects(&mut self, expand: Option<(u32, u32)>) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
-        let p = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute)?;
+        let p = self.metal_pipeline().filter(|p| !p.compute)?;
         self.pending_twin_uses.clear();
         let heaps = self.heap_handles();
         let n_stages = p.stages.len();
@@ -1805,7 +1815,7 @@ impl Recording {
     /// list for a pipeline that has one. `None` for other draws; a
     /// rectangle list without a geometry program is dropped (counted).
     fn geometry_draw(&self) -> Result<Option<crate::metal::stream::GeometrySizes>, ()> {
-        let sizes = crate::pipeline::metal_pipeline(self.pipeline as This).and_then(|p| p.geometry);
+        let sizes = self.metal_pipeline().and_then(|p| p.geometry);
         match (self.topology, sizes) {
             (RECTANGLE_LIST, None) => Err(()),
             (RECTANGLE_LIST, Some(s)) => Ok(Some(s)),
@@ -1819,7 +1829,7 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
     super::count_draw();
     with(this, |r| {
         if r.topology == RECTANGLE_LIST
-            && crate::pipeline::metal_pipeline(r.pipeline as This).is_some_and(|p| !p.rect_inputs.is_empty())
+            && r.metal_pipeline().is_some_and(|p| !p.rect_inputs.is_empty())
         {
             let rects = vertices / 3;
             if rects > 0 && instances > 0 && r.bind_draw_rects(Some((rects, first))).is_some() {
@@ -1920,7 +1930,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             }
         }
         let Some(p) = crate::metal::metal()
-            .and(form.or_else(|| crate::pipeline::metal_pipeline(r.pipeline as This)))
+            .and(form.or_else(|| r.metal_pipeline()))
             .filter(|p| p.compute)
         else {
             return;
@@ -2311,7 +2321,7 @@ impl Recording {
             return true;
         }
         if kind == 2 {
-            let Some(p) = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| p.compute) else {
+            let Some(p) = self.metal_pipeline().filter(|p| p.compute) else {
                 return true;
             };
             self.flush_pending_clears();
@@ -2343,7 +2353,7 @@ impl Recording {
         if (kind == 0 || kind == 1)
             && max == 1
             && self.topology == RECTANGLE_LIST
-            && crate::pipeline::metal_pipeline(self.pipeline as This)
+            && self.metal_pipeline()
                 .is_some_and(|p| !p.compute && p.geometry.is_none() && !p.rect_inputs.is_empty())
         {
             let rect_index = if kind == 1 {
