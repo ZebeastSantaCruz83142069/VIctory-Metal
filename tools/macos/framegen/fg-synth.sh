@@ -9,7 +9,7 @@ using namespace metal;
 
 struct fgs_args {
     float scale, cut, reach, t;
-    uint has_confidence, debug;
+    uint has_confidence, debug, quality;
 };
 
 constexpr sampler fgs_linear(coord::pixel, filter::linear, address::clamp_to_edge);
@@ -165,6 +165,38 @@ inline float fgs_consistency(float2 a, float2 b)
     return 1.0f - smoothstep(tolerance, 3 * tolerance, length(a + b));
 }
 
+inline float4 fgs_catmull(float f)
+{
+    float f2 = f*f, f3 = f2*f;
+    return float4(-0.5f*f + f2 - 0.5f*f3, 1 - 2.5f*f2 + 1.5f*f3,
+                  0.5f*f + 2*f2 - 1.5f*f3, -0.5f*f2 + 0.5f*f3);
+}
+
+inline float3 fgs_warped_colour(texture2d<float> image, float2 source, uint quality)
+{
+    if (!quality) return fgs_colour(image.sample(fgs_linear, source).rgb);
+    int2 last = int2(image.get_width(), image.get_height()) - 1;
+    float2 xy = clamp(source - 0.5f, float2(0), float2(last));
+    int2 base = int2(xy);
+    float2 frac = xy - float2(base);
+    if (all(frac == 0)) return fgs_colour(image.read(uint2(base)).rgb);
+    // Cubic lobes can overshoot a bright silhouette. Bound the reconstruction
+    // by the four texels enclosing the sample on each individual channel.
+    float4 wx = fgs_catmull(frac.x), wy = fgs_catmull(frac.y);
+    float3 lo = 1, hi = 0, rgb = 0;
+    for (int y=0; y<4; y++) {
+        float3 row = 0;
+        for (int x=0; x<4; x++) {
+            uint2 q = uint2(clamp(base + int2(x-1, y-1), int2(0), last));
+            float3 v = fgs_colour(image.read(q).rgb);
+            if ((x == 1 || x == 2) && (y == 1 || y == 2)) { lo = min(lo,v); hi = max(hi,v); }
+            row += wx[x]*v;
+        }
+        rgb += wy[y]*row;
+    }
+    return clamp(rgb, lo, hi);
+}
+
 inline float3 fgs_flow_colour(float2 v)
 {
     float hue = atan2(v.y, v.x) * (0.5f / M_PI_F);
@@ -193,7 +225,8 @@ kernel void fgs_warp(texture2d<float> prev [[texture(0)]],
         return;
     }
     if (stats[4] > 0.5f) {
-        result = mix(old, c, min(t, 1.0f));
+        // A whole-frame failure leaves the nearest genuine frame intact.
+        if (a.debug != 2) { out.write(half4(half3(result), 1), pixel); return; }
     } else if (fgs_still(prev, curr, p, fgs_difference(old, c))) {
         result = c;
     } else {
@@ -203,26 +236,31 @@ kernel void fgs_warp(texture2d<float> prev [[texture(0)]],
         float2 prevFromCurr = qc + b;
         float cw = fgs_consistency(b, fgs_motion(forward, prevFromCurr, a.scale));
         float cc = a.has_confidence ? fgs_conf(confidence.sample(fgs_linear, prevFromCurr / a.scale).r) : 1.0f;
-        float3 warpedC = fgs_colour(curr.sample(fgs_linear, qc).rgb);
+        float3 warpedC = all(b == 0) ? c : fgs_warped_colour(curr, qc, a.quality);
         cw *= float(fgs_inside(qc, size) && fgs_inside(prevFromCurr, size));
         if (t > 1) {
             // Nothing in these frames can fill a newly uncovered pixel.
-            result = mix(c, warpedC, cw * smoothstep(0.0f, 0.35f, cc));
+            result = mix(c, warpedC, smoothstep(0.16f, 0.40f, cw * cc));
         } else {
             float2 f = fgs_inverse(forward, p, t, a.scale);
             float2 qp = p - t * f;
             float2 currFromPrev = qp + f;
             float pw = fgs_consistency(f, fgs_motion(backward, currFromPrev, a.scale));
             float pc = a.has_confidence ? fgs_conf(confidence.sample(fgs_linear, qp / a.scale).r) : 1.0f;
-            float3 warpedP = fgs_colour(prev.sample(fgs_linear, qp).rgb);
+            float3 warpedP = all(f == 0) ? old : fgs_warped_colour(prev, qp, a.quality);
             pw *= float(fgs_inside(qp, size) && fgs_inside(currFromPrev, size));
+            // Confidence is sampled bilinearly across tiles. Feather from an
+            // unwarped real pixel to the warp only if either direction has a
+            // reliable correspondence. With zero motion, retain the real pixel.
+            float trust = smoothstep(0.16f, 0.40f, max(pw * pc, cw * cc));
+            if (all(f == 0) && all(b == 0)) trust = 0;
             // Check each source against its own predicted opposite endpoint,
             // so only the mismatching side loses weight at an occlusion.
             float pd = fgs_difference(warpedP, fgs_colour(curr.sample(fgs_linear, currFromPrev).rgb));
             float cd = fgs_difference(warpedC, fgs_colour(prev.sample(fgs_linear, prevFromCurr).rgb));
             pw *= (1 - t) * (0.1f + 0.9f * pc) / (1 + 20 * pd);
             cw *= t * (0.1f + 0.9f * cc) / (1 + 20 * cd);
-            if (pw + cw > 0.015f) result = (pw * warpedP + cw * warpedC) / (pw + cw);
+            if (pw + cw > 0.015f) result = mix(result, (pw * warpedP + cw * warpedC) / (pw + cw), trust);
         }
     }
     if (a.debug == 2) result = mix(result, fgs_flow_colour(fgs_motion(forward, p, a.scale)), 0.5f);
@@ -233,9 +271,9 @@ MSL
 cat <<'OBJC'
 typedef struct {
     float scale, cut, reach, t;
-    uint32_t has_confidence, debug;
+    uint32_t has_confidence, debug, quality;
 } fgs_args;
-_Static_assert(sizeof(fgs_args) == 24, "fgs_args must match the Metal parameter block");
+_Static_assert(sizeof(fgs_args) == 28, "fgs_args must match the Metal parameter block");
 
 static id<MTLComputePipelineState> fgs_pipeline(id<MTLDevice> d, id<MTLLibrary> lib, NSString *name)
 {
@@ -264,6 +302,7 @@ static id<MTLComputePipelineState> fgs_pipeline(id<MTLDevice> d, id<MTLLibrary> 
     _height = h;
     _args.cut = s->cut;
     _args.debug = (uint32_t)s->debug;
+    _args.quality = (uint32_t)fg_env_int("VICTORY_METAL_FRAMEGEN_QUALITY", 0, 0, 1);
     // The first luma level covers two source pixels per axis. At each
     // coarser level the reliable per-axis search reach doubles.
     NSUInteger lw = (w + 1) / 2, lh = (h + 1) / 2;
