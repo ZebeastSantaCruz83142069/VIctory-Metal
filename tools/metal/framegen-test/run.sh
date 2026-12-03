@@ -17,8 +17,17 @@ while [ $# -gt 0 ]; do
     esac
 done
 [ -n "$out" ] || out=$(mktemp -d "${TMPDIR:-/tmp}/framegen-test.XXXXXX")
-if [ "$build_only" = 0 ] && pgrep -qf 'RobloxPlayer.*-protocolString'; then
-    echo "run.sh: Roblox is active; leave the GPU test in the queue" >&2
+# Match executable names as well as arguments. Shells monitoring a run can
+# legitimately contain both names and the launch flags in their command text.
+game_active() {
+    ps -axo ucomm=,args= | awk '
+        ($1 == "RobloxPlayer" && /-protocolString/) ||
+        ($1 ~ /^(victory-vm|victory|game_scarlett.*)\.exe$/) ||
+        ($1 ~ /^(wine|wine64|wine64-preloader|wine-preloader)$/ && /game_scarlett/) { active = 1 }
+        END { exit !active }'
+}
+if [ "$build_only" = 0 ] && game_active; then
+    echo "run.sh: a game is active; leave the GPU test in the queue" >&2
     exit 1
 fi
 mkdir -p "$out"
@@ -27,5 +36,5 @@ cat "$here/framegen_test.m" >> "$out/framegen_test_all.m"
 /usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -Wall -Wno-unused-function -x objective-c "$out/framegen_test_all.m" -framework Metal -framework Foundation -framework QuartzCore -framework ImageIO -framework CoreGraphics -framework UniformTypeIdentifiers -weak_framework MetalFX -o "$out/framegen-test"
 echo "run.sh: built $out/framegen-test"
 if [ "$build_only" = 1 ]; then exit 0; fi
-if pgrep -qf 'game_scarlett|RobloxPlayer.*-protocolString'; then echo "run.sh: the game is running; run this when it isn't" >&2; exit 1; fi
+if game_active; then echo "run.sh: the game is running; run this when it isn't" >&2; exit 1; fi
 exec "$out/framegen-test" --out "$out" "$@"
