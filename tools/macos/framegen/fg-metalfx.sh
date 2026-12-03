@@ -135,14 +135,13 @@ kernel void fgx_compose(texture2d<float, access::read> made [[texture(0)]],
     c = float4(select(float3(0), c.rgb, isfinite(c.rgb)), 1);
     float4 old = prev.read(p);
     old = float4(select(float3(0), old.rgb, isfinite(old.rgb)), 1);
-    if (stats[1] > 0.5f) {
+    if (stats[1] > 0.5f || stats[4] > 0.5f) {
         out.write(a.t < 0.5f ? old : c, p);
         return;
     }
-    bool fallback = stats[4] > 0.5f;
-    float4 r = fallback ? mix(old, c, a.t) : made.read(p);
-    if (!all(isfinite(r))) r = mix(old, c, a.t);
-    if (!fallback && a.keep != 0u && all(abs(old.rgb - c.rgb) <= a.still)) {
+    float4 r = made.read(p);
+    if (!all(isfinite(r))) r = a.t < 0.5f ? old : c;
+    if (a.keep != 0u && all(abs(old.rgb - c.rgb) <= a.still)) {
         bool still = true;
         int2 last = int2(int(a.w) - 1, int(a.h) - 1);
         for (int dy = -1; dy <= 1 && still; dy++) {
