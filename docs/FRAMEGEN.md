@@ -260,3 +260,7 @@ The queue supplies real-game results for this table. The synthetic tool reports 
 | `vfg1-off-a`, cell walking route, vmfg1 `8aa4463a` | 11.28 (p10 9.73) | unmeasured | off | 0 | World and movement confirmed. Horizontal bars visible on the sunlit shoulder |
 
 The first off bracket recorded 1,595 game frames. Median frame time was 88.4 ms, p95 120.1 ms and p99 158.8 ms. One frame reached 268.4 ms. The median 5-second-window `present_ms` was 0.17 ms. The matching game executable and bridge passed all 55 Metal bridge tests.
+
+The first x2 run on vmfg2 reached the walking route and captured three distinct world views. All 1,161 scored drawable callbacks returned zero. That run supplies no display interval or latency measurement. At gameplay +60 s, horizontal bands remained on the shoulder. The camera showed a different angle in the off capture. The run used bridge `9fa2d4e56ae8` from `9badbe6b` with the vmb40 executable.
+
+The vmfg1 offline suite passed 22 of 24 checks across RGBA8 and RGB10A2. Custom synthesis passed the synthetic pan, HUD, still and cut cases in both formats. Image review found a seam near the frame edge on the 120 px pan and a tear at the moving patch’s leading edge. The forward flow error inside the moving patch reached 56.5 px at p95. Both MetalFX pan checks failed. Its first-pair midpoint matched the current endpoint across every RGB pixel of five motion cases. The captured 720p fixture took 0.284 ms median for optical flow, 0.433 ms for flow and one custom midpoint combined, and 2.251 ms for the MetalFX midpoint stage alone.
