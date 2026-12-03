@@ -719,6 +719,15 @@ pub(crate) fn shader_clean() -> u32 {
             } else {
                 0
             };
+        let passes = passes
+            | if setting(std::env::var("VICTORY_GROUP_FENCE").ok().as_deref(), false) {
+                victory_shader::emit::clean::GROUP_FENCE
+            } else {
+                0
+            };
+        if passes & victory_shader::emit::clean::GROUP_FENCE != 0 {
+            tracing::info!("VICTORY_GROUP_FENCE=1: thread-group barriers fence UAVs for the group where no device-wide coherence is needed");
+        }
         if passes & victory_shader::emit::clean::LEGACY_FCMP != 0 {
             tracing::info!("VICTORY_LEGACY_FCMP=1: legacy multiplies test their operands for zero with float compares");
         }
@@ -820,6 +829,8 @@ mod shader_clean_tests {
         assert_eq!(READ_BLOCKS & (ALL | LOOSE_MINMAX | LOOSE_MED3), 0);
         use victory_shader::emit::clean::LEGACY_FCMP;
         assert_eq!(LEGACY_FCMP & (ALL | LOOSE_MINMAX | LOOSE_MED3 | READ_BLOCKS), 0);
+        use victory_shader::emit::clean::GROUP_FENCE;
+        assert_eq!(GROUP_FENCE & (ALL | LOOSE_MINMAX | LOOSE_MED3 | READ_BLOCKS | LEGACY_FCMP), 0);
     }
 }
 

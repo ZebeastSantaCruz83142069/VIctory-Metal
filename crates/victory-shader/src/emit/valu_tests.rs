@@ -3039,6 +3039,23 @@ fn v_mul_legacy_f32_with_float_compares_gives_the_same_bits() {
     });
 }
 
+/// Mac (`lower::Mac::group_fence`): in a program that writes a UAV and has
+/// no cross-group coherence, `s_barrier` fences UAVs for the group; the
+/// translation changes and still runs, with the same result.
+#[test]
+fn a_group_fenced_barrier_translates_apart_and_runs() {
+    // s_barrier; v_mov_b32 v0, v1
+    let body = [0xBF8A_0000, vop1(0x001, 0, vgpr(1))];
+    let plain = build_valu_cs(&body);
+    let group = try_build_valu_cs_mac(&body, lower::Mac { group_fence: true, ..Default::default() }).expect("build");
+    assert_ne!(plain.dxil, group.dxil, "the switch changes the barrier");
+    for shader in [&plain, &group] {
+        run_cases(shader, &[[0x1234_5678, 0, 0, 0], [7, 0, 0, 0]], |backend, _, inp, got| {
+            assert_eq!(got, inp[0], "{backend}");
+        });
+    }
+}
+
 #[test]
 fn v_cvt_f32_f64_matches_ieee754() {
     // v_cvt_f32_f64 v0, v[1:2] (VOP1 opcode 0x00f -> VOP3 opcode 0x18f).

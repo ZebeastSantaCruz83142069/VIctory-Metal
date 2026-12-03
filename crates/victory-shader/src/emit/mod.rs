@@ -1085,6 +1085,10 @@ pub mod clean {
     /// Not a pass: the zero tests of legacy multiplies as the host's float
     /// compares (`lower::Mac::legacy_fcmp`, `VICTORY_LEGACY_FCMP=1`).
     pub const LEGACY_FCMP: u32 = 1 << 24;
+    /// Not a pass: thread-group barriers fence UAVs for the group where the
+    /// program needs no device-wide coherence (`lower::Mac::group_fence`,
+    /// `VICTORY_GROUP_FENCE=1`).
+    pub const GROUP_FENCE: u32 = 1 << 25;
 }
 
 /// Metal's limit on a mesh shader's outputs per thread group, in bytes
@@ -1632,6 +1636,7 @@ fn emit_form_with(
             loose_med3: options.shader_clean & clean::LOOSE_MED3 != 0,
             read_blocks: ((options.shader_clean & clean::READ_BLOCKS) >> clean::READ_BLOCKS_SHIFT) as u8,
             legacy_fcmp: options.shader_clean & clean::LEGACY_FCMP != 0,
+            group_fence: options.shader_clean & clean::GROUP_FENCE != 0,
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {

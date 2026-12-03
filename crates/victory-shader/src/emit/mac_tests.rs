@@ -158,6 +158,7 @@ const EARLY: Mac = Mac {
     loose_med3: false,
     read_blocks: 0,
     legacy_fcmp: false,
+    group_fence: false,
 };
 
 /// The rule by itself: bit 12, and nothing that D3D's flag would change.
@@ -338,6 +339,7 @@ const WRITERS: Mac = Mac {
     loose_med3: false,
     read_blocks: 0,
     legacy_fcmp: false,
+    group_fence: false,
 };
 
 /// `image_atomic_<op> v[vdata..], v[vaddr:vaddr+1], s[srsrc:srsrc+7]` on a

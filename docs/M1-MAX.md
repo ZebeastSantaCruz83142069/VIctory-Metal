@@ -159,6 +159,50 @@ which now counts an encoder from the end of the one before it, since its start s
   its add, multiply, fused multiply-add and compares flush denormals (`mtl/den`), so the exact form is needed for
   bit-exact results.
 
+## Why the converted shaders are slow: what the AGX code shows (2 December, night)
+
+Disassembled with dougallj/applegpu (`28dd8046`; harness `mtl/agx`: each IR-cache entry's metallib compiled into a
+binary archive for this GPU, the code extracted and disassembled; `agxcensus.sh` over every entry a run loaded,
+`hotspill.py` joins a `VICTORY_METAL_GPU_TIMES=2` run's ranking with it through the bridge's IR keys):
+
+- **Spills.** In the slow min/max chains the GPU compiler hoists every texture read above the arithmetic, runs out
+  of registers (r123) and spills each result: a read, a wait, a stack store, about 3,000 extra loads and stores in
+  the dilate. A branch the compiler cannot rule out, after each batch of reads, whose taken side stores the running
+  results, stops it (msclab: 4.8 ms to 0.17 ms for a multiply-min chain, 0.49 ms for the exact form); fences, fences
+  inside such a branch, and reading in batches do not. `VICTORY_READ_BLOCKS=N` puts that branch into translated
+  compute programs (below).
+- **The census** of the 2,698 converted programs a cell run loads: 891 compute and 46 vertex programs compile with
+  `metal-compile-tool` (fragment programs need a render pipeline and abort it). 468 compute programs have stack
+  operations, ~300 of them very large (30-50k AGX instructions, ~1,000 reads). Most of the hot ones do not spill.
+- **The hot compute programs are mostly translation overhead.** Gameplay-only exclusive times
+  (`vm-gputimes.py --from-marker`), with their instruction mix:
+
+| Program | Exclusive a frame | Dispatches | AGX instructions | Float / integer, select, move | What the integer work is |
+|---|---|---|---|---|---|
+| `512416d975ace48b` (skinning) | 20.7 ms | 200 x 103 us | 24,015 | 30 % / 54 % | bounds checks of 1,093 buffer loads (two compare-selects each), 2,248 guarded legacy multiplies, one branch and load wait per bone |
+| `f8425d3c03df62a0`, `0709e8356abd9082` (MatMul family) | 17.6, 14.3 ms | 46 x 383 us, 101 x 141 us | 7,549 | 5 % / 91 % | exact f32-to-f16 rounding in integer code around every f32 multiply-add |
+| `7de0f9db96ddd295` | 4.9 ms | 155 x 32 us | 2,194 | 6 % / 82 % | the same f16 rounding; 90 memory barriers (each device-scope UAV fence at a group barrier is a run of 11) |
+
+  With concurrent compute (`SERIAL_COMPUTE=0`) the low-occupancy MatMul dispatches overlap other work, which is why
+  native f16 did not move fps.
+- **A normal frame** (`VICTORY_METAL_GPU_TIMES=1`, still camera, ~11.7 fps): compute 35.8 ms in 79 encoders (3,498
+  dispatches), render 25.5 ms in 127 passes (55.6 at 1024x576 = 18.3 ms), blit 0.9 ms, idle between encoders 13.5 ms,
+  10.1 ms of it from 56 compute-to-render boundaries a frame at ~180-260 us each (gapbench measures 30-50 us; a render
+  pass is timed from its vertex stage, so mesh-stage work may hide in that figure).
+
+`VICTORY_LOOSE_MINMAX=1` (bf341594) measured +5 % on two still-camera pairs and 10.98 fps on the route. Switches made
+from these findings, all off by default and keyed into the shader cache (`Options::shader_clean`):
+
+- `VICTORY_READ_BLOCKS=N` (bits 18-23): in compute programs, before the first image, buffer or global read of a new
+  batch after N reads, a branch on `groupId.x == 0xFFFFFFFF` (no dispatch reaches it) to a store, to the host's null
+  raw UAV, of the XOR of the values written since the last boundary. Only where the program already takes views
+  from the heap. Per dispatch at N = 16: the skinning 103 -> 88 us, `0a4eca09` -21 %, `5cf00dc3` +49 % (rare).
+- `VICTORY_LEGACY_FCMP=1` (bit 24): legacy multiplies test their operands for zero with float compares, which read
+  denormals as zero on this GPU; the same bits as the exponent tests on the GPU for 225 edge-case operand pairs
+  (`valu_tests`).
+- `VICTORY_GROUP_FENCE=1` (bit 25): `s_barrier` (and a lone `s_waitcnt_vscnt`) in a program that writes UAVs fences
+  them for the group rather than the device, where the program has no cross-group coherence (`device_sync`).
+
 ## Native f16 with concurrent compute
 
 With `VICTORY_METAL_SERIAL_COMPUTE=0` the facial blendshape network (the MatMul family) runs beside other work and

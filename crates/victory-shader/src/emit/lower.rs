@@ -4447,8 +4447,11 @@ impl<'a> Lower<'a> {
     /// Thread-group sync with a shared-memory fence, and a UAV fence when
     /// the program writes UAVs (the waits before an s_barrier make those
     /// writes visible on the console).
+    /// Mac ([`Mac::group_fence`]): the UAV fence for the group where the
+    /// program has no cross-group coherence (`device_sync`).
     fn group_barrier(&mut self) {
-        let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+        let uav = if self.x.mac.group_fence && !self.device_sync { 4 } else { 2 };
+        let mode = if self.writes_uavs { 1 | uav | 8 } else { 1 | 8 };
         self.barrier_with(self.cur, mode);
     }
 
@@ -4496,7 +4499,10 @@ impl<'a> Lower<'a> {
         let r = match &inst.fields {
             Fields::Sop { .. } if name == "s_waitcnt_vscnt" => {
                 if self.writes_uavs {
-                    self.barrier_with(self.cur, 2);
+                    // Mac (`Mac::group_fence`): for the group where the
+                    // program has no cross-group coherence (`device_sync`).
+                    let uav = if self.x.mac.group_fence && !self.device_sync { 4 } else { 2 };
+                    self.barrier_with(self.cur, uav);
                 }
                 Ok(())
             }

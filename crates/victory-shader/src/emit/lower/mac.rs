@@ -310,6 +310,16 @@ pub(crate) struct Mac {
     /// a select instead of a multiply, two masks, two integer compares, an
     /// or and a select.
     pub legacy_fcmp: bool,
+    /// A thread-group barrier (`s_barrier`) in a program that writes UAVs
+    /// fences them for the group (`dx.op.barrier` mode 1 | 4 | 8) instead of
+    /// for the device (1 | 2 | 8), and a lone `s_waitcnt_vscnt` likewise (4
+    /// instead of 2), where the program has none of the
+    /// cross-group coherence the lowering keeps device-wide (`device_sync`:
+    /// glc memory, cache invalidations, store waits with atomics)
+    /// (`emit::clean::GROUP_FENCE`, `VICTORY_GROUP_FENCE=1`). An `s_barrier`
+    /// orders only its own group; through the converter each device fence
+    /// is a run of eleven AGX memory barriers.
+    pub group_fence: bool,
 }
 
 thread_local! {
