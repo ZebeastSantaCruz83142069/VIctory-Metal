@@ -150,6 +150,9 @@ impl Pending {
                     made = made.is_some(),
                     "metal pipeline made"
                 );
+                if crate::stream_times::on() {
+                    crate::stream_times::made(started.elapsed().as_micros() as u64);
+                }
                 let _ = self.metal.set(made);
                 return None;
             }
@@ -365,7 +368,11 @@ fn wait(p: &Pending, frame: u64) {
             .unwrap_or_else(|e| e.into_inner())
             .0;
     }
-    WAITED_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let waited = started.elapsed().as_micros() as u64;
+    WAITED_US.fetch_add(waited, Ordering::Relaxed);
+    if crate::stream_times::on() {
+        crate::stream_times::waited(waited, p.made.get().is_none());
+    }
 }
 
 /// A screen pass's own wait (see [`screen`]): for `p`, to the end of the

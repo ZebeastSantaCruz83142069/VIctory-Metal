@@ -465,6 +465,7 @@ impl Metal {
             let upload_ms = queue::take_upload_ns() as f64 / 1e6 / frames;
             let (bytes, wraps, refused, crossings, misses) = memory::counts();
             memory::sites::report();
+            crate::stream_times::report(frames);
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
             let times = std::mem::take(&mut p.times_ms);

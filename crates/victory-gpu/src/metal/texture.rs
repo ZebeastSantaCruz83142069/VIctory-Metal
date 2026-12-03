@@ -439,11 +439,15 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     if HAS_UNTRIED.swap(false, Ordering::AcqRel) {
         UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
+    // `VICTORY_METAL_STREAM_TIMES=1` (`crate::stream_times`): scan, take, detile.
+    let timed = crate::stream_times::on().then(std::time::Instant::now);
+    let mut n_viewed = 0u64;
     let (todo, to_detach): (Vec<Arc<MetalTexture>>, Vec<Arc<MetalTexture>>) = {
         let mut viewed = VIEWED.write().unwrap_or_else(|e| e.into_inner());
         if viewed.is_empty() {
             return Vec::new();
         }
+        n_viewed = viewed.len() as u64;
         let mut out = Vec::new();
         let mut detach = Vec::new();
         let mut untracked_indices = Vec::new();
@@ -498,6 +502,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     for t in to_detach {
         t.detach_tracked();
     }
+    let scanned = timed.map(|t0| (t0, std::time::Instant::now(), todo.len() as u64));
     // Phase 1 (single-threaded): attach trackers and take dirty pages without
     // spawning a multi-thread convoy on `watch::PROTECT_SYSCALL`.
     let mut work: Vec<DirtyWork> = Vec::with_capacity(todo.len());
@@ -506,6 +511,10 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             work.push(dw);
         }
     }
+    let taken = scanned.map(|(t0, t1, listed)| {
+        let bytes: usize = work.iter().flat_map(|dw| dw.copy.iter()).map(|&(a, b)| b.saturating_sub(a)).sum();
+        (t0, t1, std::time::Instant::now(), listed, work.len() as u64, bytes as u64)
+    });
     // Phase 2 (parallel): read memory, hash/detile dirty subresources/rows with
     // zero `watch` locks held.
     let stagings: Vec<Staging> = if work.is_empty() {
@@ -568,6 +577,11 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         }
         batch.finish().into_iter().collect()
     };
+    if let Some((t0, t1, t2, listed, with_work, bytes)) = taken {
+        let us = |a: std::time::Instant, b: std::time::Instant| b.duration_since(a).as_micros() as u64;
+        let t3 = std::time::Instant::now();
+        crate::stream_times::refresh(us(t0, t1), us(t1, t2), us(t2, t3), n_viewed, listed, with_work, bytes);
+    }
     stagings
 }
 

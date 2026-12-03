@@ -153,6 +153,7 @@ mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
 mod shader_ab;
+mod stream_times;
 #[cfg(windows)]
 mod shadow;
 #[cfg(any(windows, test))]
