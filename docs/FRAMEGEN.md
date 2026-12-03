@@ -2,9 +2,7 @@
 
 Frame generation shows extra frames made on the GPU from the last two frames the title presented: between them
 (interpolation) or after the newer one (extrapolation). It works on the display side only. The title continues rendering and reading input at its own rate. Generating extra images consumes GPU time. The
-whole of it lives in the Metal bridge (`victory_metal.so`: `tools/macos/metal-bridge.sh` and the parts in
-`tools/macos/framegen/`), behind `VICTORY_METAL_FRAMEGEN`, which is off by default. The PE side, the shader translation
-and every cache stay as they are.
+display implementation lives in the Metal bridge (`tools/macos/metal-bridge.sh` and `tools/macos/framegen/`). `VICTORY_METAL_FRAMEGEN` defaults to off. ABI 15 adds optional PE-side snapshots for motion diagnostics. The translator and cache keys are unchanged.
 
 Status on 3 December 2026: implemented on branch `framegen`. The CPU schedule passes the native and Rosetta tests, including the menu transition and sustained low-rate fallback. GPU and gameplay measurements belong in the Measured section below.
 
@@ -80,6 +78,10 @@ debug 1`. The player's launcher (harness, not in this repository) takes switches
 overrides the file, so `VICTORY_METAL_FRAMEGEN=0` turns it off for one start.
 
 The MetalFX midpoint accepts `VICTORY_METAL_FRAMEGEN_MFX_DEPTH=flat|motion` (default `flat`) and `VICTORY_METAL_FRAMEGEN_MFX_KEEP=0|1|2` (default `1`). The depth mode derives approximate foreground depth from relative motion. Keep mode 1 restores matching static pixels near the interpolator’s result, mode 2 always restores them, and mode 0 uses the interpolator’s result.
+
+### Game motion diagnostic (ABI 15)
+
+`VICTORY_METAL_FRAMEGEN_GAMEMV=diag` enables texture snapshots following the title’s combine-velocity dispatch. The PE records the bound descriptor heap and resolves the submitted texture view. A missing or ambiguous input produces a zero handle. The native bridge reads a 3×3 grid on three successive frame IDs every 120 frames and records the Metal format, dimensions, decoded values and raw bits. The callback reads its private buffer after GPU completion. These values have no assigned motion convention until a still view and a known pan establish their units, sign and jitter. This diagnostic needs a matching PE executable and bridge.
 
 ## The stats line
 
@@ -255,3 +257,6 @@ The queue supplies real-game results for this table. The synthetic tool reports 
 
 | Run | Game fps (median of 5 s windows) | Shown fps (median, stats line) | `fg gpu` ms per game frame | GPU errors | Picture |
 |---|---|---|---|---|---|
+| `vfg1-off-a`, cell walking route, vmfg1 `8aa4463a` | 11.28 (p10 9.73) | unmeasured | off | 0 | World and movement confirmed. Horizontal bars visible on the sunlit shoulder |
+
+The first off bracket recorded 1,595 game frames. Median frame time was 88.4 ms, p95 120.1 ms and p99 158.8 ms. One frame reached 268.4 ms. The median 5-second-window `present_ms` was 0.17 ms. The matching game executable and bridge passed all 55 Metal bridge tests.
