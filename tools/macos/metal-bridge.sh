@@ -1914,6 +1914,41 @@ static id<MTLComputePipelineState> sync_depth_pipeline(u64 mode)
     return mode < 4 ? made[mode] : nil;
 }
 
+// Bridge-owned scratch buffers that a bigger one replaced, or that found no free ring slot. Command buffers keep
+// unretained references, so one dropped while the command buffer being encoded, or one still in flight, names it
+// is freed under the GPU: kIOGPUCommandBufferCallbackErrorInvalidResource or PageFault, for that command buffer and
+// the others in flight with it (vb5-sc0-b 4 + present, vb5-nf-b 1, both while the opening cutscene streamed).
+// VICTORY_METAL_RETIRE_SCRATCH=1 keeps each one until the GPU has finished the serial the command buffer being
+// encoded will get. Each one is logged either way. Called under submit_lock.
+static __strong id<MTLBuffer> retired_buf[64];
+static u64 retired_serial[64];
+static int retired_n;
+static int retire_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("VICTORY_METAL_RETIRE_SCRATCH"); on = e && strcmp(e, "0") != 0; }
+    return on;
+}
+static void retire_buffer(id<MTLBuffer> b, const char *what)
+{
+    if (!b) return;
+    fprintf(stderr, "victory_metal: %s scratch of %.1f MB dropped while serial %llu may use it: %s\n", what,
+            b.length / 1048576.0, last_serial + 1, retire_on() ? "kept until it is done" : "freed now");
+    if (!retire_on()) return;
+    for (int i = 0; i < 64; i++)
+        if (!retired_buf[i]) { retired_buf[i] = b; retired_serial[i] = last_serial + 1; retired_n++; return; }
+    static NSMutableArray *overflow;  // 64 in flight at once: keep the rest for good (a few MB)
+    if (!overflow) overflow = [NSMutableArray new];
+    [overflow addObject:b];
+}
+static void reap_retired(void)
+{
+    if (!retired_n) return;
+    u64 done = event.signaledValue;
+    for (int i = 0; i < 64; i++)
+        if (retired_buf[i] && retired_serial[i] <= done) { retired_buf[i] = nil; retired_n--; }
+}
+
 static id<MTLBuffer> sync_depth_scratch_buf(u64 bytes)
 {
     static id<MTLBuffer> buf;
@@ -1923,6 +1958,7 @@ static id<MTLBuffer> sync_depth_scratch_buf(u64 bytes)
     if (want < (1ull << 20)) want = 1ull << 20;
     id<MTLBuffer> next = [device newBufferWithLength:want options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
     if (!next) return nil;
+    retire_buffer(buf, "sync-depth");
     buf = next;
     cap = want;
     return buf;
@@ -1937,6 +1973,7 @@ static id<MTLBuffer> rect_expand_scratch_buf(u64 bytes)
     if (want < (1ull << 20)) want = 1ull << 20;
     id<MTLBuffer> next = [device newBufferWithLength:want options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
     if (!next) return nil;
+    retire_buffer(buf, "rect-expand");
     buf = next;
     cap = want;
     return buf;
@@ -2672,6 +2709,7 @@ static NTSTATUS submit(void *p)
         // Encoded and committed under the submit lock, in one piece: fence
         // waits are ordered as encoded (see `present`).
         pthread_mutex_lock(&submit_lock);
+        reap_retired();
         id<MTLCommandBuffer> commands;
         const int enc_status = enc_status_on();
         int enc_idx = 0;
@@ -2812,6 +2850,7 @@ static NTSTATUS submit(void *p)
                             break;
                         }
                     }
+                    if (scratch_slot < 0) retire_buffer(scratch, "indirect-clamp");
                 }
             }
             if (scratch) memset(scratch.contents, 0, 16);
@@ -2843,6 +2882,7 @@ static NTSTATUS submit(void *p)
                             break;
                         }
                     }
+                    if (tlab_slot < 0) retire_buffer(tlab, "tlab");
                 }
             }
             if (tlab) {
