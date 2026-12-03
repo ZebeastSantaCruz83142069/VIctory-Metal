@@ -404,6 +404,7 @@ impl Recording {
         self.pass_vb_valid = 0;
     }
 
+    #[track_caller]
     fn translate_cached(&mut self, va: u64, len: u64) -> Option<crate::metal::memory::Place> {
         if va != 0
             && let Some(end_need) = va.checked_add(len.max(1))

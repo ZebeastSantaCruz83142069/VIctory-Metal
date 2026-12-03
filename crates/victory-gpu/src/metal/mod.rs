@@ -464,6 +464,7 @@ impl Metal {
             let gpu_ms = GPU_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             let upload_ms = queue::take_upload_ns() as f64 / 1e6 / frames;
             let (bytes, wraps, refused, crossings, misses) = memory::counts();
+            memory::sites::report();
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
             let times = std::mem::take(&mut p.times_ms);

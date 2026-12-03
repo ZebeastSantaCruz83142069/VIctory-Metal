@@ -114,6 +114,7 @@ fn find(map: &BTreeMap<usize, Wrap>, va: usize) -> Option<Place> {
 /// command submitted again (`stream::Stream::resolved`): its buffer, the
 /// offset in it, the GPU address, and its page-table id; memory no wrap
 /// holds, our scratch. Pins the wrap if called inside [`collecting`].
+#[track_caller]
 pub(crate) fn resolve(va: u64, len: u64) -> (super::Handle, u64, u64, u64, Option<u32>) {
     match translate(va, len) {
         Some(p) => (p.handle, p.offset, p.wrap_offset, p.gpu, p.id),
@@ -443,6 +444,7 @@ impl Drop for WrapCacheGuard {
 /// (else counted in [`crossings`], and the place in the first wrap given).
 /// When called inside [`collecting`], pins the returned wrap while holding
 /// `WRAPS`' read lock so a concurrent `unwrap` cannot bury it first.
+#[track_caller]
 pub(crate) fn translate(va: u64, len: u64) -> Option<Place> {
     translate_checked(va, len).map(|(p, _)| p)
 }
@@ -450,10 +452,14 @@ pub(crate) fn translate(va: u64, len: u64) -> Option<Place> {
 /// Like [`translate`], also reporting whether the returned `Place` is a single
 /// contiguous wrap (safe to range-cache for smaller sub-ranges while
 /// `move_epoch` is unchanged) rather than a multi-wrap span.
+#[track_caller]
 pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
     if va == 0 {
         MISSES.fetch_add(1, Ordering::Relaxed);
         note_miss();
+        if sites::on() {
+            sites::note(sites::NULL, std::panic::Location::caller(), va, len, 0, None);
+        }
         return None;
     }
     if let Some(hit) = WRAP_CACHE.with(|c| {
@@ -493,12 +499,18 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
             None => {
                 CROSSINGS.fetch_add(1, Ordering::Relaxed);
                 note_miss();
+                if sites::on() {
+                    sites::note(sites::CROSSING, std::panic::Location::caller(), va, len, p.left as u64, Some(&*map));
+                }
                 place
             }
         },
         None => {
             MISSES.fetch_add(1, Ordering::Relaxed);
             note_miss();
+            if sites::on() {
+                sites::note(sites::MISS, std::panic::Location::caller(), va, len, 0, Some(&*map));
+            }
             None
         }
         other => other,
@@ -1489,6 +1501,126 @@ mod tests {
         unsafe {
             VirtualFree(base as *mut _, 0, MEM_RELEASE);
             VirtualFree(dst as *mut _, 0, MEM_RELEASE);
+        }
+    }
+}
+
+/// `VICTORY_METAL_WRAP_SITES=1` (diagnostics, off by default): which call sites ask for title memory no wrap holds
+/// (misses, address 0) or ranges that run past their wrap with no span over them (crossings: the place handed out
+/// is the first wrap's, `left` bytes long, so a consumer using `len` bytes reads past its buffer). Each crossing and
+/// each site's first miss is described (where the run of adjacent wraps stops: a gap, and the memory there as
+/// `VirtualQuery` sees it, or a run Metal would not wrap); [`sites::report`] logs the tally per site every 5 s.
+pub(crate) mod sites {
+    use std::collections::BTreeMap;
+    use std::panic::Location;
+    use std::sync::{Mutex, OnceLock};
+
+    use super::Wrap;
+
+    pub(crate) const MISS: usize = 0;
+    pub(crate) const CROSSING: usize = 1;
+    pub(crate) const NULL: usize = 2;
+    const KINDS: [&str; 3] = ["miss", "crossing", "null"];
+
+    pub(crate) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_WRAP_SITES"))
+    }
+
+    /// Per (kind, file, line): count since the last report, and in all.
+    static SITES: Mutex<BTreeMap<(usize, &'static str, u32), (u64, u64)>> = Mutex::new(BTreeMap::new());
+    static DESCRIBED: Mutex<u64> = Mutex::new(0);
+
+    pub(crate) fn note(kind: usize, at: &'static Location<'static>, va: u64, len: u64, left: u64, map: Option<&BTreeMap<usize, Wrap>>) {
+        let first = {
+            let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
+            let e = sites.entry((kind, at.file(), at.line())).or_default();
+            e.0 += 1;
+            e.1 += 1;
+            e.1 == 1
+        };
+        let describe = {
+            let mut n = DESCRIBED.lock().unwrap_or_else(|e| e.into_inner());
+            let go = kind == CROSSING && (*n < 60 || (*n).is_multiple_of(500)) || first;
+            if kind == CROSSING {
+                *n += 1;
+            }
+            go
+        };
+        if describe {
+            let why = map.map_or_else(String::new, |m| why(m, va as usize, len as usize));
+            tracing::warn!(
+                kind = KINDS[kind],
+                site = format_args!("{}:{}", at.file(), at.line()),
+                va = format_args!("{va:#x}"),
+                len,
+                left,
+                why = why.as_str(),
+                "metal: title memory past its wrap"
+            );
+        }
+    }
+
+    /// Where the run of adjacent wraps from `va` stops before `va + len`.
+    fn why(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> String {
+        let end = va.saturating_add(len);
+        let Some((&first, w)) = map.range(..=va).next_back().filter(|(s, w)| **s + w.len > va) else {
+            let next = map.range(va..).next().map_or(0, |(s, _)| s - va);
+            return format!("no wrap holds it (next wrap +{next:#x}); {}", query(va));
+        };
+        let mut run_end = first + w.len;
+        let mut pieces = 1;
+        let mut sections = std::collections::BTreeSet::new();
+        sections.insert(w.handle);
+        while run_end < end {
+            match map.get(&run_end) {
+                Some(n) => {
+                    sections.insert(n.handle);
+                    run_end += n.len;
+                    pieces += 1;
+                }
+                None => {
+                    let next = map.range(run_end..).next().map_or(0, |(s, _)| s - run_end);
+                    return format!(
+                        "gap at +{:#x} after {pieces} wraps ({} buffers), next wrap +{next:#x} past it; there: {}",
+                        run_end - va,
+                        sections.len(),
+                        query(run_end)
+                    );
+                }
+            }
+        }
+        format!("run of {pieces} wraps over {} buffers reaches the end: span refused", sections.len())
+    }
+
+    fn query(at: usize) -> String {
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a query of our own address space.
+        if unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            return "VirtualQuery failed".into();
+        }
+        format!(
+            "state {:#x} type {:#x} protect {:#x}, region {:#x} + {:#x} (alloc base {:#x})",
+            info.State, info.Type, info.Protect, info.BaseAddress as usize, info.RegionSize, info.AllocationBase as usize
+        )
+    }
+
+    /// The tally per site since the last call (every 5 s from the frame summary).
+    pub(crate) fn report() {
+        if !on() {
+            return;
+        }
+        let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut line = String::new();
+        for ((kind, file, l), (now, all)) in sites.iter_mut() {
+            if *now != 0 {
+                line.push_str(&format!(" {} {file}:{l} {now} ({all});", KINDS[*kind]));
+                *now = 0;
+            }
+        }
+        if !line.is_empty() {
+            tracing::info!("metal: title memory past its wrap by site (5 s, in all):{line}");
         }
     }
 }
