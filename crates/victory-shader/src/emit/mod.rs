@@ -1075,6 +1075,13 @@ pub mod clean {
     /// (`lower::Mac::loose_med3`, `VICTORY_LOOSE_MINMAX=2`), keyed apart from
     /// [`LOOSE_MINMAX`] alone.
     pub const LOOSE_MED3: u32 = 1 << 17;
+    /// Not a pass: read boundaries in compute programs, one after every
+    /// `(shader_clean >> READ_BLOCKS_SHIFT) & READ_BLOCKS_MAX` reads
+    /// (`lower::Mac::read_blocks`, `VICTORY_READ_BLOCKS=N`), in the same
+    /// word so the shader cache keys on N.
+    pub const READ_BLOCKS_SHIFT: u32 = 18;
+    pub const READ_BLOCKS_MAX: u32 = 63;
+    pub const READ_BLOCKS: u32 = READ_BLOCKS_MAX << READ_BLOCKS_SHIFT;
 }
 
 /// Metal's limit on a mesh shader's outputs per thread group, in bytes
@@ -1620,6 +1627,7 @@ fn emit_form_with(
             read_marks_verify: options.host_read_marks && options.read_marks_verify,
             loose_minmax: options.shader_clean & clean::LOOSE_MINMAX != 0,
             loose_med3: options.shader_clean & clean::LOOSE_MED3 != 0,
+            read_blocks: ((options.shader_clean & clean::READ_BLOCKS) >> clean::READ_BLOCKS_SHIFT) as u8,
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {

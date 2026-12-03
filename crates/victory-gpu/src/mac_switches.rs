@@ -707,6 +707,16 @@ pub(crate) fn shader_clean() -> u32 {
         // with `=1` are kept apart: the build may pin the translator hash).
         let loose = std::env::var("VICTORY_LOOSE_MINMAX").ok();
         let passes = passes | loose_minmax_bits(loose.as_deref());
+        // `VICTORY_READ_BLOCKS=N`: in compute programs a read boundary after
+        // every N image, buffer or global reads (the cache keys on N).
+        let blocks = std::env::var("VICTORY_READ_BLOCKS").ok();
+        let passes = passes | read_blocks_bits(blocks.as_deref());
+        if passes & victory_shader::emit::clean::READ_BLOCKS != 0 {
+            tracing::info!(
+                every = (passes & victory_shader::emit::clean::READ_BLOCKS) >> victory_shader::emit::clean::READ_BLOCKS_SHIFT,
+                "VICTORY_READ_BLOCKS: compute programs get a read boundary after every N reads (a never-taken store the GPU compiler cannot hoist reads past)"
+            );
+        }
         if passes & victory_shader::emit::clean::LOOSE_MINMAX != 0 {
             tracing::info!(
                 medians = passes & victory_shader::emit::clean::LOOSE_MED3 != 0,
@@ -718,6 +728,16 @@ pub(crate) fn shader_clean() -> u32 {
         }
         passes
     })
+}
+
+/// [`shader_clean`]'s read-boundary bits from `VICTORY_READ_BLOCKS`: N in
+/// 1..=63 reads per boundary, else none.
+fn read_blocks_bits(v: Option<&str>) -> u32 {
+    use victory_shader::emit::clean::{READ_BLOCKS_MAX, READ_BLOCKS_SHIFT};
+    match v.map(str::trim).and_then(|v| v.parse::<u32>().ok()) {
+        Some(n) if (1..=READ_BLOCKS_MAX).contains(&n) => n << READ_BLOCKS_SHIFT,
+        _ => 0,
+    }
 }
 
 /// [`shader_clean`]'s loose bits from `VICTORY_LOOSE_MINMAX`: `1` minimums
@@ -774,6 +794,19 @@ mod shader_clean_tests {
         assert_eq!(loose_minmax_bits(Some("yes")), 0);
         // Neither is a clean-up pass.
         assert_eq!((LOOSE_MINMAX | LOOSE_MED3) & ALL, 0);
+    }
+
+    #[test]
+    fn the_read_blocks_switch_keeps_n_in_its_own_bits() {
+        use super::read_blocks_bits;
+        use victory_shader::emit::clean::{ALL, LOOSE_MED3, LOOSE_MINMAX, READ_BLOCKS, READ_BLOCKS_SHIFT};
+        assert_eq!(read_blocks_bits(None), 0);
+        assert_eq!(read_blocks_bits(Some("0")), 0);
+        assert_eq!(read_blocks_bits(Some("64")), 0);
+        assert_eq!(read_blocks_bits(Some("many")), 0);
+        assert_eq!(read_blocks_bits(Some(" 21 ")), 21 << READ_BLOCKS_SHIFT);
+        assert_eq!(read_blocks_bits(Some("63")), READ_BLOCKS);
+        assert_eq!(READ_BLOCKS & (ALL | LOOSE_MINMAX | LOOSE_MED3), 0);
     }
 }
 

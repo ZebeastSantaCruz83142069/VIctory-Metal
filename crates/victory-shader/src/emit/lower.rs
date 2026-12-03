@@ -545,6 +545,12 @@ struct Lower<'a> {
     /// the one in force at the instruction being lowered (see [`round16`]).
     round16: Vec<Option<u8>>,
     mode16: Option<u8>,
+    /// Read boundaries ([`Mac::read_blocks`]): the reads since the last one
+    /// in this block, whether arithmetic wrote a vector register after the
+    /// last read, and the values the instructions since then wrote.
+    rb_reads: u32,
+    rb_alu: bool,
+    rb_defs: Vec<Value>,
 }
 
 /// The 16/64-bit round mode (MODE bits 3:2: 0 nearest even, 3 toward zero)
@@ -1171,6 +1177,9 @@ impl<'a> Lower<'a> {
             abort: None,
             round16: round16(p),
             mode16: Some(0),
+            rb_reads: 0,
+            rb_alu: false,
+            rb_defs: Vec::new(),
         }
     }
 
@@ -1880,6 +1889,8 @@ impl<'a> Lower<'a> {
             }
             let mut i = 0;
             self.mode16 = self.round16[b];
+            (self.rb_reads, self.rb_alu) = (0, false);
+            self.rb_defs.clear();
             while i < p.blocks[b].insts.len() {
                 if let Some(&lanes) = self.x.st.discards.get(&(b, i)) {
                     // A pixel's discard: the lanes stay on as helpers.
@@ -1895,8 +1906,14 @@ impl<'a> Lower<'a> {
                 if self.split_barriers.contains(&(b, i)) {
                     self.tgsm_barrier(self.cur);
                 }
+                if self.x.mac.read_blocks > 0 {
+                    self.read_boundary_before(&p.blocks[b].insts[i]);
+                }
                 self.level = self.cur;
                 self.inst(b, i)?;
+                if self.x.mac.read_blocks > 0 {
+                    self.read_boundary_after(&p.blocks[b].insts[i]);
+                }
                 self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     for j in i + 1..end {
@@ -3722,6 +3739,93 @@ impl<'a> Lower<'a> {
             _ => return Err("a result without a register"),
         }
         Ok(())
+    }
+
+    /// An image, buffer or global read ([`Mac::read_blocks`]).
+    fn is_vector_read(inst: &Inst) -> bool {
+        let n = inst.name();
+        ["image_load", "image_sample", "image_gather4", "buffer_load_", "tbuffer_load_", "global_load_"]
+            .iter()
+            .any(|p| n.starts_with(p))
+    }
+
+    /// Before `inst` in a compute program: a read boundary
+    /// ([`Lower::read_boundary`]) when `inst` is a read that starts a new
+    /// batch (arithmetic since the last read) after [`Mac::read_blocks`] or
+    /// more reads since the last boundary.
+    fn read_boundary_before(&mut self, inst: &Inst) {
+        if self.x.native.stage != HwStage::Cs || !Self::is_vector_read(inst) {
+            return;
+        }
+        if self.rb_reads >= u32::from(self.x.mac.read_blocks) && self.rb_alu {
+            self.read_boundary();
+            self.rb_reads = 0;
+            self.rb_defs.clear();
+        }
+    }
+
+    /// After `inst` in a compute program: counts reads and keeps the vector
+    /// registers' values written since the last read boundary.
+    fn read_boundary_after(&mut self, inst: &Inst) {
+        if self.x.native.stage != HwStage::Cs {
+            return;
+        }
+        let read = Self::is_vector_read(inst);
+        if read {
+            self.rb_reads += 1;
+            self.rb_alu = false;
+        }
+        for &(reg, value) in &inst.writes {
+            if let Reg::V(_) = reg {
+                self.rb_alu |= !read;
+                self.rb_defs.push(value);
+            }
+        }
+    }
+
+    /// A read boundary ([`Mac::read_blocks`]): in a group whose host group
+    /// id is `0xFFFFFFFF`, which no dispatch reaches, the last (at most 128)
+    /// values the instructions since the last boundary wrote go, folded into
+    /// one dword, to the host's null raw buffer view (writes to it are
+    /// dropped). The GPU compiler cannot rule the store out, so it works
+    /// them out before the branch instead of hoisting the reads after it
+    /// above them and spilling. Only where the program takes views from the
+    /// heap already ([`Lowered::heap`]: the host binds it); the store leaves
+    /// [`Lowered::heap_writes`] as it was.
+    fn read_boundary(&mut self) {
+        if !self.heap[0] {
+            return;
+        }
+        let vals: Vec<V> = self
+            .rb_defs
+            .iter()
+            .rev()
+            .take(128)
+            .filter_map(|v| match self.vals.get(v) {
+                Some(Val::I32(x)) => Some(*x),
+                _ => None,
+            })
+            .collect();
+        let Some((&first, rest)) = vals.split_first() else {
+            return;
+        };
+        let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else {
+            return;
+        };
+        let c = self.cur;
+        let never = self.s.m.i32(u32::MAX);
+        let go = self.s.m.cmp(c, pred::EQ, group, never);
+        let at = self.begin_guarded(Some(go));
+        let c = self.cur;
+        let x = rest.iter().fold(first, |x, &v| self.s.m.bin(c, Bin::Xor, x, v));
+        let null = self.s.m.i32(super::NULL_BUFFER_VIEW - 1);
+        let h = self.s.heap_handle(c, null, false, false, (11 | 0x1000, 0));
+        self.s.flags |= flags::RAW_BUFFERS;
+        let (iu, zero, void) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(0), self.s.t.void);
+        let (mask, align) = (self.s.m.i8(1), self.s.m.i32(4));
+        self.s
+            .op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, zero, iu, x, iu, iu, iu, mask, align]);
+        self.end_guarded(at, &[]);
     }
 
     /// Starts code only the lanes where `guard` holds run (a store under a

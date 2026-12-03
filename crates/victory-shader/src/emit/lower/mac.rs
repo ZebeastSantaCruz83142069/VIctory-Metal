@@ -290,6 +290,17 @@ pub(crate) struct Mac {
     /// (the least of the three), but no flush and no signed-zero fix-up
     /// (`emit::clean::LOOSE_MED3`, `VICTORY_LOOSE_MINMAX=2`).
     pub loose_med3: bool,
+    /// In compute programs, a read boundary before the first image, buffer
+    /// or global read after every `read_blocks` of them (0: none; at a new
+    /// batch, past arithmetic since the last read): a branch on a host group
+    /// id no dispatch reaches (`0xFFFFFFFF`) to a store, to the host's null
+    /// raw buffer view, of what the instructions since the last boundary
+    /// wrote (`emit::clean::READ_BLOCKS`, `VICTORY_READ_BLOCKS=N`). The
+    /// store the GPU compiler cannot rule out keeps it from hoisting every
+    /// read above all the arithmetic and spilling what it read (harness
+    /// `mtl/msclab`: the 441-read dilate 4.8 ms, 0.17-0.49 ms with one per
+    /// row of 21 reads). Only where the program already uses the heap.
+    pub read_blocks: u8,
 }
 
 thread_local! {
