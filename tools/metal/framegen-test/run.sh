@@ -17,10 +17,15 @@ while [ $# -gt 0 ]; do
     esac
 done
 [ -n "$out" ] || out=$(mktemp -d "${TMPDIR:-/tmp}/framegen-test.XXXXXX")
+if [ "$build_only" = 0 ] && pgrep -qf 'RobloxPlayer.*-protocolString'; then
+    echo "run.sh: Roblox is active; leave the GPU test in the queue" >&2
+    exit 1
+fi
 mkdir -p "$out"
-{ sh "$here/../../macos/framegen/emit.sh" head; cat "$here/framegen_test.m"; } > "$out/framegen_test_all.m"
+sh "$here/../../macos/framegen/emit.sh" head > "$out/framegen_test_all.m"
+cat "$here/framegen_test.m" >> "$out/framegen_test_all.m"
 /usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -Wall -Wno-unused-function -x objective-c "$out/framegen_test_all.m" -framework Metal -framework Foundation -framework QuartzCore -framework ImageIO -framework CoreGraphics -framework UniformTypeIdentifiers -weak_framework MetalFX -o "$out/framegen-test"
 echo "run.sh: built $out/framegen-test"
 if [ "$build_only" = 1 ]; then exit 0; fi
-if pgrep -qf game_scarlett; then echo "run.sh: the game is running; run this when it isn't" >&2; exit 1; fi
+if pgrep -qf 'game_scarlett|RobloxPlayer.*-protocolString'; then echo "run.sh: the game is running; run this when it isn't" >&2; exit 1; fi
 exec "$out/framegen-test" --out "$out" "$@"

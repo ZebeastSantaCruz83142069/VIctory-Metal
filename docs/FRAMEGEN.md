@@ -15,9 +15,9 @@ the parts' contract (`tools/macos/framegen/fg-api.sh`). The costs are budgets un
 For each real frame, at the bridge's `present()` of the title's frame:
 
 1. **History copy.** On the GPU, the game plane the title presents (its 1280x720 output, gamma-encoded SDR) is copied
-   into a small ring of history textures. The copy comes after the title's work on the plane (the present's fence)
+   into a ring of tracked RGBA16Float textures. The copy comes after the title's work on the plane (the present's fence)
    and before the title overwrites the plane with the next frame (the bridge's resources are untracked). The two
-   newest copies are the pair, `prev` and `curr`. The HUD's overlay plane is not copied.
+   newest copies are the pair, `prev` and `curr`. The core copies the current HUD overlay separately for display over each member of the group.
 2. **Flow** (FGFlow). Block-matching optical flow runs between `prev` and `curr` at half resolution (a 640x360 field;
    `FLOW_SCALE=4` gives 320x180). It works coarse to fine over a pyramid, searching `SEARCH` pixels at the coarsest
    level. The output is a forward field (prev to curr), a backward field (curr to prev), both in full-resolution
@@ -25,7 +25,7 @@ For each real frame, at the bridge's `present()` of the title's frame:
    frame's pyramid is kept for the next pair. Motion is estimated from colour alone: the title's own depth and
    motion vectors are not used.
 3. **Scene cuts** (FGSynth, on the GPU). For each pair, the mean luma change between `prev` and `curr` is computed.
-   Above `CUT` (0.15), the pair counts as a cut. The GPU decides this with no CPU wait and writes the result to a small
+   A cut requires both mean change above `CUT` (0.15) and a change in the regional luminance histograms. The GPU decides this with no CPU wait and writes the result to a small
    stats buffer that is read after the command buffer completes. On a cut, each generated frame is a copy of the
    nearer real frame (`curr` when extrapolating), so the screen repeats a frame rather than morphing between two
    shots.
@@ -37,7 +37,7 @@ For each real frame, at the bridge's `present()` of the title's frame:
    display's refresh. Interpolation shows t = 1/n ... (n-1)/n and then the real frame. Extrapolation shows the real
    frame and then t = 1 + 1/n ... Every shown frame gets its own present pass and drawable, scheduled with
    `presentDrawable:atTime:`. A frame is shown alone (counted as skipped) when it is the first frame, when it follows
-   a hitch (no frame for over about 250 ms), or when its generated frames could not be shown in time.
+   a hitch (no frame for over about 250 ms), or when its generated frames could not be shown in time. Two seconds below 6.5 fps suspend generation. Two seconds above 7 fps restore it.
 6. **Present** (core). Every shown frame, generated or real, goes through the bridge's present pass. That pass scales
    the frame to the drawable and composites the title's HUD overlay plane over it unwarped, so the HUD changes at game
    rate.
@@ -228,7 +228,7 @@ so the shader caches stay warm. It runs on the launcher's set (Series X, `VICTOR
 `VICTORY_RENDER_SCALE=0.8`, `VICTORY_METAL_SERIAL_COMPUTE=0`, `VICTORY_METAL_RETIRE_SCRATCH=1`,
 `VICTORY_METAL_ARCHIVE=0`, `VICTORY_METAL_INDIRECT_BARRIER=1`, `VICTORY_LOOSE_MINMAX=1`). Each game uses the cell save
 and the walking route, scored over 150 s of gameplay, with a capture every 10 s (every 5 s for `DEBUG=3`). The exact
-queue lines are in the harness, `agents/framegen/harness/queue-lines.txt`.
+queue lines are in the harness, `agents/framegen/queue-lines.txt`.
 
 | # | Run | What it answers |
 |---|---|---|
@@ -240,11 +240,12 @@ queue lines are in the harness, `agents/framegen/harness/queue-lines.txt`.
 | 6 | `vfg1-i3` | x3 interpolation |
 | 7 | `vfg1-e2` | x2 extrapolation |
 | 8 | `vfg1-g2` | `DEBUG=3`: generated frames only, for picture review (no fps) |
-| 9 | `vfg1-off-b` | off again, closing the bracket: if runs 4 and 9 differ by more than the cost, separate runs cannot show the cost |
+| 9 | `vfg1-m2` | x2 interpolation with the MetalFX midpoint |
+| 10 | `vfg1-off-b` | off again, closing the bracket: if runs 4 and 10 differ by more than the cost, separate runs cannot show the cost |
 
 ## Measured
 
-Nothing yet. When this table is filled, game fps and shown fps stay in separate columns.
+The queue supplies real-game results for this table. The synthetic tool reports image metrics and GPU stage times separately.
 
 | Run | Game fps (median of 5 s windows) | Shown fps (median, stats line) | `fg gpu` ms per game frame | GPU errors | Picture |
 |---|---|---|---|---|---|
