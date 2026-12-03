@@ -136,9 +136,12 @@ static void save_archive_now(void)
     NSString *tmp = [NSString stringWithFormat:@"%@.tmp.%d", archive_path, (int)getpid()];
     NSURL *tmp_url = [NSURL fileURLWithPath:tmp];
     NSError *err = nil;
+    u64 t0 = now_ns();
     pthread_rwlock_wrlock(&archive_lock);
+    u64 t1 = now_ns();
     BOOL ok = [binary_archive serializeToURL:tmp_url error:&err];
     pthread_rwlock_unlock(&archive_lock);
+    u64 t2 = now_ns();
     if (ok) {
         rename(tmp.UTF8String, archive_path.UTF8String);
     } else {
@@ -2370,7 +2373,7 @@ static id<MTLCounterSet> gt_set;
 // groups and threads, a pass's size). For finding what the GPU time is spent
 // on; off by default (a counter sample buffer is made for every submission).
 #define GT_MAX 1024
-struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz; u64 pipe; };
+struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz; u64 pipe; uint32_t bar, _pad; };
 static int gt_enabled(void)
 {
     static int on = -1;
@@ -2379,7 +2382,7 @@ static int gt_enabled(void)
         const char *gv = getenv("VICTORY_METAL_GPU_TIMES");
         if (gv && [device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
             for (id<MTLCounterSet> cs in device.counterSets)
-                if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) { gt_set = cs; on = atoi(gv) == 2 ? 2 : 1; }
+                if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) { gt_set = cs; on = atoi(gv) >= 2 && atoi(gv) <= 3 ? atoi(gv) : 1; }
         }
         fprintf(stderr, "victory_metal: GPU timestamps per encoder %s\n", on ? "on" : "off (VICTORY_METAL_GPU_TIMES unset or not supported)");
     }
@@ -2394,13 +2397,28 @@ static struct {
     struct { uint32_t w, h; u64 passes, draws; double ms; } sz[12];
     // Compute encoders summed by their first pipeline. With VICTORY_METAL_GPU_TIMES=2 every dispatch
     // gets an encoder of its own (same order: the fence between encoders), so this is GPU time per
-    // pipeline, each dispatch's encoder overhead included.
+    // pipeline, each dispatch's encoder overhead included. With =3 a compute encoder ends where the
+    // pipeline changes: a run of one pipeline's dispatches keeps its concurrency (VICTORY_METAL_SERIAL_COMPUTE=0)
+    // and each encoder's time is one pipeline's.
     struct { u64 pipe, enc, calls; double ms; } bp[1024];
+    // GPU idle between one encoder's end and the next one's start in the same command buffer, by the pair's kinds
+    // (compute, render, blit): every encoder waits for the one before on the fence, so this is what the encoder
+    // boundaries cost; n counts the boundaries, over the ones whose next encoder started before the last ended.
+    double gap_ms[3][3]; u64 gap_n[3][3], gap_over[3][3];
+    // Of the compute -> render boundaries, those whose compute encoder held no title dispatch (only the bridge's own:
+    // the pass's indirect-draw clamp, rectangle expansion, depth sync).
+    double gap_bridge_ms; u64 gap_bridge_n;
+    // ... and of the others, those with no title barrier since the compute encoder began (D3D12 orders nothing
+    // between them: the render pass need not wait for that compute encoder).
+    double gap_nobar_ms; u64 gap_nobar_n;
 } gt;
 // With VICTORY_METAL_GPU_TIMES: per compute pipeline, back-to-back dispatch pairs (the same pipeline twice with only
 // barriers or nothing between) with and without a title barrier between them. A pipeline whose pairs have none may
 // run concurrently under D3D12's rules (VICTORY_METAL_CONCURRENT_PIPES); printed with the 5 s report.
 static struct { u64 pipe, with_bar, without; } gt_pairs[256];
+// Encoder starts in a submission after its first: with a title barrier since the encoder before, or without
+// (every encoder waits for the one before on the fence either way).
+static _Atomic u64 gt_enc_after_bar, gt_enc_no_bar;
 static void gt_pair(u64 pipe, int barrier)
 {
     os_unfair_lock_lock(&gt_lock);
@@ -2425,11 +2443,21 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
     if (!gt.clock_set) { gt.clock_set = 1; gt.cpu0 = cpu; gt.gpu0 = gpu; }
     else if (cpu > gt.cpu0 + 200000000ull && gpu > gt.gpu0) gt.ns_per_tick = (double)(cpu - gt.cpu0) / (double)(gpu - gt.gpu0);
     if (gt.ns_per_tick > 0) {
+        int pk = -1; uint64_t pend = 0;
         for (int i = 0; i < n; i++) {
             uint64_t a = t[2 * i], b = t[2 * i + 1];
-            if (a == ~0ull || b == ~0ull || b < a) continue;
+            if (a == ~0ull || b == ~0ull || b < a) { pk = -1; continue; }
             double ms = (double)(b - a) * gt.ns_per_tick / 1e6;
             int k = rec[i].kind;
+            if (pk >= 0 && pk < 3 && k < 3) {
+                gt.gap_n[pk][k]++;
+                double g = a >= pend ? (double)(a - pend) * gt.ns_per_tick / 1e6 : 0;
+                gt.gap_ms[pk][k] += g;
+                if (a < pend) gt.gap_over[pk][k]++;
+                if (pk == 0 && k == 1 && rec[i - 1].calls == 0) { gt.gap_bridge_n++; gt.gap_bridge_ms += g; }
+                else if (pk == 0 && k == 1 && !rec[i].bar) { gt.gap_nobar_n++; gt.gap_nobar_ms += g; }
+            }
+            pk = (int)k; pend = b;
             gt.ms[k] += ms; gt.enc[k]++; gt.calls[k] += rec[i].calls;
             if (k == 0 && rec[i].pipe) {
                 u64 h = (rec[i].pipe >> 4) * 0x9E3779B97F4A7C15ull;
@@ -2499,6 +2527,27 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
             fprintf(stderr, "%s\n", line);
         }
         memset(gt_pairs, 0, sizeof gt_pairs);
+        if (gt.last_ns) {
+            static const char kc[3] = {'c', 'r', 'b'};
+            char line[700]; int n = snprintf(line, sizeof line, "victory_metal: encoder gaps (5 s):");
+            for (int x = 0; x < 3; x++)
+                for (int y = 0; y < 3; y++)
+                    if (gt.gap_n[x][y] && n < (int)sizeof line - 60)
+                        n += snprintf(line + n, sizeof line - n, " %c>%c %llu x %.1f us = %.0f ms (%llu overlapped);", kc[x], kc[y],
+                                      gt.gap_n[x][y], gt.gap_ms[x][y] * 1000.0 / (double)gt.gap_n[x][y], gt.gap_ms[x][y], gt.gap_over[x][y]);
+            if (gt.gap_bridge_n && n < (int)sizeof line - 80)
+                n += snprintf(line + n, sizeof line - n, " c>r after bridge-only compute %llu x %.1f us = %.0f ms;", gt.gap_bridge_n,
+                              gt.gap_bridge_ms * 1000.0 / (double)gt.gap_bridge_n, gt.gap_bridge_ms);
+            if (gt.gap_nobar_n && n < (int)sizeof line - 80)
+                n += snprintf(line + n, sizeof line - n, " c>r with no title barrier %llu x %.1f us = %.0f ms;", gt.gap_nobar_n,
+                              gt.gap_nobar_ms * 1000.0 / (double)gt.gap_nobar_n, gt.gap_nobar_ms);
+            fprintf(stderr, "%s\n", line);
+        }
+        memset(gt.gap_ms, 0, sizeof gt.gap_ms); memset(gt.gap_n, 0, sizeof gt.gap_n); memset(gt.gap_over, 0, sizeof gt.gap_over);
+        gt.gap_bridge_ms = 0; gt.gap_bridge_n = 0; gt.gap_nobar_ms = 0; gt.gap_nobar_n = 0;
+        if (gt.last_ns)
+            fprintf(stderr, "victory_metal: encoder starts (5 s): %llu after a title barrier, %llu without one\n",
+                    atomic_exchange(&gt_enc_after_bar, 0), atomic_exchange(&gt_enc_no_bar, 0));
         memset(gt.bp, 0, sizeof gt.bp);
         memset(gt.sz, 0, sizeof gt.sz);
         memset(gt.ms, 0, sizeof gt.ms); memset(gt.enc, 0, sizeof gt.enc); memset(gt.calls, 0, sizeof gt.calls);
@@ -2542,6 +2591,9 @@ static NTSTATUS submit(void *p)
         id<MTLRenderCommandEncoder> render = nil;
         u64 cur_cpipe = 0, cur_ch0 = 0, cur_ch1 = 0;
         u64 pair_last = 0; int pair_bar = 0;  // VICTORY_METAL_GPU_TIMES: the last dispatch's pipeline, a barrier since
+        int enc_seen = 0, enc_bar = 0;         // VICTORY_METAL_GPU_TIMES: an encoder so far, a barrier since it began
+        int start_bar = 1;                     // the newest encoder's start: a title barrier since the one before began
+#define GT_ENC_START() do { if (gt_sb) { if (enc_seen) atomic_fetch_add(enc_bar ? &gt_enc_after_bar : &gt_enc_no_bar, 1); start_bar = !enc_seen || enc_bar; enc_seen = 1; enc_bar = 0; } } while (0)
         int cur_ctlab = 0, cur_rtlab[4] = {0, 0, 0, 0};
         u64 cur_rpipe = 0, cur_rdstate = ~0ull, cur_rh[4][2] = {{0}};
         u64 cur_raster[7] = {0}, cur_blend[2] = {0}, cur_sref[2] = {0};
@@ -2571,7 +2623,7 @@ static NTSTATUS submit(void *p)
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; }
 #define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
 #define COMPUTE if (compute && compute_conc != want_conc) { END_COMPUTE } \
-        if (!compute) { END_BLIT END_RENDER compute_conc = want_conc; atomic_fetch_add(&enc_compute, 1); \
+        if (!compute) { END_BLIT END_RENDER compute_conc = want_conc; atomic_fetch_add(&enc_compute, 1); GT_ENC_START(); \
             if (gt_sb && gt_n < GT_MAX) { \
                 MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor]; \
                 cpd.dispatchType = (serial_compute && !want_conc) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent; \
@@ -2579,21 +2631,21 @@ static NTSTATUS submit(void *p)
                 cpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2 * gt_n; \
                 cpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 2 * gt_n + 1; \
                 compute = [commands computeCommandEncoderWithDescriptor:cpd]; \
-                gt_cur = &gt_rec[gt_n++]; memset(gt_cur, 0, sizeof *gt_cur); \
+                gt_cur = &gt_rec[gt_n++]; memset(gt_cur, 0, sizeof *gt_cur); gt_cur->bar = (uint32_t)start_bar; \
             } else { \
                 gt_cur = NULL; \
                 compute = [commands computeCommandEncoderWithDispatchType:(serial_compute && !want_conc) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
             } \
             if (enc_status) compute.label = [NSString stringWithFormat:@"compute #%d%s", enc_idx++, compute_conc ? " concurrent" : ""]; \
             [compute waitForFence:fence]; }
-#define BLIT if (!blit) { END_COMPUTE END_RENDER \
+#define BLIT if (!blit) { END_COMPUTE END_RENDER GT_ENC_START(); \
             if (gt_sb && gt_n < GT_MAX) { \
                 MTLBlitPassDescriptor *bpd = [MTLBlitPassDescriptor blitPassDescriptor]; \
                 bpd.sampleBufferAttachments[0].sampleBuffer = gt_sb; \
                 bpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2 * gt_n; \
                 bpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 2 * gt_n + 1; \
                 blit = [commands blitCommandEncoderWithDescriptor:bpd]; \
-                gt_cur = &gt_rec[gt_n++]; memset(gt_cur, 0, sizeof *gt_cur); gt_cur->kind = 2; \
+                gt_cur = &gt_rec[gt_n++]; memset(gt_cur, 0, sizeof *gt_cur); gt_cur->kind = 2; gt_cur->bar = (uint32_t)start_bar; \
             } else { \
                 blit = [commands blitCommandEncoder]; \
             } \
@@ -2843,6 +2895,7 @@ static NTSTATUS submit(void *p)
                     if (pair_last == o[0]) gt_pair(o[0], pair_bar);
                     pair_last = o[0]; pair_bar = 0;
                 }
+                if (gt_sb && compute && cur_cpipe && cur_cpipe != o[0] && gt_enabled() == 3) END_COMPUTE
                 want_conc = serial_compute && conc_n && conc_pipe(o[0]);
                 // VICTORY_METAL_CONCURRENT_RUN=<n>: a run of n or more dispatches (with barriers between, which are kept) that
                 // would start a compute encoder goes to a concurrent one; shorter runs stay serial.
@@ -2889,7 +2942,7 @@ static NTSTATUS submit(void *p)
                 if (gt_sb && gt_enabled() == 2) END_COMPUTE
                 break;
             case K_BARRIER:
-                pair_bar = 1;
+                pair_bar = 1; enc_bar = 1;
                 // Inside a compute encoder or a render pass, a memory barrier;
                 // skip redundant barriers with no intervening work (new encoders
                 // already synchronized via `waitForFence:`).
@@ -3138,6 +3191,8 @@ static NTSTATUS submit(void *p)
                 }
                 render = [commands renderCommandEncoderWithDescriptor:pass];
                 if (!render) { ok = 0; break; }
+                GT_ENC_START();
+                if (gt_cur && gt_cur->kind == 1) gt_cur->bar = (uint32_t)start_bar;
                 if (enc_status) render.label = [NSString stringWithFormat:@"render #%d %llux%llu", enc_idx++, o[48], o[49]];
                 RESET_RENDER_CACHE();
                 [render waitForFence:fence beforeStages:ALL_RENDER];
