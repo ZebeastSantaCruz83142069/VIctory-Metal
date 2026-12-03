@@ -154,6 +154,8 @@ const EARLY: Mac = Mac {
     no_write_marks: false,
     host_read_marks: false,
     read_marks_verify: false,
+    loose_minmax: false,
+    loose_med3: false,
 };
 
 /// The rule by itself: bit 12, and nothing that D3D's flag would change.
@@ -330,6 +332,8 @@ const WRITERS: Mac = Mac {
     no_write_marks: false,
     host_read_marks: false,
     read_marks_verify: false,
+    loose_minmax: false,
+    loose_med3: false,
 };
 
 /// `image_atomic_<op> v[vdata..], v[vaddr:vaddr+1], s[srsrc:srsrc+7]` on a

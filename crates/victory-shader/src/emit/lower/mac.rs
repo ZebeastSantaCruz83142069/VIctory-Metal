@@ -275,6 +275,21 @@ pub(crate) struct Mac {
     /// With [`Mac::host_read_marks`]: those are set in the shader too, from
     /// `VIEW_READS_VERIFY` (`emit::Options::read_marks_verify`).
     pub read_marks_verify: bool,
+    /// A float minimum or maximum is the host's own (`FMin`/`FMax` of the
+    /// operands as they are): no flush of denormal operands and no fix-up
+    /// of +0 against -0, unlike the console's (`emit::clean::LOOSE_MINMAX`,
+    /// `VICTORY_LOOSE_MINMAX=1`). Not exact: on the M1 Max the host's
+    /// minimum keeps a denormal operand and gives its second operand for
+    /// +0 against -0. Through the converter the exact form's flush and
+    /// fix-up keep the GPU compiler from overlapping a chain's texture
+    /// reads (harness `mtl/msclab`: a 441-read dilate 4.8 ms, 0.14 ms
+    /// without them).
+    pub loose_minmax: bool,
+    /// A median of three (`v_med3_f32`, `v_med3_f16`, the title's clamps) of
+    /// the host's minimums and maximums too, NaN still as the console's
+    /// (the least of the three), but no flush and no signed-zero fix-up
+    /// (`emit::clean::LOOSE_MED3`, `VICTORY_LOOSE_MINMAX=2`).
+    pub loose_med3: bool,
 }
 
 thread_local! {

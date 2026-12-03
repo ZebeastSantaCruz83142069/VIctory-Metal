@@ -1065,6 +1065,16 @@ pub mod clean {
     pub const LOADS: u32 = super::bitcode::opt::LOADS;
     /// Every pass.
     pub const ALL: u32 = super::bitcode::opt::ALL;
+    /// Not a pass: float minimums and maximums lowered as the host's own
+    /// (`lower::Mac::loose_minmax`, `VICTORY_LOOSE_MINMAX=1`). It rides in
+    /// [`Options::shader_clean`](super::Options::shader_clean), which the
+    /// shader cache keys on, so a translation made with it is kept apart;
+    /// the passes leave the bit out.
+    pub const LOOSE_MINMAX: u32 = 1 << 16;
+    /// Not a pass: medians of three as the host's minimums and maximums too
+    /// (`lower::Mac::loose_med3`, `VICTORY_LOOSE_MINMAX=2`), keyed apart from
+    /// [`LOOSE_MINMAX`] alone.
+    pub const LOOSE_MED3: u32 = 1 << 17;
 }
 
 /// Metal's limit on a mesh shader's outputs per thread group, in bytes
@@ -1608,6 +1618,8 @@ fn emit_form_with(
             no_write_marks: options.no_write_marks,
             host_read_marks: options.host_read_marks,
             read_marks_verify: options.host_read_marks && options.read_marks_verify,
+            loose_minmax: options.shader_clean & clean::LOOSE_MINMAX != 0,
+            loose_med3: options.shader_clean & clean::LOOSE_MED3 != 0,
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {

@@ -2984,6 +2984,11 @@ impl<'a> Lower<'a> {
     /// -0 ordered below +0 (RDNA2 ISA, `v_max_f32`), where the compare and
     /// select DXIL specifies gives either zero.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
+        // Mac (`VICTORY_LOOSE_MINMAX=1`): the host's own; the result may be
+        // a denormal, so it is not noted flushed.
+        if self.x.mac.loose_minmax {
+            return self.binary(if max { 35 } else { 36 }, a, b);
+        }
         let r = match self.max_min_known(max, a, b) {
             Some(r) => r,
             None => {
@@ -3248,6 +3253,19 @@ impl<'a> Lower<'a> {
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
+        // Mac (`VICTORY_LOOSE_MINMAX=2`): of the host's own minimums and
+        // maximums, no flush, no fix-up for zeros; a NaN as the console's.
+        if self.x.mac.loose_med3 {
+            let lo = self.binary(36, a, b);
+            let hi = self.binary(35, a, b);
+            let t = self.binary(36, hi, third);
+            let median = self.binary(35, lo, t);
+            let least = self.binary(36, lo, third);
+            let ab = self.s.m.cmp(c, pred::UNO, a, b);
+            let nan3 = self.s.m.cmp(c, pred::UNO, third, third);
+            let nan = self.s.m.bin(c, Bin::Or, ab, nan3);
+            return self.s.m.select(c, nan, least, median);
+        }
         let (a, b, third) = (self.ftz(a), self.ftz(b), self.ftz(third));
         let lo = self.max_min_flushed(false, a, b);
         let hi = self.max_min_flushed(true, a, b);

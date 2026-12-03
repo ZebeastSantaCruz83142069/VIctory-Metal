@@ -49,6 +49,8 @@ const ORDER: Mac = Mac {
     no_write_marks: false,
     host_read_marks: false,
     read_marks_verify: false,
+    loose_minmax: false,
+    loose_med3: false,
 };
 
 /// `v_mov_b32 v<dst>, <k>`.

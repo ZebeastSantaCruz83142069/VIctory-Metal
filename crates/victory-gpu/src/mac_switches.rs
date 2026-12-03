@@ -701,11 +701,34 @@ pub(crate) fn shader_clean() -> u32 {
         let on = std::env::var("VICTORY_SHADER_CLEAN").ok();
         let passes = std::env::var("VICTORY_SHADER_CLEAN_PASSES").ok();
         let passes = shader_clean_passes(on.as_deref(), passes.as_deref());
-        if passes != 0 {
+        // `VICTORY_LOOSE_MINMAX=1` rides in the same word (the shader cache
+        // keys on it): float minimums and maximums as the host's own; `=2`
+        // medians of three too (a bit of their own, so translations made
+        // with `=1` are kept apart: the build may pin the translator hash).
+        let loose = std::env::var("VICTORY_LOOSE_MINMAX").ok();
+        let passes = passes | loose_minmax_bits(loose.as_deref());
+        if passes & victory_shader::emit::clean::LOOSE_MINMAX != 0 {
+            tracing::info!(
+                medians = passes & victory_shader::emit::clean::LOOSE_MED3 != 0,
+                "VICTORY_LOOSE_MINMAX: float minimums and maximums are the host's own (not exact: denormals kept, +0/-0 either)"
+            );
+        }
+        if passes & victory_shader::emit::clean::ALL != 0 {
             tracing::info!(passes, "VICTORY_SHADER_CLEAN=1: translated modules get the clean-up passes (notmytempo)");
         }
         passes
     })
+}
+
+/// [`shader_clean`]'s loose bits from `VICTORY_LOOSE_MINMAX`: `1` minimums
+/// and maximums, `2` medians of three as well; else none.
+fn loose_minmax_bits(v: Option<&str>) -> u32 {
+    use victory_shader::emit::clean::{LOOSE_MED3, LOOSE_MINMAX};
+    match v.map(str::trim) {
+        Some("1") => LOOSE_MINMAX,
+        Some("2") => LOOSE_MINMAX | LOOSE_MED3,
+        _ => 0,
+    }
 }
 
 /// [`shader_clean`]'s passes from the two variables; 0 (off) unless the
@@ -738,6 +761,19 @@ mod shader_clean_tests {
         assert_eq!(shader_clean_passes(Some("1"), Some("0x1")), 1);
         assert_eq!(shader_clean_passes(Some("1"), Some("0xffff")), all);
         assert_eq!(shader_clean_passes(Some("1"), Some("0")), 0);
+    }
+
+    #[test]
+    fn the_loose_switch_names_minimums_and_medians() {
+        use super::loose_minmax_bits;
+        use victory_shader::emit::clean::{ALL, LOOSE_MED3, LOOSE_MINMAX};
+        assert_eq!(loose_minmax_bits(None), 0);
+        assert_eq!(loose_minmax_bits(Some("0")), 0);
+        assert_eq!(loose_minmax_bits(Some(" 1 ")), LOOSE_MINMAX);
+        assert_eq!(loose_minmax_bits(Some("2")), LOOSE_MINMAX | LOOSE_MED3);
+        assert_eq!(loose_minmax_bits(Some("yes")), 0);
+        // Neither is a clean-up pass.
+        assert_eq!((LOOSE_MINMAX | LOOSE_MED3) & ALL, 0);
     }
 }
 

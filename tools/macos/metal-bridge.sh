@@ -368,6 +368,7 @@ static _Atomic u64 *gpu_word;
 // between runs of one setting) hides.
 static int ab_state = 1;
 static u64 ab_t0, ab_presents, ab_gpu0, ab_phase;
+static _Atomic u64 ab_gpu_ns;  // GPU time of the completed title command buffers (gpu_word is read and reset elsewhere)
 static int ab_period(void)
 {
     static int v = -1;
@@ -379,7 +380,7 @@ static int ab_keep(void) { return !ab_period() || ab_state; }
 static void ab_present(void)
 {
     if (!ab_period()) return;
-    u64 now = now_ns(), g = gpu_word ? atomic_load(gpu_word) : 0;
+    u64 now = now_ns(), g = atomic_load(&ab_gpu_ns);
     if (!ab_t0) { ab_t0 = now; ab_gpu0 = g; ab_presents = 0; return; }
     ab_presents++;
     if (now - ab_t0 < (u64)ab_period() * 1000000000ull) return;
@@ -1547,8 +1548,9 @@ static NTSTATUS make_pipeline(void *p)
         if (conc_list || getenv("VICTORY_METAL_GPU_TIMES")) {
             u64 h = 1469598103934665603ull;
             for (u64 i = 0; i < a->len; i++) h = (h ^ ((const unsigned char *)(uintptr_t)a->dxil)[i]) * 1099511628211ull;
-            if (getenv("VICTORY_METAL_GPU_TIMES"))
-                fprintf(stderr, "victory_metal: compute pipeline %#llx dxil %llu bytes fnv %016llx\n", a->handle, a->len, h);
+            if (getenv("VICTORY_METAL_GPU_TIMES"))  // with the IR cache file, to run the converted copy alone (harness realdil)
+                fprintf(stderr, "victory_metal: compute pipeline %#llx dxil %llu bytes fnv %016llx ir %s\n", a->handle, a->len, h,
+                        ir_cache_key(a->dxil, a->len, PLAIN, 0).UTF8String);
             char hex[17];
             snprintf(hex, sizeof hex, "%016llx", h);
             if (conc_list && strcasestr(conc_list, hex) && conc_n < 64) {
@@ -4091,6 +4093,9 @@ static NTSTATUS submit(void *p)
             if (gpu_word && done.status == MTLCommandBufferStatusCompleted
                 && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0)
                 atomic_fetch_add(gpu_word, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
+            if (ab_period() && done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime
+                && (done.GPUEndTime - done.GPUStartTime) < 60.0)
+                atomic_fetch_add(&ab_gpu_ns, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
             if (tl_commit > 0 && done.GPUEndTime > done.GPUStartTime) {
                 double hdl = tl_now();
                 os_unfair_lock_lock(&tl_lock);
