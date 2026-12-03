@@ -24,6 +24,8 @@ pub(crate) fn on() -> bool {
 /// Refreshes, then microseconds scanning, taking, detiling; textures viewed (last), listed, with work; bytes copied;
 /// the longest refresh (us).
 static REFRESH: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// Dirty pages of already uploaded textures that were hashed, and those whose hash had changed.
+static PAGES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Microseconds draws waited for pipelines, waits that used up the frame's budget, pipelines made, microseconds
 /// making them.
 static PIPELINES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -40,6 +42,12 @@ pub(crate) fn refresh(scan_us: u64, take_us: u64, detile_us: u64, viewed: u64, l
     REFRESH[6].fetch_add(work, Relaxed);
     REFRESH[7].fetch_add(bytes, Relaxed);
     REFRESH[8].fetch_max(scan_us + take_us + detile_us, Relaxed);
+}
+
+/// A texture's dirty pages (`MetalTexture::detile_dirty_inner`): `hashed` of them, `changed` since their last hash.
+pub(crate) fn pages(hashed: u64, changed: u64) {
+    PAGES[0].fetch_add(hashed, Relaxed);
+    PAGES[1].fetch_add(changed, Relaxed);
 }
 
 /// A draw's wait for a pipeline (`pipeline::make::wait`): `us`, and whether the frame's budget ran out.
@@ -61,6 +69,7 @@ pub(crate) fn report(frames: f64) {
     }
     let r: [u64; 9] = std::array::from_fn(|i| if i == 4 { REFRESH[i].load(Relaxed) } else { REFRESH[i].swap(0, Relaxed) });
     let p: [u64; 4] = std::array::from_fn(|i| PIPELINES[i].swap(0, Relaxed));
+    let pages: [u64; 2] = std::array::from_fn(|i| PAGES[i].swap(0, Relaxed));
     let per = |us: u64| us as f64 / 1e3 / frames.max(1.0);
     tracing::info!(
         refreshes = r[0],
@@ -72,6 +81,8 @@ pub(crate) fn report(frames: f64) {
         listed = r[5],
         with_work = r[6],
         copied_mib = r[7] >> 20,
+        pages_hashed = pages[0],
+        pages_changed = pages[1],
         pipeline_wait_ms_per_frame = format_args!("{:.1}", per(p[0])),
         budget_ran_out = p[1],
         pipelines_made = p[2],
@@ -88,9 +99,12 @@ mod tests {
         super::refresh(1000, 0, 0, 60, 5, 0, 0);
         super::waited(500, true);
         super::made(7000);
+        super::pages(10, 3);
+        super::pages(5, 0);
         assert_eq!(super::REFRESH[0].load(super::Relaxed), 2);
         assert_eq!(super::REFRESH[4].load(super::Relaxed), 60);
         assert_eq!(super::REFRESH[8].load(super::Relaxed), 6000);
         assert_eq!(super::PIPELINES[1].load(super::Relaxed), 1);
+        assert_eq!((super::PAGES[0].load(super::Relaxed), super::PAGES[1].load(super::Relaxed)), (15, 3));
     }
 }

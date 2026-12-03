@@ -1568,6 +1568,7 @@ impl MetalTexture {
                 }
                 dirty_pis.sort_unstable();
                 dirty_pis.dedup();
+                let n_dirty = dirty_pis.len() as u64;
                 if !dirty_pis.is_empty() {
                     ensure_tiled(&mut tiled_vec);
                     let tiled = &mut tiled_vec[..len];
@@ -1593,6 +1594,9 @@ impl MetalTexture {
                         }
                         changed_pages.push((pi, off_lo, off_hi, new_hash));
                     }
+                }
+                if crate::stream_times::on() {
+                    crate::stream_times::pages(n_dirty, changed_pages.len() as u64);
                 }
                 let mut merged: Vec<(usize, usize)> = Vec::with_capacity(changed_pages.len());
                 for &(_, a, b, _) in &changed_pages {
