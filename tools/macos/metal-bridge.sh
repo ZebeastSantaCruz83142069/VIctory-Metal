@@ -64,6 +64,32 @@ static id<MTLSharedEvent> event;
 // encoder waits for this fence when it starts and updates it when it ends,
 // which keeps all work on the queue in order (to be relaxed later).
 static id<MTLFence> fence;
+// VICTORY_METAL_RELAX_FENCE=1 (rf_begin): a ring of fences, one per encoder, beside `fence`. All of it is used
+// under submit_lock.
+#define RF_N 32
+static id<MTLFence> rf_fence[RF_N];
+static u64 rf_seq, rf_relaxed, rf_full;
+static int rf_unjoined[8], rf_unjoined_n;     // encoders `fence` no longer stands for (a relaxed pass ran beside them)
+static int rf_last_slot = -1, rf_last_kind = -1, rf_last_known; // the newest encoder: its slot, kind, waits complete
+static int rf_last_waits[9], rf_last_waits_n;   // the slots it waited on
+static int rf_enc_in_cb;                      // encoders begun in the command buffer being encoded
+static int rf_bar;                            // a title barrier since the newest encoder began
+static int rf_c_dep;                          // the open compute encoder holds bridge work for what follows
+static int rf_split_pending;                  // =2: the next compute encoder (a pass's clamp) runs beside the one before
+static int rf_last_split;                     // the newest encoder is such a clamp encoder
+static int rf_present_since;                  // a present since the newest encoder (whose fence it then stands for)
+static u64 rf_no_bar, rf_no_dep, rf_no_known, rf_no_room, rf_split, rf_chain; // why a pass after compute waited, =2
+// =3: a render pass right after a render pass, with no title barrier between and no attachment in common with it or
+// with an unjoined pass, runs beside it too. The attachments' base objects (texture, its parent, or the buffer under
+// it) of each ring slot's render pass; compute and blit slots hold none.
+static uintptr_t rf_att[RF_N][10];
+static int rf_att_n[RF_N];
+static u64 rf_relaxed_rr, rf_rr_bar, rf_rr_shared;
+// A title barrier inside the pass being begun: its draws after the barrier may read what any earlier encoder wrote, so
+// it waits for all of them (every mode). =4: the open compute encoder runs beside the render pass before it (title
+// work only; a barrier or bridge work ends it).
+static int rf_force_full, rf_c_relaxed;
+static u64 rf_pass_bar, rf_relaxed_rc, rf_rc_ended;
 static id<MTLResidencySet> residency;
 static os_unfair_lock residency_lock = OS_UNFAIR_LOCK_INIT;
 static int residency_dirty;
@@ -277,6 +303,10 @@ static void mark_archive_dirty(int kind, u64 dxil, u64 len, u64 dxil2, u64 len2,
 // queue's order.
 static pthread_mutex_t submit_lock = PTHREAD_MUTEX_INITIALIZER;
 static u64 last_serial;
+// VICTORY_METAL_RETIRE_HEAPS (prune_heap_pool_locked): heaps to free after the next residency commit, under
+// residency_lock; reap_heaps moves them there.
+static NSMutableArray *heap_free_after_commit;
+static void reap_heaps(void);
 // PE memory: the last serial the GPU finished, and how many command buffers
 // ended in an error.
 static _Atomic u64 *completion_word;
@@ -331,6 +361,34 @@ static void tl_dump(void)
 static _Atomic u64 *error_word;
 // Nanoseconds the GPU spent running command buffers, summed.
 static _Atomic u64 *gpu_word;
+// VICTORY_METAL_AB=<seconds>: an A/B within one run. Every <seconds> (at a present, under submit_lock, where the
+// relaxed fences' unjoined encoders have just been joined) the switches that ask ab_keep() turn off or back on as set
+// (RELAX_FENCE, CLAMP_AHEAD, INDIRECT_BARRIER), and one line gives the phase's presents a second and GPU time a present.
+// On a still camera the scene stays put, so on and off phases minutes apart compare what run-to-run noise (about 10 %
+// between runs of one setting) hides.
+static int ab_state = 1;
+static u64 ab_t0, ab_presents, ab_gpu0, ab_phase;
+static int ab_period(void)
+{
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("VICTORY_METAL_AB"); v = e ? atoi(e) : 0; if (v < 0) v = 0; }
+    return v;
+}
+// Whether an A/B switch keeps the value it was set to now (1) or is off for this phase (0).
+static int ab_keep(void) { return !ab_period() || ab_state; }
+static void ab_present(void)
+{
+    if (!ab_period()) return;
+    u64 now = now_ns(), g = gpu_word ? atomic_load(gpu_word) : 0;
+    if (!ab_t0) { ab_t0 = now; ab_gpu0 = g; ab_presents = 0; return; }
+    ab_presents++;
+    if (now - ab_t0 < (u64)ab_period() * 1000000000ull) return;
+    double secs = (double)(now - ab_t0) / 1e9;
+    fprintf(stderr, "victory_metal: ab phase %llu %s: %.2f s, %llu presents = %.3f a second, GPU %.2f ms a present\n",
+            ab_phase, ab_state ? "on" : "off", secs, ab_presents, (double)ab_presents / secs,
+            ab_presents ? (double)(g - ab_gpu0) / 1e6 / (double)ab_presents : 0.0);
+    ab_phase++; ab_state = !ab_state; ab_t0 = now; ab_gpu0 = g; ab_presents = 0;
+}
 
 static u64 now_ns(void)
 {
@@ -840,6 +898,9 @@ static NTSTATUS present(void *p)
         // After every encoder submitted before it, and before the next frame
         // overwrites the presented texture (all untracked).
         [encoder waitForFence:fence beforeStages:MTLRenderStageFragment];
+        for (int i = 0; i < rf_unjoined_n; i++) [encoder waitForFence:rf_fence[rf_unjoined[i]] beforeStages:MTLRenderStageFragment];
+        rf_unjoined_n = 0; rf_last_kind = -1; rf_present_since = 1; rf_last_split = 0;
+        ab_present();
         if (pipeline) {
             [encoder setRenderPipelineState:pipeline];
             [encoder setFragmentTexture:OBJ(a->texture) atIndex:0];
@@ -2422,6 +2483,185 @@ struct clamp_job {
 _Static_assert(sizeof(struct clamp_job) == 48, "clamp_job must match MSL ClampJob (48 bytes)");
 
 // Dispatches `n_jobs` clamp_job entries written at `scratch + jobs_off`.
+// VICTORY_METAL_RELAX_FENCE=1. Every encoder waits for the one before on `fence`, which keeps all work in order. D3D12
+// orders a draw after a dispatch only through a barrier between them, and on the M1 Max a render pass that waits for
+// a compute encoder starts 180-330 us after it ends: 28.5 render passes a frame followed title compute with no title
+// barrier since it began, 9.4 ms of GPU idle (vb15-gaps-a, cell gameplay). With the switch such a pass (the compute
+// encoder in the same command buffer, holding no bridge work such as the pass's own indirect-draw clamp) waits only
+// for what that compute encoder waited for, so the two may run together; that encoder then joins the "unjoined" set,
+// which the next encoder that does not relax waits for besides `fence`, as does the present. Each encoder also
+// updates its own ring fence. Returns nothing; encodes the waits.
+static int rf_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("VICTORY_METAL_RELAX_FENCE"); on = e ? atoi(e) : 0; if (on < 0) on = 0; }
+    return ab_keep() ? on : 0;
+}
+static void rf_wait(id enc, int kind, id<MTLFence> f)
+{
+    if (kind == 1)
+        [(id<MTLRenderCommandEncoder>)enc waitForFence:f
+                                       beforeStages:MTLRenderStageVertex | MTLRenderStageFragment | MTLRenderStageObject | MTLRenderStageMesh];
+    else if (kind == 0) [(id<MTLComputeCommandEncoder>)enc waitForFence:f];
+    else [(id<MTLBlitCommandEncoder>)enc waitForFence:f];
+}
+static int rf_begin(id enc, int kind, int may_relax)
+{
+    int slot = (int)(rf_seq++ % RF_N);
+    if (!rf_fence[slot]) rf_fence[slot] = [device newFence];
+    int waits[9], nw = 0, known, split = 0;
+    if (kind == 1 && rf_last_kind == 0) {
+        if (rf_bar) rf_no_bar++;
+        else if (!may_relax && !rf_last_split) rf_no_dep++;
+        else if (!rf_last_known || rf_enc_in_cb == 0) rf_no_known++;
+        else if (rf_unjoined_n >= 8) rf_no_room++;
+    }
+    int rr = kind == 1 && may_relax && rf_last_kind == 1 && rf_on() >= 3;  // =3: a pass beside the pass before
+    int rc = kind == 0 && may_relax && rf_last_kind == 1 && rf_on() >= 4;  // =4: title compute beside the pass before
+    int relaxed = 0;
+    rf_att_n[slot] = 0;
+    if (rf_force_full) rr = rc = 0;
+    if (!rf_force_full && ((((may_relax && kind == 1) || (kind == 0 && rf_split_pending)) && rf_last_kind == 0) || rr || rc)
+        && rf_last_known && rf_unjoined_n < 8 && rf_enc_in_cb > 0) {
+        // Beside the compute encoder before: wait for what it waited for (=2: also a pass's clamp, given an encoder of
+        // its own next to title compute it needs nothing from).
+        for (int i = 0; i < rf_last_waits_n; i++) { waits[nw++] = rf_last_waits[i]; rf_wait(enc, kind, rf_fence[rf_last_waits[i]]); }
+        rf_unjoined[rf_unjoined_n++] = rf_last_slot;
+        known = 1;
+        split = kind == 0 && !rc;
+        relaxed = 1;
+        if (split) rf_split++; else if (rr) rf_relaxed_rr++; else if (rc) rf_relaxed_rc++; else rf_relaxed++;
+    } else if (kind == 1 && rf_last_split && !rf_bar && !rf_force_full) {
+        // The pass after its own clamp encoder: that encoder (which waited for everything but the unjoined title
+        // compute beside it) is all it needs.
+        rf_wait(enc, kind, fence);
+        if (rf_last_slot >= 0) waits[nw++] = rf_last_slot;
+        known = 1;
+        rf_chain++;
+    } else {
+        rf_wait(enc, kind, fence);
+        // =2: a command buffer's first encoder waited for the last one of the command buffer before (`fence`)
+        // unless a present came between.
+        known = rf_last_slot >= 0 && !rf_present_since && (rf_enc_in_cb > 0 || rf_on() >= 2);
+        if (rf_last_slot >= 0) waits[nw++] = rf_last_slot;
+        for (int i = 0; i < rf_unjoined_n; i++) { waits[nw++] = rf_unjoined[i]; rf_wait(enc, kind, rf_fence[rf_unjoined[i]]); }
+        rf_unjoined_n = 0;
+        rf_full++;
+    }
+    rf_split_pending = 0; rf_last_split = split; rf_present_since = 0;
+    rf_last_slot = slot; rf_last_kind = kind; rf_last_known = known;
+    memcpy(rf_last_waits, waits, sizeof(int) * (size_t)nw); rf_last_waits_n = nw;
+    rf_enc_in_cb++;
+    rf_bar = 0;
+    rf_force_full = 0;
+    if (kind == 0) rf_c_dep = 0;
+    return relaxed && rc;
+}
+
+// VICTORY_METAL_RELAX_FENCE=3: the object an attachment's memory belongs to (a view's parent texture, a texture's
+// buffer), so that two views of one texture count as the same attachment.
+static uintptr_t rf_base(__unsafe_unretained id<MTLTexture> t)
+{
+    for (int i = 0; i < 4 && t.parentTexture; i++) t = t.parentTexture;
+    __unsafe_unretained id<MTLBuffer> b = t.buffer;
+    return b ? (uintptr_t)(__bridge void *)b : (uintptr_t)(__bridge void *)t;
+}
+// Whether attachments `att` (n of them) share one with the newest encoder or an unjoined one.
+static int rf_shares(const uintptr_t *att, int n)
+{
+    int slots[9], ns = 0;
+    if (rf_last_slot >= 0) slots[ns++] = rf_last_slot;
+    for (int i = 0; i < rf_unjoined_n; i++) slots[ns++] = rf_unjoined[i];
+    for (int k = 0; k < ns; k++)
+        for (int j = 0; j < rf_att_n[slots[k]]; j++)
+            for (int i = 0; i < n; i++)
+                if (rf_att[slots[k]][j] == att[i]) return 1;
+    return 0;
+}
+
+// VICTORY_METAL_CLAMP_AHEAD=1. A pass with indirect draws gets their arguments clamped by a compute dispatch right
+// before it starts. After a render pass that dispatch is a compute encoder of its own between two render passes, and
+// on the M1 Max a render pass that waits for a compute encoder starts 180-260 us after it ends (other encoder
+// boundaries 8-37 us): 43 such encoders a frame, 10.6 ms of GPU idle (vb12-gaps-a, cell gameplay). With the switch
+// the clamp before a pass also takes the indirect draws of the whole passes after it that hold render work only
+// (state, draws, rectangle expansions), up to the first barrier, dispatch, copy, upload or other command; those passes
+// then start with no compute encoder of their own. D3D12 orders nothing between those passes but render target
+// writes, so arguments that one of them wrote for a later one would need a barrier, which ends the run.
+static _Atomic u64 clamp_ahead_scans, clamp_ahead_skips;
+// VICTORY_METAL_INDIRECT_BARRIER=1. After the batched clamp of indirect dispatches the compute encoder is ended and
+// begun again, so that the indirect fetch waits on the fence: a compute->compute boundary each time (about 114 a frame
+// in cell gameplay, ~30 us of drain each on the M1 Max in harness/mtl/gapbench). On Apple 7 a buffer memory barrier in
+// the encoder orders the clamp's writes before the indirect dispatches' argument fetches (harness/mtl/argtest: 0 of
+// 3,000 stale fetches with the barrier, 2,954 of 3,000 without it), so with the switch the encoder stays open with a
+// barrier between. The clamp binds its own pipeline and buffers 0-2, so the encoder's binding cache is reset after it
+// (a first version left it stale: the title's next indirect dispatch ran on the clamp's bindings and faulted the GPU
+// in every run as the world came up).
+static _Atomic u64 indirect_barriers;
+static int indirect_barrier_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("VICTORY_METAL_INDIRECT_BARRIER"); on = e && strcmp(e, "0") != 0; }
+    return on && ab_keep();
+}
+static int clamp_ahead_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("VICTORY_METAL_CLAMP_AHEAD"); on = e && strcmp(e, "0") != 0; }
+    return on && ab_keep();
+}
+// Commands that may lie in a pass, or between passes, that the clamp before an earlier pass covers.
+static int clamp_ahead_op(u64 op, const u64 *cmd)
+{
+    switch (op) {
+    case K_RENDER_PIPELINE: case K_RASTER: case K_VIEWPORTS: case K_SCISSORS: case K_BLEND_COLOR: case K_STENCIL_REF:
+    case K_ARGS: case K_DRAW: case K_DRAW_INDEXED: case K_DRAW_MESH: case K_DRAW_GEOMETRY: case K_VERTEX_BUFFERS:
+    case K_EXPAND_RECTS_INDIRECT:
+        return 1;
+    case K_INDIRECT:
+        return cmd[1] != 2;  // a draw, not a dispatch
+    default:
+        return 0;
+    }
+}
+// Where the clamp before the pass whose commands start at `start` stops scanning: the pass's end, then the end of each
+// following whole pass whose commands (and those between it and the one before) are all clamp_ahead_op.
+static u64 clamp_ahead_end(const u64 *w, u64 words, u64 start, u64 *own_end)
+{
+    u64 i = start;
+    *own_end = start;
+    while (i < words) {
+        u64 h = w[i], l = (h >> 16) & 0xffff;
+        if (l == 0) return i;
+        if ((h & 0xffff) == K_END_PASS || (h & 0xffff) == K_PASS) break;
+        i += l;
+    }
+    u64 end = i;
+    *own_end = i;
+    while (i < words) {
+        u64 j = i;
+        // Between passes: the pass end, then state only.
+        while (j < words) {
+            u64 h = w[j], l = (h >> 16) & 0xffff;
+            if (l == 0) return end;
+            if ((h & 0xffff) == K_PASS) break;
+            if ((h & 0xffff) != K_END_PASS && !clamp_ahead_op(h & 0xffff, w + j)) return end;
+            j += l;
+        }
+        if (j >= words) return end;
+        u64 b = j + ((w[j] >> 16) & 0xffff);
+        while (b < words) {
+            u64 h = w[b], l = (h >> 16) & 0xffff;
+            if (l == 0) return end;
+            if ((h & 0xffff) == K_END_PASS || (h & 0xffff) == K_PASS) break;
+            if (!clamp_ahead_op(h & 0xffff, w + b)) return end;
+            b += l;
+        }
+        end = b;
+        i = b;
+    }
+    return end;
+}
+
 static void dispatch_clamp_batch(id<MTLComputeCommandEncoder> compute, id<MTLBuffer> scratch, u64 jobs_off, u64 n_jobs)
 {
     id<MTLComputePipelineState> p = clamp_batch_pipeline();
@@ -2593,6 +2833,10 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
             uint64_t a = t[2 * i], b = t[2 * i + 1];
             if (a == ~0ull || b == ~0ull || b < a) { pk = -1; continue; }
             double ms = (double)(b - a) * gt.ns_per_tick / 1e6;
+            // GPU_TIMES=2 chains every encoder on the one before, but an encoder's start sample can come before its
+            // fence wait ends (the wait then counts as its own time): per pipeline and among the longest, count only
+            // what lies after the encoder before ended (pend, same command buffer).
+            if (gt_enabled() >= 2 && pk >= 0 && pend > a && b >= pend) ms = (double)(b - pend) * gt.ns_per_tick / 1e6;
             int k = rec[i].kind;
             if (pk >= 0 && pk < 3 && k < 3) {
                 gt.gap_n[pk][k]++;
@@ -2683,6 +2927,24 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
             if (gt.gap_bridge_n && n < (int)sizeof line - 80)
                 n += snprintf(line + n, sizeof line - n, " c>r after bridge-only compute %llu x %.1f us = %.0f ms;", gt.gap_bridge_n,
                               gt.gap_bridge_ms * 1000.0 / (double)gt.gap_bridge_n, gt.gap_bridge_ms);
+            if (rf_on() && n < (int)sizeof line - 80)
+                n += snprintf(line + n, sizeof line - n, " relax fence: %llu passes relaxed, %llu clamps split, %llu passes after them, %llu encoders waited for all; passes after compute that waited: barrier %llu, bridge work %llu, waits unknown %llu, no room %llu;",
+                              rf_relaxed, rf_split, rf_chain, rf_full, rf_no_bar, rf_no_dep, rf_no_known, rf_no_room);
+            if (rf_on() >= 3 && n < (int)sizeof line - 80)
+                n += snprintf(line + n, sizeof line - n, " relax fence r>r: %llu passes beside the pass before, %llu after a barrier, %llu sharing an attachment with an unjoined or the last pass;",
+                              rf_relaxed_rr, rf_rr_bar, rf_rr_shared);
+            rf_relaxed = rf_split = rf_chain = rf_full = rf_no_bar = rf_no_dep = rf_no_known = rf_no_room = 0;
+            if (rf_on() && n < (int)sizeof line - 80)
+                n += snprintf(line + n, sizeof line - n, " relax fence: %llu passes with a barrier inside waited for all; r>c %llu compute beside the pass before, %llu ended early;",
+                              rf_pass_bar, rf_relaxed_rc, rf_rc_ended);
+            rf_relaxed_rr = rf_rr_bar = rf_rr_shared = 0;
+            rf_pass_bar = rf_relaxed_rc = rf_rc_ended = 0;
+            if (clamp_ahead_on() && n < (int)sizeof line - 80)
+                n += snprintf(line + n, sizeof line - n, " clamp ahead: %llu clamps took later passes, %llu passes needed none;",
+                              atomic_exchange(&clamp_ahead_scans, 0), atomic_exchange(&clamp_ahead_skips, 0));
+            if (indirect_barrier_on() && n < (int)sizeof line - 80)
+                n += snprintf(line + n, sizeof line - n, " indirect barrier: %llu dispatch clamps kept their encoder;",
+                              atomic_exchange(&indirect_barriers, 0));
             if (gt.gap_nobar_n && n < (int)sizeof line - 80)
                 n += snprintf(line + n, sizeof line - n, " c>r with no title barrier %llu x %.1f us = %.0f ms;", gt.gap_nobar_n,
                               gt.gap_nobar_ms * 1000.0 / (double)gt.gap_nobar_n, gt.gap_nobar_ms);
@@ -2710,6 +2972,10 @@ static NTSTATUS submit(void *p)
         // waits are ordered as encoded (see `present`).
         pthread_mutex_lock(&submit_lock);
         reap_retired();
+        reap_heaps();
+        rf_enc_in_cb = 0;  // VICTORY_METAL_RELAX_FENCE: =1 relaxes nothing across command buffers (rf_begin's `known`)
+        if (rf_on() < 2) rf_last_kind = -1;
+        int rf_op_title = 0;
         id<MTLCommandBuffer> commands;
         const int enc_status = enc_status_on();
         int enc_idx = 0;
@@ -2765,10 +3031,11 @@ static NTSTATUS submit(void *p)
         u64 pass_w = 0, pass_h = 0;
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
 #define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; } while (0)
-#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_conc = 0; RESET_COMPUTE_CACHE(); }
-#define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; }
-#define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
+#define END_COMPUTE if (compute) { rf_c_relaxed = 0; [compute updateFence:fence]; if (rf_on() && rf_last_slot >= 0) [compute updateFence:rf_fence[rf_last_slot]]; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_conc = 0; RESET_COMPUTE_CACHE(); }
+#define END_BLIT if (blit) { [blit updateFence:fence]; if (rf_on() && rf_last_slot >= 0) [blit updateFence:rf_fence[rf_last_slot]]; [blit endEncoding]; blit = nil; }
+#define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; if (rf_on() && rf_last_slot >= 0) [render updateFence:rf_fence[rf_last_slot] afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
 #define COMPUTE if (compute && compute_conc != want_conc) { END_COMPUTE } \
+        if (compute && rf_c_relaxed && !rf_op_title) { rf_rc_ended++; END_COMPUTE } \
         if (!compute) { END_BLIT END_RENDER compute_conc = want_conc; atomic_fetch_add(&enc_compute, 1); GT_ENC_START(); \
             if (gt_sb && gt_n < GT_MAX) { \
                 MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor]; \
@@ -2783,7 +3050,9 @@ static NTSTATUS submit(void *p)
                 compute = [commands computeCommandEncoderWithDispatchType:(serial_compute && !want_conc) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
             } \
             if (enc_status) compute.label = [NSString stringWithFormat:@"compute #%d%s", enc_idx++, compute_conc ? " concurrent" : ""]; \
-            [compute waitForFence:fence]; }
+            if (rf_on()) rf_c_relaxed = rf_begin(compute, 0, rf_on() >= 4 && rf_op_title && !rf_bar); \
+            else [compute waitForFence:fence]; } \
+        if (!rf_op_title) rf_c_dep = 1;
 #define BLIT if (!blit) { END_COMPUTE END_RENDER GT_ENC_START(); \
             if (gt_sb && gt_n < GT_MAX) { \
                 MTLBlitPassDescriptor *bpd = [MTLBlitPassDescriptor blitPassDescriptor]; \
@@ -2797,7 +3066,7 @@ static NTSTATUS submit(void *p)
             } \
             atomic_fetch_add(&enc_blit, 1); \
             if (enc_status) blit.label = [NSString stringWithFormat:@"blit #%d", enc_idx++]; \
-            [blit waitForFence:fence]; }
+            if (rf_on()) rf_begin(blit, 2, 0); else [blit waitForFence:fence]; }
         // Indirect commands + TLAB arguments: pre-size pooled scratch and TLAB
         // shared buffers in one pass so dispatches/draws use `setBufferOffset:`
         // instead of per-call `setBytes:`.
@@ -2830,6 +3099,7 @@ static NTSTATUS submit(void *p)
         id<MTLBuffer> scratch = nil;
         int scratch_slot = -1;
         u64 *clamped_at = NULL, scratch_used = 16, indirect_seen = 0;
+        u64 ahead_until = 0;  // VICTORY_METAL_CLAMP_AHEAD: the passes starting before here were clamped by an earlier one
         u64 done_serial = (indirect || tlab_bytes) ? event.signaledValue : 0;
         if (indirect) {
             for (int i = 0; i < 32; i++) {
@@ -2899,6 +3169,7 @@ static NTSTATUS submit(void *p)
             u64 kind = header & 0xffff, len = (header >> 16) & 0xffff;
             if (len == 0 || at + len > a->words) { ok = 0; break; }
             const u64 *o = w + at + 1;
+            rf_op_title = kind == K_DISPATCH || kind == K_INDIRECT || kind == K_CLEAR_UAV;
             if (kind != K_PASS && kind != K_END_PASS) { if (adj && kind == K_BARRIER) atomic_fetch_add(&bp_bar, 1); adj = 0; }
             if (kind != K_DISPATCH && kind != K_BARRIER) pair_last = 0;  // other work between: not back to back
             if (gt_cur && gt_cur->kind == 1 && render
@@ -2968,16 +3239,24 @@ static NTSTATUS submit(void *p)
                                 compute_dirty = 0;
                             }
                             dispatch_clamp_batch(compute, scratch, jobs_off, ji);
-                            // End and restart the compute encoder so the indirect command
-                            // processor waits on the MTLFence before reading clamped args
-                            // from `scratch` (`MTLBarrierScopeBuffers` only orders shader
-                            // buffer reads, not indirect dispatch fetches).
-                            END_COMPUTE
-                            COMPUTE
+                            if (indirect_barrier_on()) {
+                                // VICTORY_METAL_INDIRECT_BARRIER: a buffer barrier orders the fetch on Apple 7;
+                                // the clamp's bindings must not be taken for the title's.
+                                [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                                RESET_COMPUTE_CACHE();
+                                atomic_fetch_add(&indirect_barriers, 1);
+                            } else {
+                                // End and restart the compute encoder so the indirect command
+                                // processor waits on the MTLFence before reading clamped args
+                                // from `scratch`.
+                                END_COMPUTE
+                                COMPUTE
+                            }
                         }
                         off = clamped_at[k] ? clamped_at[k] : ~0ull;
                     }
                     if (off == ~0ull) break;
+                    if (gt_cur && gt_cur->kind == 0 && compute && gt_cur->calls++ == 0) gt_cur->pipe = o[8];  // a title dispatch
                     if (cur_cpipe != o[8]) { [compute setComputePipelineState:OBJ(o[8])]; cur_cpipe = o[8]; }
                     if (o[9] && cur_ch0 != o[9]) { [compute setBuffer:OBJ(o[9]) offset:0 atIndex:0]; cur_ch0 = o[9]; }
                     if (o[10] && cur_ch1 != o[10]) { [compute setBuffer:OBJ(o[10]) offset:0 atIndex:1]; cur_ch1 = o[10]; }
@@ -3090,7 +3369,8 @@ static NTSTATUS submit(void *p)
                 if (gt_sb && gt_enabled() == 2) END_COMPUTE
                 break;
             case K_BARRIER:
-                pair_bar = 1; enc_bar = 1;
+                pair_bar = 1; enc_bar = 1; rf_bar = 1;
+                if (compute && rf_c_relaxed) { rf_rc_ended++; END_COMPUTE }  // VICTORY_METAL_RELAX_FENCE=4
                 // Inside a compute encoder or a render pass, a memory barrier;
                 // skip redundant barriers with no intervening work (new encoders
                 // already synchronized via `waitForFence:`).
@@ -3148,12 +3428,41 @@ static NTSTATUS submit(void *p)
                 if (len != 53) { ok = 0; break; }
                 END_BLIT
                 END_RENDER
-                // The pass's indirect draws, clamped in one batched compute dispatch before it starts.
-                if (clamped_at && scratch) {
-                    u64 n_jobs = 0;
+                // The pass's indirect draws, clamped in one batched compute dispatch before it starts
+                // (VICTORY_METAL_CLAMP_AHEAD: and those of the render-only passes after it, see clamp_ahead_end).
+                u64 ahead_end = 0;
+                int ahead_done = clamp_ahead_on() && at < ahead_until;
+                if (clamped_at && scratch && clamp_ahead_on() && !ahead_done) {
+                    u64 own_end;
+                    ahead_end = clamp_ahead_end(w, a->words, at + len, &own_end);
+                    ahead_until = ahead_end;
+                    if (ahead_end > own_end) atomic_fetch_add(&clamp_ahead_scans, 1);
+                }
+#define PASS_SCAN_END(i, h) (ahead_end ? (i) >= ahead_end : (((h) & 0xffff) == K_END_PASS || ((h) & 0xffff) == K_PASS))
+                if (ahead_done) atomic_fetch_add(&clamp_ahead_skips, 1);
+                // VICTORY_METAL_RELAX_FENCE: a title barrier inside this pass (one that touches no attachment of it keeps
+                // the pass open): its later draws may read what any earlier encoder wrote, so it waits for all of them.
+                int rf_inner_bar = 0;
+                if (rf_on()) {
                     for (u64 i = at + len; i < a->words;) {
                         u64 h = w[i], l = (h >> 16) & 0xffff;
                         if (l == 0 || (h & 0xffff) == K_END_PASS || (h & 0xffff) == K_PASS) break;
+                        if ((h & 0xffff) == K_BARRIER) { rf_inner_bar = 1; break; }
+                        i += l;
+                    }
+                }
+                // VICTORY_METAL_RELAX_FENCE=2: title compute with no barrier since it began is open; the pass needs nothing
+                // from it but its clamp, so the clamp gets an encoder of its own beside it (rf_begin).
+                if (rf_on() >= 2 && !rf_inner_bar && compute && rf_last_kind == 0 && !rf_bar && !rf_c_dep && rf_last_known && rf_unjoined_n < 8 && rf_enc_in_cb > 0
+                    && clamped_at && scratch && !ahead_done) {
+                    END_COMPUTE
+                    rf_split_pending = 1;
+                }
+                if (clamped_at && scratch && !ahead_done) {
+                    u64 n_jobs = 0;
+                    for (u64 i = at + len; i < a->words;) {
+                        u64 h = w[i], l = (h >> 16) & 0xffff;
+                        if (l == 0 || PASS_SCAN_END(i, h)) break;
                         if ((h & 0xffff) == K_INDIRECT && l == 17 && w[i + 1] != 2 && w[i + 5] && w[i + 2]) n_jobs++;
                         i += l;
                     }
@@ -3164,7 +3473,7 @@ static NTSTATUS submit(void *p)
                         u64 ji = 0;
                         for (u64 i = at + len, k = indirect_seen; i < a->words && ji < n_jobs;) {
                             u64 h = w[i], l = (h >> 16) & 0xffff;
-                            if (l == 0 || (h & 0xffff) == K_END_PASS || (h & 0xffff) == K_PASS) break;
+                            if (l == 0 || PASS_SCAN_END(i, h)) break;
                             if ((h & 0xffff) == K_INDIRECT && l == 17) {
                                 const u64 *c = w + i + 1;
                                 if (c[0] != 2 && c[4] && c[1]) {
@@ -3204,7 +3513,7 @@ static NTSTATUS submit(void *p)
                         u64 n_rects_pass = 0;
                         for (u64 i = at + len; i < a->words;) {
                             u64 h = w[i], l = (h >> 16) & 0xffff;
-                            if (l == 0 || (h & 0xffff) == K_END_PASS || (h & 0xffff) == K_PASS) break;
+                            if (l == 0 || PASS_SCAN_END(i, h)) break;
                             if ((h & 0xffff) == K_EXPAND_RECTS_INDIRECT && l >= 9) n_rects_pass++;
                             i += l;
                         }
@@ -3215,7 +3524,7 @@ static NTSTATUS submit(void *p)
                             [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
                             for (u64 i = at + len, k = indirect_seen; i < a->words;) {
                                 u64 h = w[i], l = (h >> 16) & 0xffff;
-                                if (l == 0 || (h & 0xffff) == K_END_PASS || (h & 0xffff) == K_PASS) break;
+                                if (l == 0 || PASS_SCAN_END(i, h)) break;
                                 if ((h & 0xffff) == K_EXPAND_RECTS_INDIRECT && l >= 9) {
                                     // Find the immediately following K_INDIRECT's clamped slot `k` and rewrite once.
                                     u64 group_start = i, group_end = i;
@@ -3286,6 +3595,7 @@ static NTSTATUS submit(void *p)
                     }
                 }
                 END_COMPUTE
+                rf_split_pending = 0;
                 MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
                 static const MTLLoadAction loads[3] = {MTLLoadActionLoad, MTLLoadActionClear, MTLLoadActionDontCare};
                 static const MTLStoreAction stores[2] = {MTLStoreActionStore, MTLStoreActionDontCare};
@@ -3343,7 +3653,35 @@ static NTSTATUS submit(void *p)
                 if (gt_cur && gt_cur->kind == 1) gt_cur->bar = (uint32_t)start_bar;
                 if (enc_status) render.label = [NSString stringWithFormat:@"render #%d %llux%llu", enc_idx++, o[48], o[49]];
                 RESET_RENDER_CACHE();
-                [render waitForFence:fence beforeStages:ALL_RENDER];
+                if (rf_on()) {
+                    uintptr_t att[10];
+                    int na = 0;
+                    for (int i = 0; i < 8; i++) if (o[5 * i]) att[na++] = rf_base(OBJ(o[5 * i]));
+                    if (dp[0]) att[na++] = rf_base(OBJ(dp[0]));
+                    if (st[0]) att[na++] = rf_base(OBJ(st[0]));
+                    int may = !rf_bar && !rf_c_dep;
+                    // =3/4: the newest encoder or an unjoined one may be a render pass; one with an attachment in
+                    // common must finish first (render target writes keep their order), so the pass waits for all.
+                    int shares = rf_shares(att, na);
+                    if (rf_last_kind == 1) {
+                        // =3: after a render pass, what matters is a title barrier or an attachment in common.
+                        may = 0;
+                        if (rf_on() >= 3) {
+                            if (rf_bar) rf_rr_bar++;
+                            else if (shares) rf_rr_shared++;
+                            else may = 1;
+                        }
+                    } else if (shares) {
+                        rf_rr_shared++;
+                    }
+                    if (shares) { may = 0; rf_force_full = 1; }
+                    if (rf_inner_bar) { may = 0; rf_force_full = 1; rf_pass_bar++; }
+                    rf_begin(render, 1, may);
+                    memcpy(rf_att[rf_last_slot], att, sizeof(uintptr_t) * (size_t)na);
+                    rf_att_n[rf_last_slot] = na;
+                } else {
+                    [render waitForFence:fence beforeStages:ALL_RENDER];
+                }
                 pass_w = o[48];
                 pass_h = o[49];
                 break;
@@ -3642,6 +3980,7 @@ static NTSTATUS submit(void *p)
                 u64 mode = o[0];
                 __unsafe_unretained id<MTLComputePipelineState> cp = clear_uav_pipeline(mode);
                 if (!cp || !o[1]) break;
+                int clear_counted = 0;  // GPU times: the title's clear counts as its work (set once the encoder is open)
                 struct clear_uav_args ca = {
                     .v = { (uint32_t)o[5], (uint32_t)(o[5] >> 32), (uint32_t)o[6], (uint32_t)(o[6] >> 32) },
                     .x0 = (uint32_t)o[2],
@@ -3680,6 +4019,7 @@ static NTSTATUS submit(void *p)
                     }
                     compute_dirty = 1;
                 }
+                if (!clear_counted && gt_cur && gt_cur->kind == 0 && compute) { gt_cur->calls++; clear_counted = 1; }
                 break;
             }
             case K_EXPAND_RECTS_INDIRECT: {
@@ -3709,6 +4049,7 @@ static NTSTATUS submit(void *p)
 #undef COMPUTE
 #undef BLIT
         if (!ok) {
+            rf_unjoined_n = 0; rf_last_kind = -1;
             a->bad = at;
             pthread_mutex_unlock(&submit_lock);
             return 0;
@@ -3720,6 +4061,7 @@ static NTSTATUS submit(void *p)
             residency_dirty = 0;
             if (rc0) { atomic_fetch_add(&rs_ns[2], now_ns() - rc0); atomic_fetch_add(&rs_n[2], 1); }
         }
+        if (heap_free_after_commit.count) [heap_free_after_commit removeAllObjects];  // VICTORY_METAL_RETIRE_HEAPS
         os_unfair_lock_unlock(&residency_lock);
         u64 serial = ++last_serial;
         if (scratch_slot >= 0) scratch_serial[scratch_slot] = serial;
@@ -3828,11 +4170,70 @@ static NSUInteger tex_heap_bytes(void)
 static const NSUInteger RT_HEAP_BYTES = 64ull << 20;
 static const NSUInteger TEX_HEAP_MAX_ALLOC = 64ull << 20;
 
+// VICTORY_METAL_RETIRE_HEAPS=1. An empty heap was taken out of the residency set and freed at once. Command buffers
+// keep unretained references, and the GPU faults seen in the opening cutscene's streaming burst (cb 4084-4109 in
+// vb5-nf-b and vb17-rf2-a: kIOGPUCommandBufferCallbackErrorPageFault; vb5-sc0-b: Invalid Resource on every command
+// buffer in flight) each came as the buffer heaps' count changed. With the switch an empty heap leaves the pool at
+// once (nothing new lands in it) but stays resident and alive until the GPU has passed the serial after the one being
+// encoded (reap_heaps, at each submission); it is then taken out of the residency set and freed after the next
+// residency commit.
+static os_unfair_lock heap_grave_lock = OS_UNFAIR_LOCK_INIT;
+static __strong id<MTLHeap> heap_grave[256];
+static u64 heap_grave_serial[256];
+static int heap_grave_n;
+static _Atomic u64 heaps_retired;
+static int retire_heaps_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("VICTORY_METAL_RETIRE_HEAPS"); on = e && strcmp(e, "0") != 0; }
+    return on;
+}
+static void reap_heaps(void)
+{
+    if (!retire_heaps_on()) return;
+    os_unfair_lock_lock(&heap_grave_lock);
+    if (heap_grave_n) {
+        u64 done = event.signaledValue;
+        int w = 0;
+        for (int i = 0; i < heap_grave_n; i++) {
+            if (heap_grave_serial[i] <= done) {
+                os_unfair_lock_lock(&residency_lock);
+                [residency removeAllocation:heap_grave[i]];
+                residency_dirty = 1;
+                if (!heap_free_after_commit) heap_free_after_commit = [NSMutableArray new];
+                [heap_free_after_commit addObject:heap_grave[i]];
+                os_unfair_lock_unlock(&residency_lock);
+                heap_grave[i] = nil;
+            } else {
+                if (w != i) { heap_grave[w] = heap_grave[i]; heap_grave_serial[w] = heap_grave_serial[i]; heap_grave[i] = nil; }
+                w++;
+            }
+        }
+        heap_grave_n = w;
+    }
+    os_unfair_lock_unlock(&heap_grave_lock);
+}
+
 static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger keep)
 {
     if (!pool || pool.count <= keep) return;
     for (NSInteger k = (NSInteger)pool.count - 1; k >= 0 && pool.count > keep; k--) {
         id<MTLHeap> eh = pool[(NSUInteger)k];
+        if (eh.usedSize == 0 && retire_heaps_on()) {
+            os_unfair_lock_lock(&heap_grave_lock);
+            int room = heap_grave_n < 256;
+            if (room) {
+                u64 serial = __atomic_load_n(&last_serial, __ATOMIC_RELAXED) + 2;
+                heap_grave[heap_grave_n] = eh; heap_grave_serial[heap_grave_n] = serial; heap_grave_n++;
+                u64 nret = atomic_fetch_add(&heaps_retired, 1);
+                if (nret < 20)
+                    fprintf(stderr, "victory_metal: empty heap of %.0f MB retired until serial %llu (%d waiting)\n",
+                            eh.size / 1048576.0, serial, heap_grave_n);
+            }
+            os_unfair_lock_unlock(&heap_grave_lock);
+            if (room) [pool removeObjectAtIndex:(NSUInteger)k];
+            continue;
+        }
         if (eh.usedSize == 0) {
             os_unfair_lock_lock(&residency_lock);
             [residency removeAllocation:eh];
