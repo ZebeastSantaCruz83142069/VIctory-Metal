@@ -48,6 +48,7 @@ dll="$out/x86_64-windows/victory_metal.dll"
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 typedef uint32_t NTSTATUS;
@@ -75,6 +76,26 @@ static id<MTLBinaryArchive> binary_archive;
 static pthread_rwlock_t archive_lock = PTHREAD_RWLOCK_INITIALIZER;
 static dispatch_queue_t archive_save_queue;
 static _Atomic u64 archive_dirty_count, archive_save_scheduled;
+// Archive misses (a pipeline the archive did not hold, compiled now and added) by kind (compute, render, mesh,
+// emulated geometry), saves, and the times of the last miss and of the first one not saved yet.
+static _Atomic u64 archive_misses[4], archive_miss_total, archive_saves, archive_last_miss_ns, archive_first_unsaved_ns;
+// VICTORY_METAL_ARCHIVE_QUIET=<s>: see mark_archive_dirty.
+static double archive_quiet_s;
+// VICTORY_METAL_ARCHIVE_SAFE=1. On the M1 Max (applegpu_g13s) a save of an archive holding a render pipeline with no
+// fragment function (depth-only passes) fails: "cannot pack .../applegpu_g13s: expecting 'fragment' stage in pipeline
+// no. N". After a failed save the archive object holds nothing (the next save that works writes only what was added
+// since: vb9-gaps-a 175 -> 34 MB), so that save replaced a 533 MB archive with a few dozen pipelines, and the next run
+// compiled ~3,200 pipelines in its first minute of gameplay at 1.6 fps. With the switch, pipelines with no fragment
+// function stay out of the archive (they compile in ~0.5 ms from macOS's own shader cache), and a process whose save
+// failed saves no more, so the file keeps its last good contents.
+static int archive_safe(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("VICTORY_METAL_ARCHIVE_SAFE"); on = e && strcmp(e, "0") != 0; }
+    return on;
+}
+static _Atomic int archive_broken;
+static _Atomic u64 archive_nofrag;
 static int gpu_family;
 static id<MTLBuffer> ambient_cells, ambient_points;
 
@@ -112,7 +133,20 @@ static void init_cache(void)
         archive_path = nil;
         return;
     }
+    // VICTORY_METAL_ARCHIVE=0: no MTLBinaryArchive (the IR cache stays). On the M1 Max the archive cost more than it
+    // saved: its saves failed and emptied it (see VICTORY_METAL_ARCHIVE_SAFE), each save held the archive's write
+    // lock for 0.6-11 s while every pipeline creation waited on it (vb9-gaps-a: the first minute of gameplay at
+    // 1.6 fps), and macOS's own shader cache already compiles a pipeline seen before in 0.2-1.2 ms (vb11-arwarm, an
+    // empty archive: all ~3,900 pipelines made before the world came up).
+    const char *use_archive = getenv("VICTORY_METAL_ARCHIVE");
+    if (use_archive && strcmp(use_archive, "0") == 0) {
+        archive_path = nil;
+        fprintf(stderr, "victory_metal: binary archive off (VICTORY_METAL_ARCHIVE=0)\n");
+        return;
+    }
     archive_save_queue = dispatch_queue_create("victory.metal.archive_save", DISPATCH_QUEUE_SERIAL);
+    const char *quiet = getenv("VICTORY_METAL_ARCHIVE_QUIET");
+    archive_quiet_s = quiet ? atof(quiet) : 0;
     MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
     if ([[NSFileManager defaultManager] fileExistsAtPath:archive_path]) {
         bd.url = [NSURL fileURLWithPath:archive_path];
@@ -128,9 +162,16 @@ static void init_cache(void)
     }
 }
 
+static u64 now_ns(void);
+
+// A save serializes the whole archive (530 MB on 2 Dec 2026) under the write lock, so every pipeline creation waits
+// for it (each one looks the archive up under the read lock), and Metal leaves a 100-350 MB staging folder in
+// com.apple.gpuarchiver under the process's cache folder that nothing removes when the game is killed. One line
+// per save says how many pipelines it added, how long the lock was held and the file's size.
 static void save_archive_now(void)
 {
     if (!binary_archive || !archive_path) return;
+    if (archive_safe() && atomic_load(&archive_broken)) return;
     u64 dirty = atomic_exchange(&archive_dirty_count, 0);
     if (!dirty) return;
     NSString *tmp = [NSString stringWithFormat:@"%@.tmp.%d", archive_path, (int)getpid()];
@@ -147,12 +188,79 @@ static void save_archive_now(void)
     } else {
         unlink(tmp.UTF8String);
     }
+    struct stat st;
+    double mb = stat(archive_path.UTF8String, &st) == 0 ? st.st_size / 1048576.0 : -1;
+    fprintf(stderr, "victory_metal: archive save %llu: %llu new pipelines, lock wait %.0f ms, held %.0f ms, %s, %.0f MB "
+            "(misses so far: compute %llu, render %llu, mesh %llu, geometry %llu; kept out with no fragment stage %llu)\n",
+            atomic_fetch_add(&archive_saves, 1) + 1, dirty, (t1 - t0) / 1e6, (t2 - t1) / 1e6,
+            ok ? "saved" : err.localizedDescription.UTF8String ?: "FAILED", mb,
+            atomic_load(&archive_misses[0]), atomic_load(&archive_misses[1]), atomic_load(&archive_misses[2]),
+            atomic_load(&archive_misses[3]), atomic_load(&archive_nofrag));
+    if (!ok && archive_safe()) {
+        atomic_store(&archive_broken, 1);
+        fprintf(stderr, "victory_metal: archive saves stop for this run (VICTORY_METAL_ARCHIVE_SAFE): the file keeps its last good contents\n");
+    }
 }
 
-static void mark_archive_dirty(void)
+// VICTORY_METAL_ARCHIVE_SAFE: whether a render pipeline goes through the archive (one with no fragment function
+// does not).
+static int use_binary_archive(void);
+static int archive_takes(id<MTLFunction> fragment)
 {
+    if (!use_binary_archive()) return 0;
+    if (fragment || !archive_safe()) return 1;
+    atomic_fetch_add(&archive_nofrag, 1);
+    return 0;
+}
+
+// VICTORY_METAL_ARCHIVE_QUIET: runs on archive_save_queue; saves once no miss has come for the quiet time, or once the
+// oldest unsaved miss is 6 quiet times old, else checks again when the sooner of the two is due.
+static void archive_quiet_check(void)
+{
+    u64 quiet = (u64)(archive_quiet_s * 1e9), now = now_ns();
+    u64 last = atomic_load(&archive_last_miss_ns), first = atomic_load(&archive_first_unsaved_ns);
+    if (now - last < quiet && now - first < 6 * quiet) {
+        u64 wait = quiet - (now - last), cap = 6 * quiet - (now - first);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait < cap ? wait : cap)), archive_save_queue, ^{
+            archive_quiet_check();
+        });
+        return;
+    }
+    save_archive_now();
+    atomic_store(&archive_save_scheduled, 0);
+}
+
+static u64 fnv_bytes(u64 ptr, u64 len, u64 h)
+{
+    for (u64 i = 0; ptr && i < len; i++) h = (h ^ ((const unsigned char *)(uintptr_t)ptr)[i]) * 1099511628211ull;
+    return h;
+}
+
+// A pipeline missed the archive: it was compiled at t0..now and added. The first 24 misses of a process are logged
+// with the FNV-1a of their DXIL (the first stage's, then the fragment's) and their compile time: a warm run should
+// have none, and the same hashes in every run would mean the archive never keeps them.
+// Default saves: 8 s after a miss, or at once at 128 unsaved. VICTORY_METAL_ARCHIVE_QUIET=<s>: once no miss has come
+// for <s> seconds (at the latest 6 x <s> after the first unsaved one), so a burst of misses costs one save at its end.
+static void mark_archive_dirty(int kind, u64 dxil, u64 len, u64 dxil2, u64 len2, u64 t0)
+{
+    static const char *names[4] = {"compute", "render", "mesh", "geometry"};
+    u64 now = now_ns();
+    atomic_fetch_add(&archive_misses[kind & 3], 1);
+    u64 total = atomic_fetch_add(&archive_miss_total, 1);
+    if (total < 24)
+        fprintf(stderr, "victory_metal: archive miss %llu: %s pipeline fnv %016llx compiled in %.1f ms\n", total + 1,
+                names[kind & 3], fnv_bytes(dxil2, len2, fnv_bytes(dxil, len, 1469598103934665603ull)), (now - t0) / 1e6);
+    atomic_store(&archive_last_miss_ns, now);
     u64 n = atomic_fetch_add(&archive_dirty_count, 1) + 1;
+    if (n == 1) atomic_store(&archive_first_unsaved_ns, now);
     if (!archive_save_queue) return;
+    if (archive_quiet_s > 0) {
+        if (atomic_exchange(&archive_save_scheduled, 1) == 0)
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(archive_quiet_s * 1e9)), archive_save_queue, ^{
+                archive_quiet_check();
+            });
+        return;
+    }
     if (n >= 128 && atomic_exchange(&archive_save_scheduled, 1) == 0) {
         dispatch_async(archive_save_queue, ^{
             save_archive_now();
@@ -1362,7 +1470,7 @@ static NTSTATUS make_pipeline(void *p)
                     pthread_rwlock_wrlock(&archive_lock);
                     [binary_archive addComputePipelineFunctionsWithDescriptor:cd error:nil];
                     pthread_rwlock_unlock(&archive_lock);
-                    mark_archive_dirty();
+                    mark_archive_dirty(0, a->dxil, a->len, 0, 0, t);
                 }
             }
         } else {
@@ -1503,7 +1611,7 @@ static NTSTATUS make_graphics(void *p)
                     }
                     d.vertexDescriptor = v;
                 }
-                if (use_binary_archive()) {
+                if (archive_takes(fragment)) {
                     d.binaryArchives = @[binary_archive];
                     pthread_rwlock_rdlock(&archive_lock);
                     pipeline = [device newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
@@ -1515,7 +1623,7 @@ static NTSTATUS make_graphics(void *p)
                             pthread_rwlock_wrlock(&archive_lock);
                             [binary_archive addRenderPipelineFunctionsWithDescriptor:d error:nil];
                             pthread_rwlock_unlock(&archive_lock);
-                            mark_archive_dirty();
+                            mark_archive_dirty(1, a->first, a->first_len, a->fragment, a->fragment_len, t);
                         }
                     }
                 } else {
@@ -1533,7 +1641,7 @@ static NTSTATUS make_graphics(void *p)
                 d.alphaToCoverageEnabled = a->alpha_to_coverage != 0;
                 u64 threads = a->threads[0] * (a->threads[1] ? a->threads[1] : 1) * (a->threads[2] ? a->threads[2] : 1);
                 if (threads) d.maxTotalThreadsPerMeshThreadgroup = threads;
-                if (use_binary_archive()) {
+                if (archive_takes(fragment)) {
                     d.binaryArchives = @[binary_archive];
                     pthread_rwlock_rdlock(&archive_lock);
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
@@ -1545,7 +1653,7 @@ static NTSTATUS make_graphics(void *p)
                             pthread_rwlock_wrlock(&archive_lock);
                             [binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:nil];
                             pthread_rwlock_unlock(&archive_lock);
-                            mark_archive_dirty();
+                            mark_archive_dirty(a->kind == 3 ? 3 : 2, a->first, a->first_len, a->fragment, a->fragment_len, t);
                         }
                     }
                 } else {
@@ -1567,7 +1675,7 @@ static NTSTATUS make_graphics(void *p)
                 d.stencilAttachmentPixelFormat = (MTLPixelFormat)a->stencil;
                 d.rasterSampleCount = a->samples ? a->samples : 1;
                 d.alphaToCoverageEnabled = a->alpha_to_coverage != 0;
-                if (use_binary_archive()) {
+                if (archive_takes(fragment)) {
                     d.binaryArchives = @[binary_archive];
                     pthread_rwlock_rdlock(&archive_lock);
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
@@ -1579,7 +1687,7 @@ static NTSTATUS make_graphics(void *p)
                             pthread_rwlock_wrlock(&archive_lock);
                             [binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:nil];
                             pthread_rwlock_unlock(&archive_lock);
-                            mark_archive_dirty();
+                            mark_archive_dirty(a->kind == 3 ? 3 : 2, a->first, a->first_len, a->fragment, a->fragment_len, t);
                         }
                     }
                 } else {
