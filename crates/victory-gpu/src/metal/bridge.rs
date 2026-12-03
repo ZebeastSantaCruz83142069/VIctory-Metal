@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 14;
+pub(crate) const ABI: u64 = 15;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -129,7 +129,16 @@ pub(crate) struct PresentArgs {
     pub(crate) height: u64,
     pub(crate) cpu_ns: u64,
     pub(crate) waited_ns: u64,
+    /// Tracked by the submit worker for this present; zero if unavailable.
+    pub(crate) velocity: u64,
+    pub(crate) depth: u64,
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<PresentArgs>() == 88);
+    assert!(std::mem::offset_of!(PresentArgs, velocity) == 72);
+    assert!(std::mem::offset_of!(PresentArgs, depth) == 80);
+};
 
 #[repr(C)]
 #[derive(Default)]

@@ -13,7 +13,7 @@ set -e
 d="$(cd "$(dirname "$0")" && pwd)"
 case "$1" in
 head) parts="fg-api fg-pace fg-flow fg-synth fg-metalfx fg-qa" ;;
-tail) parts="fg-core" ;;
+tail) parts="fg-core fg-gamemv" ;;
 *) echo "usage: $0 head|tail" >&2; exit 2 ;;
 esac
 for p in $parts; do

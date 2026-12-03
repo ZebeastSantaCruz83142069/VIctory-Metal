@@ -60,7 +60,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 14
+#define ABI 15
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -624,7 +624,11 @@ static NTSTATUS make_layer(void *p)
             macdrv->on_main_thread(^{
                 layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
                 if (fg_settings()->multiplier >= 2 || fg_measure_off()) {
-                    NSInteger hz = [NSClassFromString(@"NSScreen") mainScreen].maximumFramesPerSecond;
+                    NSScreen *screen = [NSClassFromString(@"NSScreen") mainScreen];
+                    NSInteger hz = screen.maximumFramesPerSecond;
+                    FG_LOG("screen: nominal %ld Hz, refresh range %.3f..%.3f ms, drawable %.0fx%.0f\n",
+                           (long)hz, 1000. * screen.minimumRefreshInterval, 1000. * screen.maximumRefreshInterval,
+                           (double)layer.drawableSize.width, (double)layer.drawableSize.height);
                     fg_layer_refresh = hz > 0 ? 1. / hz : 1. / 120.;
                 }
                 // `VICTORY_METAL_DISPLAY_SYNC=0` presents without waiting for the display's refresh,
@@ -877,7 +881,9 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
 // present is committed behind everything submitted before it. `cpu_ns` is
 // the time in this call, `waited_ns` the part of it spent waiting for a
 // drawable. Every `refit` frames the drawable size follows the window.
-struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns; };
+struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns, velocity, depth; };
+_Static_assert(sizeof(struct present_args) == 88 && offsetof(struct present_args, velocity) == 72 && offsetof(struct present_args, depth) == 80, "ABI 15 present layout");
+static void fg_mv_probe(struct present_args *a);
 static int fg_present(struct present_args *a, double entry);
 static void fg_empty_frame(double entry);
 static void fg_off_frame(double entry);
@@ -897,6 +903,7 @@ static NTSTATUS present(void *p)
     struct present_args *a = p;
     @autoreleasepool {
         if (!layer) return 0;
+        if (a->velocity || a->depth) fg_mv_probe(a);
         if (fg_active) {
             if (a->texture) {
                 if (fg_present(a, entry)) { a->cpu_ns = now_ns() - active_start; return 0; }

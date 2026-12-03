@@ -153,6 +153,7 @@ pub(crate) fn twin_submitted(first: u8, late: Option<u8>, last: Option<u8>, newe
 #[derive(Default)]
 pub(crate) struct Segment {
     pub(crate) stream: Stream,
+    pub(crate) framegen_taps: Vec<crate::metal::gamemv::Tap>,
     /// The waits at its start.
     pub(crate) waits: Vec<ValueWait>,
     /// Bottom-of-pipe writes and query values, stored once the GPU has run it.
@@ -1979,6 +1980,26 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         r.current.stream.fix_bytes(&arg_fixes);
         r.arg_buf = args;
         r.arg_fixes = arg_fixes;
+        if crate::metal::gamemv::enabled()
+            && let Some((shader, _)) = p.stages.first()
+            && shader.hash == "57618bcd8cc9101e"
+            && let Some(translated) = shader.translated()
+        {
+            use victory_shader::native::ResourceType;
+            let view_heap = (r.heaps[0] != 0).then(|| crate::descriptor::heap(r.heaps[0] as This));
+            let heap = view_heap.and_then(|h| h.framegen_heap());
+            let mut bindings = Vec::new();
+            for u in &translated.used {
+                if !matches!(u.kind, ResourceType::Uav | ResourceType::Srv) { continue; }
+                let address = match (u.root, r.roots[1].get(usize::from(u.slot))) {
+                    (RootType::Table, Some(Root::Table(table))) => table.checked_add(u64::from(u.table_offset_dwords) * 4),
+                    _ => None,
+                };
+                bindings.push(crate::metal::gamemv::Binding { uav: u.kind == ResourceType::Uav, table: u.root == RootType::Table, slot: u.slot,
+                    offset: u.table_offset_dwords, register: u.lower_bound, index: view_heap.and_then(|h| h.framegen_index(address?)) });
+            }
+            r.current.framegen_taps.push(crate::metal::gamemv::Tap { after_word: r.current.stream.words().len(), heap, bindings });
+        }
         r.ambient(p);
         r.alpha_light(p);
     });
