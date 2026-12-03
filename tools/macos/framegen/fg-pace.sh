@@ -6,7 +6,7 @@ cat <<'OBJC'
 // ---- FGPace: when each of a game frame's presents is shown.
 //
 // The interval. The game's frame interval is the median of the last 8 real
-// frame intervals (p->interval). A gap over 250 ms is a hitch: that frame is
+// frame intervals, with a smoothed downward transition (p->interval). A gap over 250 ms is a hitch: that frame is
 // shown alone and at once, and the gap feeds nothing. An interval over 2.5x
 // the median feeds nothing either, unless it is the third such in a row: then
 // the game's pace changed (a menu became gameplay) and those three replace the
@@ -57,6 +57,9 @@ enum {
     fgp_i_allowed = 16, // the n the last interval allowed (for the hysteresis)
     fgp_i_lead = 17,    // an at-once present's modelled delay, in refreshes
     fgp_i_once = 18,    // fgp_presented: at-once presents' delay, refreshes (average; -1 none yet)
+    fgp_i_bad_time = 20, // seconds in a sustained low-rate period
+    fgp_i_good_time = 21, // seconds above the recovery rate
+    fgp_i_paused = 22,
     fgp_i_late = 19,    // fgp_presented: timed presents' lateness, refreshes (average; -1 none yet)
 };
 
@@ -108,7 +111,11 @@ static void fgp_learn(FGPace *p, double dt)
         if (p->priv[fgp_i_hist_n] < 8) p->priv[fgp_i_hist_n] += 1;
     }
     p->priv[fgp_i_odd_n] = 0;
-    p->interval = fgp_median(p);
+    // After a speedup, already submitted frames still occupy display slots.
+    // Ease the scheduling horizon down across arrivals as that queue drains.
+    // The short-interval path below stops adding generated frames immediately.
+    double sample = fgp_median(p);
+    p->interval = fmax(sample, p->interval + 0.25 * (sample - p->interval));
 }
 
 // Fills x[0..n-1]: x[0] = first, then x[k] = base + steps(k) * step, on the
@@ -135,10 +142,23 @@ static int fgp_frame(FGPace *p, double now, double when[4], float t[4])
     double dt = now - p->last_real;
     p->frames++;
     p->last_real = now;
-    if (!first) fgp_learn(p, dt);
+    if (!first) {
+        fgp_learn(p, dt);
+        if (dt >= 1.0 / 6.5) {
+            p->priv[fgp_i_bad_time] += dt;
+            p->priv[fgp_i_good_time] = 0;
+        } else if (dt <= 1.0 / 7.0) {
+            p->priv[fgp_i_good_time] += dt;
+            p->priv[fgp_i_bad_time] = 0;
+        } else {
+            p->priv[fgp_i_bad_time] = p->priv[fgp_i_good_time] = 0;
+        }
+        if (p->priv[fgp_i_bad_time] >= 2.0) p->priv[fgp_i_paused] = 1;
+        if (p->priv[fgp_i_good_time] >= 2.0) p->priv[fgp_i_paused] = 0;
+    }
     double iv = p->interval;
     int m = (int)p->priv[fgp_i_mult], n = 1;
-    if (!first && dt <= 0.25 && iv > 0 && m > 1) {
+    if (!first && !p->priv[fgp_i_paused] && dt <= 0.25 && iv > 0 && m > 1) {
         // 2 % below the threshold still keeps n (an exact 20 fps at 120 Hz is x3).
         int before = (int)p->priv[fgp_i_allowed];
         for (n = m; n > 1 && iv < min_gap * r * n * (n > before ? rise : 0.98); n--) {}
@@ -197,7 +217,7 @@ static int fgp_frame(FGPace *p, double now, double when[4], float t[4])
     return n;
 }
 
-// OPTIONAL, not declared in fg-api.sh (nothing has to call it): a present's
+// The display feedback for a present whose
 // drawable was on the glass at `presented` (MTLDrawable.presentedTime; 0 when
 // dropped). `now` is the arrival passed to the fgp_frame that asked for it,
 // `when` what that call returned for it (0: at once). FGPace then learns the
@@ -205,7 +225,7 @@ static int fgp_frame(FGPace *p, double now, double when[4], float t[4])
 // one is late: the gap after the at-once frame stays even whatever the
 // display pipeline's real delay is. Call it on the thread that calls
 // fgp_frame (queue a presented handler's values there).
-__attribute__((unused)) static void fgp_presented(FGPace *p, double now, double when, double presented)
+static void fgp_presented(FGPace *p, double now, double when, double presented)
 {
     double r = p->refresh;
     if (!(presented > 0 && r >= 1.0 / 500 && r <= 1.0 / 20)) return;

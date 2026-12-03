@@ -291,6 +291,7 @@ static id<MTLComputePipelineState> fgx_pipeline(id<MTLLibrary> library, NSString
     id<MTLTexture> _motion, _depth, _made;      // the interpolator's motion, depth and output (all w x h)
     id<MTLTexture> _ring[2];                    // RGBA16Float copies of the history, when it is not that
     id<MTLBuffer> _statsBuf;                    // float[2][8]: fgx_stats, a slot per pair parity
+    id<MTLCommandBuffer> _statsWriter[2];        // a slot is safe for a CPU read only on completion
     fgx_args _a;
     // The pair (encodePair) and the interpolator's history.
     id<MTLTexture> _prev, _curr;                // the colour the interpolator reads: the core's, or the ring's
@@ -431,6 +432,16 @@ static id<MTLComputePipelineState> fgx_pipeline(id<MTLLibrary> library, NSString
     return nil;
 }
 
+- (void)reset
+{
+    _havePair = _continues = NO;
+    _madePair = 0;
+    _lastCurr = _prev = _curr = nil;
+    _ringCurr = -1;
+    _pairTime = 0;
+    _dt = 0.1f;
+}
+
 - (BOOL)supportsT:(float)t
 {
     return _fi && !_broken && fabsf(t - 0.5f) < 1e-3f;
@@ -515,6 +526,7 @@ static id<MTLComputePipelineState> fgx_pipeline(id<MTLLibrary> library, NSString
     [enc setTexture:_depth atIndex:2];
     [enc dispatchThreads:grid threadsPerThreadgroup:_group];
     [enc endEncoding];
+    _statsWriter[_pair & 1] = cb;
     _continues = continues;
     _havePair = YES;
     return YES;
@@ -553,7 +565,8 @@ static id<MTLComputePipelineState> fgx_pipeline(id<MTLLibrary> library, NSString
             // verdict, read with no wait: by now its command buffer has almost always completed, and its stamp
             // says whether it has (if not, no reset for it, as before).
             const float *before = (const float *)_statsBuf.contents + ((_pair - 1) & 1) * FGX_STATS_FLOATS;
-            BOOL cutBefore = before[5] == (float)((_pair - 1) & FGX_PAIR_MASK) && before[1] > 0.5f;
+            BOOL cutBefore = _statsWriter[(_pair - 1) & 1].status == MTLCommandBufferStatusCompleted &&
+                             before[5] == (float)((_pair - 1) & FGX_PAIR_MASK) && before[1] > 0.5f;
             fi.shouldResetHistory = !(_continues && _madePair != 0 && _madePair + 1 == _pair) || cutBefore;
             BOOL encoded = YES;
             @try {
@@ -607,6 +620,8 @@ static id<MTLComputePipelineState> fgx_pipeline(id<MTLLibrary> library, NSString
     (void)device; (void)w; (void)h; (void)s;
     return nil;
 }
+
+- (void)reset {}
 
 - (BOOL)supportsT:(float)t
 {

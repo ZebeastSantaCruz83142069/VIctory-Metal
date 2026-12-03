@@ -68,7 +68,7 @@ static const FGSettings *fg_settings(void)
         if (s.multiplier)
             FG_LOG("on: x%d %s, backend %s, flow stride %d, search %d, cut %.3f, debug %d\n", s.multiplier,
                    s.extrapolate ? "extrapolation" : "interpolation", s.metalfx ? "metalfx" : "ours", s.flow_scale,
-                   s.search, s.cut, s.debug);
+                   s.search, (double)s.cut, s.debug);
     });
     return &s;
 }
@@ -96,8 +96,14 @@ static void fgp_init(FGPace *p, const FGSettings *s, double refresh);
 // present's t (1 for the real frame).
 static int fgp_frame(FGPace *p, double now, double when[4], float t[4]);
 
+// All textures exchanged by parts are device-created with tracked hazards.
+// The core snapshots the untracked title textures into tracked RGBA16Float
+// history before calling any part. A discontinuity invalidates cached history.
+static void fgp_presented(FGPace *p, double arrival, double target, double presented);
+
 // ---- FGFlow (fg-flow.sh): motion between two frames.
 @interface FGFlow : NSObject
+- (void)reset;
 // w x h: the size of the frames to compare (the game plane's size).
 - (nullable instancetype)initWithDevice:(id<MTLDevice>)device
                                   width:(NSUInteger)w
@@ -121,6 +127,7 @@ static int fgp_frame(FGPace *p, double now, double when[4], float t[4]);
 
 // ---- FGSynth (fg-synth.sh): the generated frames.
 @interface FGSynth : NSObject
+- (void)reset;
 - (nullable instancetype)initWithDevice:(id<MTLDevice>)device
                                   width:(NSUInteger)w
                                  height:(NSUInteger)h
@@ -142,13 +149,15 @@ static int fgp_frame(FGPace *p, double now, double when[4], float t[4]);
 // float[8], storage shared, written by the GPU at encodePair; read it after
 // the command buffer completed: [0] mean |luma change| 0..1, [1] 1 when the
 // pair was taken as a scene cut, [2] mean motion in pixels, [3] share of
-// pixels whose match failed, [4..7] the part's own.
+// pixels whose match failed, [4] whole-frame fallback. Retain this pair's
+// buffer when reading it in a completion handler.
 @property (nonatomic, readonly) id<MTLBuffer> stats;
 @end
 
 // ---- FGMetalFX (fg-metalfx.sh): MetalFX frame interpolation (macOS 26),
 // fed with FGFlow's motion, behind VICTORY_METAL_FRAMEGEN_BACKEND=metalfx.
 @interface FGMetalFX : NSObject
+- (void)reset;
 // YES when MTLFXFrameInterpolatorDescriptor supports the device (and macOS >= 26).
 + (BOOL)supportedOn:(id<MTLDevice>)device;
 - (nullable instancetype)initWithDevice:(id<MTLDevice>)device
