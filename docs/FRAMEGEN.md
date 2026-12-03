@@ -1,14 +1,12 @@
 # Frame generation in the Metal bridge
 
 Frame generation shows extra frames made on the GPU from the last two frames the title presented: between them
-(interpolation) or after the newer one (extrapolation). It works on the display side only. The title renders the
-same frames at the same rate and reads input no more often, so the game neither runs faster nor responds sooner. The
+(interpolation) or after the newer one (extrapolation). It works on the display side only. The title continues rendering and reading input at its own rate. Generating extra images consumes GPU time. The
 whole of it lives in the Metal bridge (`victory_metal.so`: `tools/macos/metal-bridge.sh` and the parts in
 `tools/macos/framegen/`), behind `VICTORY_METAL_FRAMEGEN`, which is off by default. The PE side, the shader translation
 and every cache stay as they are.
 
-Status, 3 December 2026: being written on branch `framegen`. Not built, tested or measured yet. The design below is
-the parts' contract (`tools/macos/framegen/fg-api.sh`). The costs are budgets until the first session measures them.
+Status on 3 December 2026: implemented on branch `framegen`. The CPU schedule passes the native and Rosetta tests, including the menu transition and sustained low-rate fallback. GPU and gameplay measurements belong in the Measured section below.
 
 ## Design
 
@@ -66,7 +64,7 @@ and depth and 1280x720 colour. On an idle GPU it took 2.0-2.3 ms per interpolate
 | `VICTORY_METAL_FRAMEGEN_BACKEND` | ours | `metalfx` | MetalFX frame interpolation where the device supports it, FGSynth otherwise |
 | `VICTORY_METAL_FRAMEGEN_FLOW_SCALE` | 2 | 2, 4 | The flow field's stride in pixels (2 is half resolution; 3 and above mean 4) |
 | `VICTORY_METAL_FRAMEGEN_SEARCH` | 4 | 1..8 | Search radius at the coarsest pyramid level, in that level's pixels |
-| `VICTORY_METAL_FRAMEGEN_CUT` | 0.15 | (0, 1] | Mean luma change taken as a scene cut. Values outside the range fall back to 0.15 |
+| `VICTORY_METAL_FRAMEGEN_CUT` | 0.15 | (0, 1] | Minimum mean luma change for a cut, combined with regional histogram changes. Invalid values fall back to 0.15 |
 | `VICTORY_METAL_FRAMEGEN_DEBUG` | 0 | 1, 2, 3 | 1: the stats line every 5 s. 2: also shows the flow as colour in generated frames. 3: also shows generated frames only (each real frame replaced by t = 0.5), for picture review; not for play, not for fps |
 
 The bridge reads the switches once from the environment, the first time it needs them. Change them between runs, not
@@ -75,6 +73,8 @@ settings, for example `victory_metal: framegen: on: x2 interpolation, backend ou
 debug 1`. The player's launcher (harness, not in this repository) takes switches on its command line
 (`play-vmetal.sh VICTORY_METAL_FRAMEGEN=2`) and from its play build's `switches` file. A value on the command line
 overrides the file, so `VICTORY_METAL_FRAMEGEN=0` turns it off for one start.
+
+The MetalFX midpoint accepts `VICTORY_METAL_FRAMEGEN_MFX_DEPTH=flat|motion` (default `flat`) and `VICTORY_METAL_FRAMEGEN_MFX_KEEP=0|1|2` (default `1`). The depth mode derives approximate foreground depth from relative motion. Keep mode 1 restores matching static pixels near the interpolator’s result, mode 2 always restores them, and mode 0 uses the interpolator’s result.
 
 ## The stats line
 
@@ -90,9 +90,11 @@ victory_metal: framegen: 5s: game %.2f fps, shown %.2f fps, generated %u, cuts %
 | `shown` | Frames presented a second, real and generated |
 | `generated` | Generated frames made in the 5 s |
 | `cuts` | Pairs taken as scene cuts; their generated frames repeat a real frame |
-| `skipped` | Real frames shown without generated frames (the first frame, after a hitch, or no time to show them) |
-| `fg gpu` | Frame generation's own GPU time per real frame, as the core measures it |
-| `late` | Shown frames that missed their planned time, as the core counts them |
+| `skipped` | Groups with no displayed generated image, including warm-up, hitches and superseded work |
+| `fg gpu` | Sum of generation and display command-buffer GPU durations per real frame |
+| `late` | Dropped drawables and frames presented more than a refresh past target |
+
+A separate `display gaps` line summarizes the actual intervals between drawable presentation timestamps over each window. It gives the sample count, median, 95th percentile and maximum in milliseconds, plus counts of overflow and stale timestamps.
 
 ## Costs (budget, not measured)
 
@@ -207,9 +209,7 @@ frame generation did not cause:
 - a horizontal dark bar "ladder" along character silhouettes against bright windows, in every build;
 - occasional flat-coloured faces on the first cutscene frame.
 
-**The FPS pill.** The bridge's FPS pill (top left, `VICTORY_METAL_FPS_OVERLAY`, on by default) times the present
-passes it is drawn in. With frame generation on, it must keep counting real frames. Check that in the first run's
-captures, against the frame line, before reading anything off it. The scorer's capture check masks the pill.
+**The FPS pill.** With frame generation active, the top-left FPS pill displays game/shown fps. It samples game presents and successful drawable callbacks. The scorer masks this area in captures. `VICTORY_METAL_FPS_OVERLAY=0` hides the pill.
 
 **What to report** for each run:
 
@@ -224,7 +224,7 @@ captures, against the frame line, before reading anything off it. The scorer's c
 ## First session (vmfg1)
 
 The first session uses a bridge-only build: the bridge from branch `framegen`, with `victory.exe` copied from vmb40,
-so the shader caches stay warm. It runs on the launcher's set (Series X, `VICTORY_METAL_MSC_COMPAT=0x697`,
+so the shader caches stay warm. It runs with the launcher's settings (Series X, `VICTORY_METAL_MSC_COMPAT=0x697`,
 `VICTORY_RENDER_SCALE=0.8`, `VICTORY_METAL_SERIAL_COMPUTE=0`, `VICTORY_METAL_RETIRE_SCRATCH=1`,
 `VICTORY_METAL_ARCHIVE=0`, `VICTORY_METAL_INDIRECT_BARRIER=1`, `VICTORY_LOOSE_MINMAX=1`). Each game uses the cell save
 and the walking route, scored over 150 s of gameplay, with a capture every 10 s (every 5 s for `DEBUG=3`). The exact
