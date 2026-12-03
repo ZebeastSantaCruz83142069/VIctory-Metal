@@ -19,6 +19,7 @@
 //! Plain std apart from the options, so its tests run everywhere.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use victory_shader::emit::{Options, clean};
 
@@ -133,6 +134,26 @@ fn changes() -> Option<&'static [Change]> {
             }
         })
         .as_deref()
+}
+
+/// Twin lookups: on side A, on side B, and on side B with the twin not (yet) made (those draws are dropped).
+static USED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// A pipeline with a twin looked up for a draw or dispatch on side `b`, found or not.
+pub(crate) fn used(b: bool, made: bool) {
+    USED[usize::from(b)].fetch_add(1, Relaxed);
+    if b && !made {
+        USED[2].fetch_add(1, Relaxed);
+    }
+}
+
+/// The 5 s line (from the frame summary): that side B really draws with the twins is read here.
+pub(crate) fn report() {
+    if !on() {
+        return;
+    }
+    let n: [u64; 3] = std::array::from_fn(|i| USED[i].swap(0, Relaxed));
+    tracing::info!(side_a = n[0], side_b = n[1], side_b_not_made = n[2], "VICTORY_SHADER_AB: pipeline lookups by side (5 s)");
 }
 
 /// Whether pipelines get twins.

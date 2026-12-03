@@ -747,11 +747,16 @@ pub(crate) fn metal_pipeline_side<'a>(this: This, b: bool) -> Option<&'a metal::
     }
     let p = pipeline(this);
     match (&p.host_b, b) {
-        (Some(twin), true) => make::ready_metal(twin),
+        (Some(twin), true) => {
+            let made = make::ready_metal(twin);
+            crate::shader_ab::used(true, made.is_some());
+            made
+        }
         (Some(twin), false) => {
             // The twin starts with its original's first use, so that it is
             // made by the time the side flips.
             make::begin(twin);
+            crate::shader_ab::used(false, true);
             make::ready_metal(&p.host)
         }
         (None, _) => make::ready_metal(&p.host),

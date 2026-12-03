@@ -287,15 +287,15 @@ names switches such as `LEGACY_FCMP`, `-LOOSE_MINMAX` or `LEAN` (the seven trans
 `crate::ab` was armed by the host's draw count, which the Metal route never moves, so `VICTORY_AB` had not flipped
 there before; it is now armed by title draws.
 
-Still camera, cell, M1 Max (vmb37):
+Still camera, cell, M1 Max. The first runs (vmb37, vmb38) were void: the Metal route's list reset never took the
+`VICTORY_AB` side, so every list recorded on side A and the twins never drew. From vmb40 the reset takes it, and
+`VICTORY_SHADER_AB: pipeline lookups by side (5 s)` shows which side draws.
 
 | Run | Side B against side A | Pairs | Result |
 |---|---|---|---|
-| A/A (twins translated as side A already is) | median -0.35 % (-1.2..+0.4) | 8 | the method is unbiased to about 0.5 % |
-| `LEAN` against the launcher's `VICTORY_LOOSE_MINMAX=1` set | median +0.32 % (-17.3..+9.4) | 13 | no gain |
+| `-LOOSE_MINMAX` (B: exact minimum and maximum; positive control) | median -5.93 % (-6.62..-5.65) | 9 | `VICTORY_LOOSE_MINMAX=1` is worth about 6 % |
 
-The lean set's better score in separate runs (11.16 against 9.5-10.8) was noise. Twins make every pipeline twice, so
-the first minute after the world is slower with the switch on.
+Twins make every pipeline twice, so the first minute after the world is slower with the switch on.
 
 ## Notes for comparisons
 

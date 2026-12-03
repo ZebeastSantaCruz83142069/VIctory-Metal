@@ -466,6 +466,7 @@ impl Metal {
             let (bytes, wraps, refused, crossings, misses) = memory::counts();
             memory::sites::report();
             crate::stream_times::report(frames);
+            crate::shader_ab::report();
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
             let times = std::mem::take(&mut p.times_ms);

@@ -1611,6 +1611,10 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
     // SAFETY: called from the list's own methods.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     let old = std::mem::take(&mut *uploads.lock().unwrap_or_else(|e| e.into_inner()));
+    // mac: the list records on the `VICTORY_AB` side now (`crate::ab`). The D3D12 route's reset takes it; without it
+    // here every Metal list kept its creation's side (A), and `VICTORY_SHADER_AB`'s twins never drew.
+    // SAFETY: called from the list's own methods.
+    super::take_side(unsafe { &*this.cast::<List>() });
     with_state(this, |r| {
         let arg_buf = std::mem::take(&mut r.arg_buf);
         let stage_args = std::mem::take(&mut r.stage_args);
