@@ -463,7 +463,7 @@ impl Metal {
             FRAME_NS.store((seconds * 1e9 / frames) as u64, Ordering::Relaxed);
             let gpu_ms = GPU_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             let upload_ms = queue::take_upload_ns() as f64 / 1e6 / frames;
-            let (bytes, wraps, ..) = memory::counts();
+            let (bytes, wraps, refused, crossings, misses) = memory::counts();
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
             let times = std::mem::take(&mut p.times_ms);
@@ -479,6 +479,9 @@ impl Metal {
                 drawable = format_args!("{}x{}", p.size.0, p.size.1),
                 wrapped_mib = bytes >> 20,
                 wraps,
+                wraps_refused = refused,
+                crossings,
+                misses,
                 pipelines = ?crate::pipeline::metal::made(),
                 gpu_errors = self.errors(),
                 completed = self.completed(),

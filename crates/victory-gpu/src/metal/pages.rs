@@ -81,6 +81,7 @@ impl Ours {
         match m.wrap(at, bytes) {
             Some(w) => Some(Ours { at, handle: w.handle, gpu: w.gpu }),
             None => {
+                tracing::warn!(bytes, at = format_args!("{:#x}", at as usize), "metal: a table of ours could not be wrapped");
                 // SAFETY: ours, unused.
                 unsafe { VirtualFree(at.cast(), 0, MEM_RELEASE) };
                 None

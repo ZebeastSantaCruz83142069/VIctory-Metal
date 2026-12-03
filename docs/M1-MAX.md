@@ -186,9 +186,9 @@ binary archive for this GPU, the code extracted and disassembled; `agxcensus.sh`
   With concurrent compute (`SERIAL_COMPUTE=0`) the low-occupancy MatMul dispatches overlap other work, which is why
   native f16 did not move fps.
 - **A normal frame** (`VICTORY_METAL_GPU_TIMES=1`, still camera, ~11.7 fps): compute 35.8 ms in 79 encoders (3,498
-  dispatches), render 25.5 ms in 127 passes (55.6 at 1024x576 = 18.3 ms), blit 0.9 ms, idle between encoders 13.5 ms,
-  10.1 ms of it from 56 compute-to-render boundaries a frame at ~180-260 us each (gapbench measures 30-50 us; a render
-  pass is timed from its vertex stage, so mesh-stage work may hide in that figure).
+  dispatches), render 25.5 ms in 127 passes (55.6 at 1024x576 = 18.3 ms), blit 0.9 ms, and 10-15 ms that the encoder
+  timestamps put between compute encoders and the render passes after them. That last part is mesh-shader work, not
+  an idle GPU (next section).
 
 `VICTORY_LOOSE_MINMAX=1` (bf341594) measured +5 % on two still-camera pairs and 10.98 fps on the route. Switches made
 from these findings, all off by default and keyed into the shader cache (`Options::shader_clean`):
@@ -202,6 +202,52 @@ from these findings, all off by default and keyed into the shader cache (`Option
   (`valu_tests`).
 - `VICTORY_GROUP_FENCE=1` (bit 25): `s_barrier` (and a lone `s_waitcnt_vscnt`) in a program that writes UAVs fences
   them for the group rather than the device, where the program has no cross-group coherence (`device_sync`).
+
+## Where the render time goes: mesh passes (3 December)
+
+On Apple 7 a render pass's start-of-vertex timestamp comes after its object and mesh stages have run. Measured
+outside the game (harness `mtl/gapbench/gapbench3-6.m`, stage-boundary counters as the bridge reads them, a ~100 us
+compute encoder before each pass, one fence chain):
+
+| Before the pass's start-of-vertex sample | Gap | Pass time |
+|---|---|---|
+| a vertex draw, any fence stage mask (`Vertex \| Fragment` or with `Object \| Mesh`) | 23-25 us | |
+| compute writing 32 MB (private, shared or a bytesNoCopy wrap), indirect arguments it just wrote | 10-25 us | |
+| one mesh draw, 1 group, no work | 75 us | 44 us |
+| one mesh draw, 4,096 groups x 2,000 / 8,000 fma | 628 / 2,153 us | 131 / 134 us |
+| 256 mesh draws of 1 group | 2.0 us a draw | 3.2 us a draw |
+| 256 indirect mesh draws of 0 groups | 2.0 us a draw | 2.0 us a draw |
+
+The command buffer's total shows no idle in those gaps: they are the mesh stage. In the game (`GPU_TIMES=1` now
+splits passes by the draws they hold, vb28-gt1, per frame at ~10.8 fps):
+
+| Passes | A frame | Draws | Pass time | Before them (compute -> pass) |
+|---|---|---|---|---|
+| with mesh draws | 33 | 553 | 22.7 ms | 12.6 ms (463 us each): their mesh stage |
+| drawing nothing (clears) | 30 | 0 | 5.1 ms | 1.2 ms |
+| vertex draws only | 57 | 218 | 3.8 ms | 0.5 ms |
+
+So the frame is roughly compute 42 ms, mesh passes 35 ms (12.6 of it mesh stage), empty passes 6.5 ms, vertex passes
+4 ms. The title's mesh programs (543 in a cell run, harness `mtl/agx/meshtool.m` compiles them for disassembly: AGX
+code in `__TEXT,__mesh`) are small: 784 AGX instructions median, 3,280 at p90, 93 with some stack operations (median
+65). `GPU_TIMES` also reports mesh-stage time by mesh pipeline (the gap before each mesh pass shared over its draws):
+spread out, the largest ~1 ms a frame. Every ExecuteIndirect the title sends holds one record (7,884 mesh commands, 7,884
+record slots in 5 s), so no empty slots are drawn.
+
+All the empty passes clear. Leaving them out and handing their clears to the next pass that holds the same attachment
+(tried as a switch, not kept) reached 216 of ~1,730 in 5 s: the rest are followed by compute (1,080) or by passes on
+other targets (432), and the ones it could fold cost almost nothing. Encoder boundaries are not where the time is.
+
+## GPU address faults (3 December)
+
+About one run in eight takes a GPU address fault in the cutscene's streaming burst, ~30-45 s after the world comes
+up, on every build since 2 December. macOS restarts the GPU channel and goes on; a second fault within 25 submissions
+makes it ignore the process for good (kernel log: `Deny submissions/ignore app[victory-vm.exe] with 2 GPURestarts in 25
+submissions`), and the game shows its last frame from then on. After a single fault the same bad access seems to
+repeat every frame on a slow path (1024x576 mesh passes at 400-540 ms, 0.3 fps). `VICTORY_METAL_ENCODER_STATUS=1`
+named one: a 1024x576 render pass whose last pipelines were three mesh pipelines and a vertex pipeline all made ~30 s
+before, as new content streamed in. Not the heap pruning (`VICTORY_METAL_RETIRE_HEAPS=1` runs fault as often). Every
+run has the bridge refuse some title-memory wraps as the world comes up; the bridge now logs each one.
 
 ## Native f16 with concurrent compute
 

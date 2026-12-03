@@ -365,6 +365,12 @@ fn pump(s: &mut State) {
             if step_barrier(any_commands, &mut pending_barrier, need_barrier, has_commands) {
                 batch_words.push(super::Stream::BARRIER_WORD);
             }
+            if has_commands && queue_chains() != 0 {
+                let q = segment.title_queue.load(Ordering::Relaxed);
+                let kind = if q != 0 { u64::from(crate::queue::kind_of(q as crate::object::This)) } else { 0 };
+                let flags = u64::from(!segment.waits.is_empty()) | (u64::from(need_barrier) << 1);
+                batch_words.extend_from_slice(&[super::Stream::CHAIN_WORD, chain_of(q), kind, flags]);
+            }
             if has_commands {
                 // Depth/stencil textures with compute-writable twins: bring the side
                 // this segment's first use needs up to date in submission order.
@@ -512,14 +518,75 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     crate::descriptor::sync_heaps();
     upload_viewed();
     complete();
+    let kind = (crate::queue::kind_of(queue) as usize).min(3);
     let mut s = state();
     for &list in lists {
         for segment in crate::list::metal::segments(list) {
+            segment.title_queue.store(queue as usize, Ordering::Relaxed);
+            BY_KIND[kind][0].fetch_add(1, Ordering::Relaxed);
+            BY_KIND[kind][1].fetch_add(segment.stream.words().len() as u64, Ordering::Relaxed);
+            if !segment.waits.is_empty() {
+                BY_KIND[kind][2].fetch_add(1, Ordering::Relaxed);
+            }
             let waits = segment.waits.clone();
             s.held.push(queue as usize, Item::Segment(segment, waits));
         }
     }
     pump(&mut s);
+    drop(s);
+    report_by_kind();
+}
+
+/// `VICTORY_METAL_QUEUE_CHAINS`: each segment's commands are preceded by a chain command (`Kind::Chain`: the
+/// title queue's chain index, its D3D12 list type, flags bit 0 the segment waits for something, bit 1 a barrier
+/// before it). `=diag`: the bridge only accounts GPU time by title queue (`VICTORY_METAL_GPU_TIMES`). 0 (unset): no
+/// chain commands. Harness gapbench7: the M1 Max overlaps latency-bound compute with render passes when no fence
+/// separates them, and the title's compute queue (~8 % of its command words) is independent of its direct queue
+/// except at fences.
+fn queue_chains() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_METAL_QUEUE_CHAINS").as_deref() {
+        Ok("diag") => 2,
+        Ok(v) if crate::switch::value_is_on(Some(std::ffi::OsStr::new(v))) => 1,
+        _ => 0,
+    })
+}
+
+/// A small index per title queue (first seen first, up to 4; later ones share the last).
+fn chain_of(queue: usize) -> u64 {
+    static CHAINS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    let mut c = CHAINS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = c.iter().position(|&q| q == queue) {
+        return i as u64;
+    }
+    if c.len() < 4 {
+        c.push(queue);
+        return (c.len() - 1) as u64;
+    }
+    3
+}
+
+/// Segments, command words and segments with waits, by the title queue's list type (0 direct, 1 bundle, 2 compute,
+/// 3 copy): how much of the title's work comes on its compute and copy queues (a second Metal queue would let
+/// compute run beside render passes; one queue today, harness gapbench7).
+static BY_KIND: [[AtomicU64; 3]; 4] = [const { [const { AtomicU64::new(0) }; 3] }; 4];
+static BY_KIND_AT: AtomicU64 = AtomicU64::new(0);
+
+fn report_by_kind() {
+    static T0: OnceLock<std::time::Instant> = OnceLock::new();
+    let now = T0.get_or_init(std::time::Instant::now).elapsed().as_secs();
+    let last = BY_KIND_AT.load(Ordering::Relaxed);
+    if now < last + 5 || BY_KIND_AT.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let take = |k: usize, i: usize| BY_KIND[k][i].swap(0, Ordering::Relaxed);
+    let (d, c, y) = ([take(0, 0), take(0, 1), take(0, 2)], [take(2, 0), take(2, 1), take(2, 2)], [take(3, 0), take(3, 1), take(3, 2)]);
+    tracing::info!(
+        direct_segments = d[0], direct_words = d[1], direct_waiting = d[2],
+        compute_segments = c[0], compute_words = c[1], compute_waiting = c[2],
+        copy_segments = y[0], copy_words = y[1], copy_waiting = y[2],
+        "metal: title work by queue type (5 s)"
+    );
 }
 
 /// CPU time in [`upload_viewed`] (ns).

@@ -63,6 +63,9 @@ pub(crate) enum Kind {
     ClearUav = 25,
     /// GPU-side rectangle-list vertex expansion for an indirect non-indexed draw.
     ExpandRectsIndirect = 26,
+    /// `VICTORY_METAL_QUEUE_CHAINS`: the commands after it are a title queue's (chain index, D3D12 list type,
+    /// flags); written by `metal::queue` between segments, never recorded into a list.
+    Chain = 27,
 }
 
 /// What an indirect execution runs per record ([`Stream::indirect`]).
@@ -188,6 +191,8 @@ pub(crate) struct Stream {
 impl Stream {
     /// Encoded header word of a standalone `Kind::Barrier` command.
     pub(crate) const BARRIER_WORD: u64 = Kind::Barrier as u64 | (1u64 << 16);
+    /// Header word of a `Kind::Chain` command (three operands follow).
+    pub(crate) const CHAIN_WORD: u64 = Kind::Chain as u64 | (4u64 << 16);
 
     fn push(&mut self, kind: Kind, operands: &[u64]) {
         self.last_barrier = matches!(kind, Kind::Barrier);

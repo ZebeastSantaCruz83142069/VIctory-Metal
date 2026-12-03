@@ -995,7 +995,40 @@ static NTSTATUS wrap(void *p)
         if (split_on) wt2 = now_ns();
         if (!b) {
             static _Atomic u64 refused;
-            if (atomic_fetch_add(&refused, 1) < 4) say_memory("a refused wrap");
+            u64 nref = atomic_fetch_add(&refused, 1);
+            if (nref < 4) say_memory("a refused wrap");
+            // Where and what: the first 40, then every 100th (a refused range has no GPU mapping, so a shader reaching
+            // it faults; harness ASTRA-LOG 3 Dec: every run refuses some as the world comes up).
+            if (nref < 40 || nref % 100 == 0) {
+                mach_vm_address_t ra = (mach_vm_address_t)a->va;
+                mach_vm_size_t rs = 0;
+                natural_t dp = 0;
+                vm_region_submap_info_data_64_t ri;
+                mach_msg_type_number_t rc = VM_REGION_SUBMAP_INFO_COUNT_64;
+                kern_return_t kr = mach_vm_region_recurse(mach_task_self(), &ra, &rs, &dp, (vm_region_recurse_info_t)&ri, &rc);
+                fprintf(stderr, "victory_metal: wrap %llu refused: %#llx + %llu bytes (%s16 KiB-aligned); region %#llx + %llu prot %d/%d share %d tag %u%s\n",
+                        nref + 1, a->va, a->len, ((a->va | a->len) & 0x3fff) ? "NOT " : "", (u64)ra, (u64)rs,
+                        kr == KERN_SUCCESS ? ri.protection : -1, kr == KERN_SUCCESS ? ri.max_protection : -1,
+                        kr == KERN_SUCCESS ? ri.share_mode : -1, kr == KERN_SUCCESS ? ri.user_tag : 0u,
+                        kr == KERN_SUCCESS && (u64)ra > a->va ? " (starts past the range: a hole)" : "");
+                // Every region across the range (the first 16): holes, protections, and the VM objects behind them.
+                if (nref < 12) {
+                    mach_vm_address_t c = (mach_vm_address_t)a->va, e = c + a->len;
+                    for (int n = 0; n < 16 && c < e; n++) {
+                        mach_vm_address_t ga = c; mach_vm_size_t gs = 0; natural_t gd = 0;
+                        vm_region_submap_info_data_64_t gi; mach_msg_type_number_t gc = VM_REGION_SUBMAP_INFO_COUNT_64;
+                        if (mach_vm_region_recurse(mach_task_self(), &ga, &gs, &gd, (vm_region_recurse_info_t)&gi, &gc) != KERN_SUCCESS) {
+                            fprintf(stderr, "victory_metal:   +%#llx: no region\n", (u64)(c - a->va)); break;
+                        }
+                        if (ga > c) fprintf(stderr, "victory_metal:   +%#llx: HOLE of %llu bytes\n", (u64)(c - a->va), (u64)((ga < e ? ga : e) - c));
+                        if (ga >= e) break;
+                        fprintf(stderr, "victory_metal:   +%#llx: %llu bytes prot %d/%d share %d tag %u object %#x offset %#llx depth %u\n",
+                                (u64)(ga - a->va), (u64)gs, gi.protection, gi.max_protection, gi.share_mode, gi.user_tag,
+                                gi.object_id, (u64)gi.offset, gd);
+                        c = ga + gs;
+                    }
+                }
+            }
             return 0;
         }
         b.label = @"w";
@@ -1779,6 +1812,9 @@ static NTSTATUS make_graphics(void *p)
             }
             a->handle = hand_out(pipeline);
             a->ok = 1;
+            if (a->kind == 2 && getenv("VICTORY_METAL_GPU_TIMES"))  // the mesh stage's IR cache file (harness mtl/agx/meshtool)
+                fprintf(stderr, "victory_metal: mesh pipeline %#llx ir %s fragment %s\n", a->handle, ir_cache_key(a->first, a->first_len, PLAIN, 0).UTF8String,
+                        a->fragment ? ir_cache_key(a->fragment, a->fragment_len, PLAIN, dual).UTF8String : "none");
         }
     return 0;
 }
@@ -1861,6 +1897,7 @@ enum {
     K_AMBIENT = 24, // pass (0 keep..6 hold), uav tex, srv tex, sky tex, gx, gy, gz, const_ptr, const_len
     K_CLEAR_UAV = 25, // mode (0 buf, 1..9 tex), handle, p2, p3, p4, v0|v1, v2|v3
     K_EXPAND_RECTS_INDIRECT = 26, // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
+    K_CHAIN = 27,    // VICTORY_METAL_QUEUE_CHAINS: the title queue of what follows: chain index, D3D12 list type, flags
 };
 
 // Indirect records are clamped on the GPU before they run, as the D3D12
@@ -2625,6 +2662,26 @@ static int clamp_ahead_op(u64 op, const u64 *cmd)
         return 0;
     }
 }
+// VICTORY_METAL_GPU_TIMES: the draws of the pass whose commands start at `start`, up to its end (bit 0 a mesh draw or
+// mesh ExecuteIndirect, bit 1 a geometry-program draw, bit 2 a vertex draw, direct or indirect).
+static uint32_t pass_draw_kinds(const u64 *w, u64 words, u64 start)
+{
+    uint32_t f = 0;
+    for (u64 i = start; i < words;) {
+        u64 h = w[i], l = (h >> 16) & 0xffff, k = h & 0xffff;
+        if (l == 0 || k == K_END_PASS || k == K_PASS) break;
+        if (k == K_DRAW_MESH) f |= 1;
+        else if (k == K_DRAW_GEOMETRY) f |= 2;
+        else if (k == K_DRAW || k == K_DRAW_INDEXED) f |= 4;
+        else if (k == K_INDIRECT && l == 17) f |= w[i + 1] == 3 ? 1u : w[i + 1] < 2 ? 4u : 0u;
+        i += l;
+    }
+    return f;
+}
+// VICTORY_METAL_GPU_TIMES: ExecuteIndirect commands and the record slots encoded for them, by kind (0 draw, 1 indexed draw,
+// 2 dispatch, 3 mesh, 4-5 geometry): one Metal draw or dispatch is encoded per slot (the title's most records), the
+// clamp zeroes those past its count, and on this GPU an empty indirect mesh draw still costs ~4 us (harness gapbench6).
+static _Atomic u64 ind_cmds[6], ind_slots[6];
 // Where the clamp before the pass whose commands start at `start` stops scanning: the pass's end, then the end of each
 // following whole pass whose commands (and those between it and the one before) are all clamp_ahead_op.
 static u64 clamp_ahead_end(const u64 *w, u64 words, u64 start, u64 *own_end)
@@ -2760,7 +2817,9 @@ static id<MTLCounterSet> gt_set;
 // groups and threads, a pass's size). For finding what the GPU time is spent
 // on; off by default (a counter sample buffer is made for every submission).
 #define GT_MAX 1024
-struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz; u64 pipe; uint32_t bar, _pad; };
+// flags (a render pass): what draws it holds, from pass_draw_kinds (bit 0 mesh, bit 1 geometry, bit 2 vertex).
+// mp/mpn (a render pass): its mesh draws' pipelines and how many draws each (direct or ExecuteIndirect), up to 6.
+struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz; u64 pipe; uint32_t bar, flags; u64 mp[6]; uint16_t mpn[6], nmp, chain; };  // chain: 1 + chain index * 4 + list type (K_CHAIN), 0 untagged
 static int gt_enabled(void)
 {
     static int on = -1;
@@ -2798,6 +2857,15 @@ static struct {
     // ... and of the others, those with no title barrier since the compute encoder began (D3D12 orders nothing
     // between them: the render pass need not wait for that compute encoder).
     double gap_nobar_ms; u64 gap_nobar_n;
+    // Render passes by the draws they hold (0 none, 1 vertex only, 2 mesh, 3 geometry): their time, and the gap before
+    // them after a compute encoder [0] or a pass [1]. On Apple 7 a pass's start-of-vertex sample may come after its
+    // object/mesh stages ran, which would put mesh work in the c>r "gap" (harness mtl/gapbench/gapbench5).
+    double cls_ms[4], cls_gap_ms[2][4]; u64 cls_n[4], cls_draws[4], cls_gap_n[2][4];
+    // Mesh-stage time by mesh pipeline: a mesh pass's gap before its start-of-vertex sample (its mesh work, gapbench5),
+    // split over its mesh draws' pipelines by draw count. Pipelines' IR keys: "mesh pipeline <handle> ir <key>" lines.
+    struct { u64 pipe, draws, passes; double ms; } mpt[1024];
+    // GPU time by title queue (K_CHAIN tag) and encoder kind.
+    double qt_ms[17][3]; u64 qt_n[17][3];
 } gt;
 // With VICTORY_METAL_GPU_TIMES: per compute pipeline, back-to-back dispatch pairs (the same pipeline twice with only
 // barriers or nothing between) with and without a title barrier between them. A pipeline whose pairs have none may
@@ -2845,11 +2913,28 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                 double g = a >= pend ? (double)(a - pend) * gt.ns_per_tick / 1e6 : 0;
                 gt.gap_ms[pk][k] += g;
                 if (a < pend) gt.gap_over[pk][k]++;
+                if (k == 1 && pk < 2) {
+                    int c = (rec[i].flags & 2) ? 3 : (rec[i].flags & 1) ? 2 : (rec[i].flags & 4) ? 1 : 0;
+                    gt.cls_gap_n[pk][c]++; gt.cls_gap_ms[pk][c] += g;
+                    u64 nd = 0;
+                    for (int j = 0; j < rec[i].nmp; j++) nd += rec[i].mpn[j];
+                    for (int j = 0; j < rec[i].nmp && nd; j++) {
+                        u64 hp = (rec[i].mp[j] >> 4) * 0x9E3779B97F4A7C15ull;
+                        for (int q = 0; q < 1024; q++) {
+                            int slot = (int)((hp >> 54) + (u64)q) & 1023;
+                            if (gt.mpt[slot].pipe && gt.mpt[slot].pipe != rec[i].mp[j]) continue;
+                            gt.mpt[slot].pipe = rec[i].mp[j]; gt.mpt[slot].draws += rec[i].mpn[j]; gt.mpt[slot].passes++;
+                            gt.mpt[slot].ms += g * (double)rec[i].mpn[j] / (double)nd;
+                            break;
+                        }
+                    }
+                }
                 if (pk == 0 && k == 1 && rec[i - 1].calls == 0) { gt.gap_bridge_n++; gt.gap_bridge_ms += g; }
                 else if (pk == 0 && k == 1 && !rec[i].bar) { gt.gap_nobar_n++; gt.gap_nobar_ms += g; }
             }
             pk = (int)k; pend = b;
             gt.ms[k] += ms; gt.enc[k]++; gt.calls[k] += rec[i].calls;
+            if (rec[i].chain < 17 && k < 3) { gt.qt_ms[rec[i].chain][k] += ms; gt.qt_n[rec[i].chain][k]++; }
             if (k == 0 && rec[i].pipe) {
                 u64 h = (rec[i].pipe >> 4) * 0x9E3779B97F4A7C15ull;
                 for (int j = 0; j < 1024; j++) {
@@ -2860,6 +2945,8 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                 }
             }
             if (k == 1) {
+                int c = (rec[i].flags & 2) ? 3 : (rec[i].flags & 1) ? 2 : (rec[i].flags & 4) ? 1 : 0;
+                gt.cls_n[c]++; gt.cls_ms[c] += ms; gt.cls_draws[c] += rec[i].calls;
                 int b = -1;
                 for (int j = 0; j < 12; j++) if (gt.sz[j].passes && gt.sz[j].w == rec[i].w && gt.sz[j].h == rec[i].h) { b = j; break; }
                 if (b < 0) for (int j = 0; j < 12; j++) if (!gt.sz[j].passes) { b = j; gt.sz[j].w = rec[i].w; gt.sz[j].h = rec[i].h; break; }
@@ -2952,6 +3039,54 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                               gt.gap_nobar_ms * 1000.0 / (double)gt.gap_nobar_n, gt.gap_nobar_ms);
             fprintf(stderr, "%s\n", line);
         }
+        if (gt.last_ns) {
+            static const char *cn[4] = {"no draws", "vertex", "mesh", "geometry"};
+            char line[700]; int n = snprintf(line, sizeof line, "victory_metal: passes by draw kind (5 s):");
+            for (int c = 0; c < 4; c++) if (gt.cls_n[c] && n < (int)sizeof line - 160)
+                n += snprintf(line + n, sizeof line - n, " %s %llu passes %llu draws %.0f ms, c>r %llu x %.1f us, r>r %llu x %.1f us;", cn[c],
+                              gt.cls_n[c], gt.cls_draws[c], gt.cls_ms[c],
+                              gt.cls_gap_n[0][c], gt.cls_gap_n[0][c] ? gt.cls_gap_ms[0][c] * 1000.0 / (double)gt.cls_gap_n[0][c] : 0.0,
+                              gt.cls_gap_n[1][c], gt.cls_gap_n[1][c] ? gt.cls_gap_ms[1][c] * 1000.0 / (double)gt.cls_gap_n[1][c] : 0.0);
+            fprintf(stderr, "%s\n", line);
+        }
+        if (gt.last_ns) {
+            char line[1400]; int n = snprintf(line, sizeof line, "victory_metal: mesh-stage time by mesh pipeline (5 s, the gap before each mesh pass split by draws):");
+            for (int r = 0; r < 12; r++) {
+                int best = -1;
+                for (int j = 0; j < 1024; j++)
+                    if (gt.mpt[j].pipe && gt.mpt[j].ms >= 0 && (best < 0 || gt.mpt[j].ms > gt.mpt[best].ms)) best = j;
+                if (best < 0 || n > (int)sizeof line - 80) break;
+                n += snprintf(line + n, sizeof line - n, " %#llx %.0f ms %llu draws %llu passes;", gt.mpt[best].pipe, gt.mpt[best].ms,
+                              gt.mpt[best].draws, gt.mpt[best].passes);
+                gt.mpt[best].ms = -1;
+            }
+            fprintf(stderr, "%s\n", line);
+        }
+        memset(gt.mpt, 0, sizeof gt.mpt);
+        if (gt.last_ns) {
+            char line[900]; int n = snprintf(line, sizeof line, "victory_metal: GPU time by title queue (5 s, encoder time):");
+            static const char *lt[4] = {"direct", "bundle", "compute", "copy"};
+            for (int t = 0; t < 17; t++) {
+                if (!(gt.qt_n[t][0] + gt.qt_n[t][1] + gt.qt_n[t][2]) || n > (int)sizeof line - 120) continue;
+                if (t) n += snprintf(line + n, sizeof line - n, " chain %d (%s):", (t - 1) / 4, lt[(t - 1) & 3]);
+                else n += snprintf(line + n, sizeof line - n, " untagged:");
+                n += snprintf(line + n, sizeof line - n, " compute %.0f ms / %llu, render %.0f ms / %llu, blit %.0f ms / %llu;",
+                              gt.qt_ms[t][0], gt.qt_n[t][0], gt.qt_ms[t][1], gt.qt_n[t][1], gt.qt_ms[t][2], gt.qt_n[t][2]);
+            }
+            fprintf(stderr, "%s\n", line);
+        }
+        memset(gt.qt_ms, 0, sizeof gt.qt_ms); memset(gt.qt_n, 0, sizeof gt.qt_n);
+        if (gt.last_ns) {
+            char line[400]; int n = snprintf(line, sizeof line, "victory_metal: ExecuteIndirect (5 s, commands / record slots encoded):");
+            static const char *ik[6] = {"draw", "indexed", "dispatch", "mesh", "geometry", "geometry indexed"};
+            for (int j = 0; j < 6; j++) {
+                u64 c = atomic_exchange(&ind_cmds[j], 0), sl = atomic_exchange(&ind_slots[j], 0);
+                if (c && n < (int)sizeof line - 60) n += snprintf(line + n, sizeof line - n, " %s %llu / %llu;", ik[j], c, sl);
+            }
+            fprintf(stderr, "%s\n", line);
+        }
+        memset(gt.cls_ms, 0, sizeof gt.cls_ms); memset(gt.cls_gap_ms, 0, sizeof gt.cls_gap_ms); memset(gt.cls_n, 0, sizeof gt.cls_n);
+        memset(gt.cls_draws, 0, sizeof gt.cls_draws); memset(gt.cls_gap_n, 0, sizeof gt.cls_gap_n);
         memset(gt.gap_ms, 0, sizeof gt.gap_ms); memset(gt.gap_n, 0, sizeof gt.gap_n); memset(gt.gap_over, 0, sizeof gt.gap_over);
         gt.gap_bridge_ms = 0; gt.gap_bridge_n = 0; gt.gap_nobar_ms = 0; gt.gap_nobar_n = 0;
         if (gt.last_ns)
@@ -2990,7 +3125,8 @@ static NTSTATUS submit(void *p)
             commands = [queue commandBufferWithUnretainedReferences];
         }
         id<MTLCounterSampleBuffer> gt_sb = nil;
-        struct gt_rec gt_rec[GT_MAX];
+        static __thread struct gt_rec gt_rec[GT_MAX];  // ~120 KB: off the stack (copied out at commit)
+        unsigned cur_chain_tag = 0;  // K_CHAIN: the title queue of the commands being encoded
         int gt_n = 0;
         struct gt_rec *gt_cur = NULL;
         if (gt_enabled()) {
@@ -3046,7 +3182,7 @@ static NTSTATUS submit(void *p)
                 cpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2 * gt_n; \
                 cpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 2 * gt_n + 1; \
                 compute = [commands computeCommandEncoderWithDescriptor:cpd]; \
-                gt_cur = &gt_rec[gt_n++]; memset(gt_cur, 0, sizeof *gt_cur); gt_cur->bar = (uint32_t)start_bar; \
+                gt_cur = &gt_rec[gt_n++]; memset(gt_cur, 0, sizeof *gt_cur); gt_cur->bar = (uint32_t)start_bar; gt_cur->chain = (uint16_t)cur_chain_tag; \
             } else { \
                 gt_cur = NULL; \
                 compute = [commands computeCommandEncoderWithDispatchType:(serial_compute && !want_conc) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
@@ -3062,7 +3198,7 @@ static NTSTATUS submit(void *p)
                 bpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2 * gt_n; \
                 bpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 2 * gt_n + 1; \
                 blit = [commands blitCommandEncoderWithDescriptor:bpd]; \
-                gt_cur = &gt_rec[gt_n++]; memset(gt_cur, 0, sizeof *gt_cur); gt_cur->kind = 2; gt_cur->bar = (uint32_t)start_bar; \
+                gt_cur = &gt_rec[gt_n++]; memset(gt_cur, 0, sizeof *gt_cur); gt_cur->kind = 2; gt_cur->bar = (uint32_t)start_bar; gt_cur->chain = (uint16_t)cur_chain_tag; \
             } else { \
                 blit = [commands blitCommandEncoder]; \
             } \
@@ -3177,10 +3313,17 @@ static NTSTATUS submit(void *p)
             if (gt_cur && gt_cur->kind == 1 && render
                 && (kind == K_DRAW || kind == K_DRAW_INDEXED || kind == K_DRAW_MESH || kind == K_DRAW_GEOMETRY))
                 gt_cur->calls++;
+            if (gt_cur && gt_cur->kind == 1 && render && cur_rpipe && (kind == K_DRAW_MESH || (kind == K_INDIRECT && len == 17 && o[0] == 3))) {
+                int j = 0;
+                while (j < gt_cur->nmp && gt_cur->mp[j] != cur_rpipe) j++;
+                if (j < gt_cur->nmp) gt_cur->mpn[j]++;
+                else if (j < 6) { gt_cur->mp[j] = cur_rpipe; gt_cur->mpn[j] = 1; gt_cur->nmp++; }
+            }
             switch (kind) {
             case K_INDIRECT: {
                 if (len != 17) { ok = 0; break; }
                 u64 k = indirect_seen++, records = o[4];
+                if (gt_sb && o[0] < 6) { atomic_fetch_add(&ind_cmds[o[0]], 1); atomic_fetch_add(&ind_slots[o[0]], records); }
                 if (!records) break;
                 u64 off = ~0ull;
                 if (o[0] == 2) {
@@ -3645,7 +3788,8 @@ static NTSTATUS submit(void *p)
                     pass.sampleBufferAttachments[0].startOfVertexSampleIndex = 2 * gt_n;
                     pass.sampleBufferAttachments[0].endOfFragmentSampleIndex = 2 * gt_n + 1;
                     gt_cur = &gt_rec[gt_n++]; memset(gt_cur, 0, sizeof *gt_cur);
-                    gt_cur->kind = 1; gt_cur->w = (uint32_t)o[48]; gt_cur->h = (uint32_t)o[49];
+                    gt_cur->kind = 1; gt_cur->w = (uint32_t)o[48]; gt_cur->h = (uint32_t)o[49]; gt_cur->chain = (uint16_t)cur_chain_tag;
+                    gt_cur->flags = pass_draw_kinds(w, a->words, at + len);
                 } else {
                     gt_cur = NULL;
                 }
@@ -4024,6 +4168,10 @@ static NTSTATUS submit(void *p)
                 if (!clear_counted && gt_cur && gt_cur->kind == 0 && compute) { gt_cur->calls++; clear_counted = 1; }
                 break;
             }
+            case K_CHAIN:
+                if (len != 4) { ok = 0; break; }
+                cur_chain_tag = 1 + (unsigned)(o[0] & 3) * 4 + (unsigned)(o[1] & 3);
+                break;
             case K_EXPAND_RECTS_INDIRECT: {
                 if (len < 9 || !render) { ok = 0; break; }
                 if (rect_scratch && rect_offs && rect_seen < rect_expands) {

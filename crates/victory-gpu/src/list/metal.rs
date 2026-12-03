@@ -185,6 +185,9 @@ pub(crate) struct Segment {
     /// was recorded (0: no commands yet). When unchanged at submission and
     /// `!pins.had_miss`, no title address in `stream` could have moved.
     pub(crate) move_epoch: u64,
+    /// The title queue that last executed it (`metal::queue::execute`), for
+    /// `VICTORY_METAL_QUEUE_CHAINS`.
+    pub(crate) title_queue: std::sync::atomic::AtomicUsize,
 }
 
 impl Segment {

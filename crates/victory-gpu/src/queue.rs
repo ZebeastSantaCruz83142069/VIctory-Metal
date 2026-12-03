@@ -42,6 +42,11 @@ fn queue<'a>(this: This) -> &'a Queue {
     unsafe { &*this.cast::<Queue>() }
 }
 
+/// The D3D12 list type of a queue of ours (0 direct, 2 compute, 3 copy).
+pub(crate) fn kind_of(this: This) -> u32 {
+    queue(this).kind
+}
+
 pub(crate) extern "system" fn create(
     _: This,
     desc: *const QueueDesc,

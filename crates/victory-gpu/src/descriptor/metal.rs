@@ -159,6 +159,8 @@ impl MetalHeap {
             return None;
         }
         let Some(w) = m.wrap(entries.cast(), bytes) else {
+            // Metal refused the wrap (the bridge logs where): this heap gets no twin.
+            tracing::warn!(count, sampler, bytes, at = format_args!("{:#x}", entries as usize), "metal: a view heap's entries could not be wrapped: no Metal twin");
             // SAFETY: ours, unused.
             unsafe { VirtualFree(entries.cast(), 0, MEM_RELEASE) };
             return None;
