@@ -60,6 +60,11 @@ enum {
     fgp_i_bad_time = 20, // seconds in a sustained low-rate period
     fgp_i_good_time = 21, // seconds above the recovery rate
     fgp_i_paused = 22,
+    fgp_i_target = 23,   // requested fixed shown rate, zero for a fixed multiplier
+    fgp_i_mean = 24,     // slowly changing game interval for the cadence forecast
+    fgp_i_deviation = 25,// typical deviation in that interval
+    fgp_i_menu = 26,     // speed band for disabling in a fast menu
+
     fgp_i_late = 19,    // fgp_presented: timed presents' lateness, refreshes (average; -1 none yet)
 };
 
@@ -71,6 +76,7 @@ static void fgp_init(FGPace *p, const FGSettings *s, double refresh)
     p->priv[fgp_i_mult] = m < 2 ? 1 : m > 4 ? 4 : m;
     p->priv[fgp_i_extrap] = s && s->extrapolate;
     p->priv[fgp_i_allowed] = p->priv[fgp_i_mult];
+    p->priv[fgp_i_target] = s ? s->target_fps : 0;
     p->priv[fgp_i_lead] = 1.0;
     p->priv[fgp_i_once] = p->priv[fgp_i_late] = -1;
 }
@@ -130,6 +136,66 @@ static void fgp_place(double *x, int n, double first, double base, double steps0
     }
 }
 
+// At 120 Hz the two targets reserve one out of every four or three
+// refreshes. The host-clock origin is constant across groups. A change in
+// the number of generated frames never starts a new grid.
+static double fgp_grid_period(const FGPace *p)
+{
+    double hz = p->priv[fgp_i_target];
+    if (hz <= 0.) return 0.;
+    double refresh = p->refresh > 0. ? p->refresh : 1. / 120.;
+    return fmax(1., round(1. / (hz * refresh))) * refresh;
+}
+
+static double fgp_grid_ceil(double at, double step)
+{
+    return ceil(at / step - 1e-8) * step;
+}
+
+static int fgp_auto(FGPace *p, double now, double dt, int first, double when[4], float t[4])
+{
+    double step = fgp_grid_period(p);
+    double refresh = p->refresh > 0. ? p->refresh : 1. / 120.;
+    double *mean = &p->priv[fgp_i_mean], *dev = &p->priv[fgp_i_deviation];
+    if (first || dt <= 0. || dt > 0.25) {
+        *mean = *dev = 0.;
+    } else if (*mean <= 0.) {
+        *mean = dt;
+    } else {
+        // About two seconds settle a change in the expected arrival horizon.
+        // Leave room for the measured jitter; an early newer group reclaims
+        // unsubmitted slots. Never bank an unused slot as credit.
+        double alpha = -expm1(-dt / 0.65);
+        double delta = dt - *mean;
+        *mean += alpha * delta;
+        *dev += alpha * (fabs(delta) - *dev);
+    }
+    if (dt <= step + 1e-7) p->priv[fgp_i_menu] = 1.;
+    if (*mean > 1.08 * step && dt > 1.08 * step) p->priv[fgp_i_menu] = 0.;
+    if (first || dt <= 0. || dt > 0.25 || p->priv[fgp_i_paused] || p->priv[fgp_i_menu]) {
+        when[0] = 0.;
+        t[0] = 1.f;
+        p->last_shown = now + refresh;
+        return 1;
+    }
+
+    double lead = now + refresh;
+    double start = fgp_grid_ceil(fmax(lead, p->last_shown + refresh), step);
+    double horizon = lead + *mean + *dev;
+    // A fractional ratio uses the alternating count of actual ticks in the
+    // forecast window, e.g. two then three at 12 real / 30 shown. Bound look-
+    // ahead by four slots even when a slow game cannot sustain the target.
+    int n = (int)ceil((horizon - start) / step - 1e-7);
+    int limit = (int)p->priv[fgp_i_mult];
+    n = n < 1 ? 1 : n > limit ? limit : n;
+    for (int k = 0; k < n; k++) {
+        when[k] = start + k * step;
+        t[k] = p->priv[fgp_i_extrap] ? 1.f + (float)k / n : (float)(k + 1) / n;
+    }
+    p->last_shown = when[n - 1];
+    return n;
+}
+
 static int fgp_frame(FGPace *p, double now, double when[4], float t[4])
 {
     const double min_gap = 2.0; // refreshes a generated frame needs
@@ -156,6 +222,7 @@ static int fgp_frame(FGPace *p, double now, double when[4], float t[4])
         if (p->priv[fgp_i_bad_time] >= 2.0) p->priv[fgp_i_paused] = 1;
         if (p->priv[fgp_i_good_time] >= 2.0) p->priv[fgp_i_paused] = 0;
     }
+    if (p->priv[fgp_i_target] > 0.) return fgp_auto(p, now, dt, first, when, t);
     double iv = p->interval;
     int m = (int)p->priv[fgp_i_mult], n = 1;
     if (!first && !p->priv[fgp_i_paused] && dt <= 0.25 && iv > 0 && m > 1) {

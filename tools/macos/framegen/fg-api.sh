@@ -30,6 +30,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 typedef struct {
     int multiplier;   // VICTORY_METAL_FRAMEGEN: frames shown per game frame, 2..4; 0 = off (default; 1 is off too)
+    int target_fps;   // FRAMEGEN=auto targets 30 or 40 shown fps, with x4 as the ceiling
     int extrapolate;  // VICTORY_METAL_FRAMEGEN_MODE=extrap: 1; =interp (default): 0
     int metalfx;      // VICTORY_METAL_FRAMEGEN_BACKEND=metalfx: 1 (MetalFX when supported, else ours); default 0
     int flow_scale;   // VICTORY_METAL_FRAMEGEN_FLOW_SCALE: the flow field's stride in pixels, 2 or 4 (default 2)
@@ -55,6 +56,12 @@ static const FGSettings *fg_settings(void)
     dispatch_once(&once, ^{
         s.multiplier = fg_env_int("VICTORY_METAL_FRAMEGEN", 0, 0, 4);
         if (s.multiplier < 2) s.multiplier = 0;
+        const char *mode = getenv("VICTORY_METAL_FRAMEGEN");
+        if (mode && strcmp(mode, "auto") == 0) {
+            s.multiplier = 4;
+            const char *target = getenv("VICTORY_METAL_FRAMEGEN_TARGET");
+            s.target_fps = target && strcmp(target, "40") == 0 ? 40 : 30;
+        }
         const char *m = getenv("VICTORY_METAL_FRAMEGEN_MODE");
         s.extrapolate = m && strcmp(m, "extrap") == 0;
         const char *b = getenv("VICTORY_METAL_FRAMEGEN_BACKEND");
@@ -69,6 +76,7 @@ static const FGSettings *fg_settings(void)
             FG_LOG("on: x%d %s, backend %s, flow stride %d, search %d, cut %.3f, debug %d\n", s.multiplier,
                    s.extrapolate ? "extrapolation" : "interpolation", s.metalfx ? "metalfx" : "ours", s.flow_scale,
                    s.search, (double)s.cut, s.debug);
+        if (s.target_fps) FG_LOG("auto: target %d shown fps, x4 ceiling\n", s.target_fps);
     });
     return &s;
 }
@@ -81,7 +89,7 @@ typedef struct {
     double interval;    // the smoothed game frame interval in seconds; 0 until known
     double last_shown;  // the latest show time handed out
     uint64_t frames;    // real frames seen
-    double priv[24];    // the part's own state (history of intervals and so on)
+    double priv[27];    // the part's own state (history of intervals and so on)
 } FGPace;
 
 static void fgp_init(FGPace *p, const FGSettings *s, double refresh);

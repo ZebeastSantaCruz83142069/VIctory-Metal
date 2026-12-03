@@ -573,6 +573,7 @@ struct macdrv_functions {
 static struct macdrv_functions *macdrv;
 static CAMetalLayer *layer;
 static double fg_layer_refresh;
+static BOOL fg_measure_off(void);
 static void *metal_view;
 
 // The layer's size in pixels from its bounds, on the main thread; set as
@@ -622,7 +623,7 @@ static NTSTATUS make_layer(void *p)
             }
             macdrv->on_main_thread(^{
                 layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-                if (fg_settings()->multiplier >= 2) {
+                if (fg_settings()->multiplier >= 2 || fg_measure_off()) {
                     NSInteger hz = [NSClassFromString(@"NSScreen") mainScreen].maximumFramesPerSecond;
                     fg_layer_refresh = hz > 0 ? 1. / hz : 1. / 120.;
                 }
@@ -877,29 +878,39 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
 // the time in this call, `waited_ns` the part of it spent waiting for a
 // drawable. Every `refit` frames the drawable size follows the window.
 struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns; };
-static int fg_present(struct present_args *a);
-static void fg_empty_frame(void);
+static int fg_present(struct present_args *a, double entry);
+static void fg_empty_frame(double entry);
+static void fg_off_frame(double entry);
+static void fg_missed_real(void);
+static void fg_off_drawable(id<CAMetalDrawable> drawable, double entry);
 static void fg_legacy_wait(id<MTLCommandBuffer> cb);
-static void fg_legacy_present(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable);
+static void fg_legacy_present(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, double entry);
 static NTSTATUS present(void *p)
 {
+    BOOL fg_active = fg_settings()->multiplier >= 2;
+    u64 active_start = fg_active ? now_ns() : 0;
+    BOOL measure_off = !fg_active && fg_measure_off();
+    double entry = (fg_active || measure_off) ? CACurrentMediaTime() : 0.;
     if (tl_on()) { os_unfair_lock_lock(&tl_lock); double nowt = tl_now();
         if (tl_phead && nowt - tl_pres[(tl_phead - 1) % 32] > 0.045 && nowt - tl_slow_at > 6.0 && nowt - tl_last_dump > 2.0) { tl_slow = 1; tl_slow_at = nowt; }
         tl_pres[tl_phead++ % 32] = nowt; os_unfair_lock_unlock(&tl_lock); }
     struct present_args *a = p;
     @autoreleasepool {
         if (!layer) return 0;
-        int fg_active = fg_settings()->multiplier >= 2;
         if (fg_active) {
-            if (a->texture) { if (fg_present(a)) return 0; }
-            else fg_empty_frame();
+            if (a->texture) {
+                if (fg_present(a, entry)) { a->cpu_ns = now_ns() - active_start; return 0; }
+            }
+            else fg_empty_frame(entry);
         }
-        u64 start = now_ns();
+        if (measure_off) fg_off_frame(entry);
+        u64 start = fg_active ? active_start : now_ns();
         if (a->refit) fit_layer();
         u64 asked = now_ns();
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         a->waited_ns = now_ns() - asked;
         if (!drawable) {
+            if (fg_active || measure_off) fg_missed_real();
             a->cpu_ns = now_ns() - start;
             return 0;
         }
@@ -958,8 +969,11 @@ static NTSTATUS present(void *p)
                             (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
             }
         }];
-        if (fg_active) fg_legacy_present(commands, drawable);
-        else [commands presentDrawable:drawable];
+        if (fg_active) fg_legacy_present(commands, drawable, entry);
+        else {
+            if (measure_off) fg_off_drawable(drawable, entry);
+            [commands presentDrawable:drawable];
+        }
         [commands commit];
         pthread_mutex_unlock(&submit_lock);
         a->width = target.width;
@@ -4800,7 +4814,7 @@ OBJC
 sh "$fg_dir/emit.sh" tail >>"$fg_source"
 /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/victory_metal.so -o "$so" \
-    -x objective-c "$fg_source" -framework Metal -framework QuartzCore -framework Foundation -weak_framework MetalFX
+    -x objective-c "$fg_source" -framework Metal -framework QuartzCore -framework Foundation -framework ImageIO -framework CoreGraphics -weak_framework MetalFX
 codesign -s - -f "$so" 2>/dev/null
 
 "$cc" -O2 -shared -o "$dll" -x c - <<'C'
