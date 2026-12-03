@@ -92,6 +92,73 @@ address fault), and the depth sync's scratch does grow there (`sync-depth scratc
 6460 may use it`). With the switch such a buffer is kept until the GPU has finished the command buffer that was
 being encoded; each one is logged either way.
 
+## What an encoder boundary costs (harness `mtl/gapbench`, `mtl/argtest`)
+
+Measured outside the game with a small native Metal program (one command buffer of 120 encoders, untracked resources
+as in the bridge, GPU time from the command buffer's start and end, no counters):
+
+| Boundary | Chained by one fence (the bridge default) | No fence | Waiting on the encoder two back |
+|---|---|---|---|
+| compute -> compute (100 us of work each) | 132 us a step | 101 us | 103 us |
+| render -> render (119 us passes) | 171 us | 119 us | |
+| compute <-> render, alternating | 149 us | 109 us | 120 us |
+
+- Each fence wait drains the GPU and starts it again: about 30 us (compute), 39 us (compute and render) and 53 us
+  (render after render). Unfenced encoders do not run concurrently either (alternating compute and render costs the
+  sum of both); what a missing wait saves is the drain.
+- A memory barrier inside one compute encoder costs about 7 us a step, so a barrier where an encoder ended before
+  saves most of that boundary.
+- On Apple 7 a buffer memory barrier inside a compute encoder orders an indirect dispatch's argument fetch after the
+  dispatch that wrote the arguments: 0 of 3,000 fetches stale with the barrier (serial and concurrent encoders), 2,954
+  of 3,000 without it. `VICTORY_METAL_INDIRECT_BARRIER=1` keeps the compute encoder open after the batched clamp of
+  indirect dispatches, with a barrier, where it was ended and begun again (about 114 compute boundaries a frame in the
+  cell). Its first version left the encoder's binding cache as the title's while the clamp had bound its own pipeline
+  and buffers: three of three runs took a GPU address fault as the world came up, two of them fatal. The cache is now
+  reset after the clamp.
+- A render encoder's `memoryBarrierWithScope:afterStages:vertex beforeStages:vertex` failed its command buffer
+  (Internal Error 0x100) on this GPU.
+- Opaque draws in one pass are shaded once (hidden surface removal), so a pass of many full-screen draws costs one.
+
+**Measured in the game** (`VICTORY_METAL_AB=10`: the bridge turns the switch off and on every 10 s at a present,
+on a still camera; each "on" phase is compared with the "off" phases beside it, which agree within about 0.5 %,
+where separate runs of one setting differ by up to 10 %):
+
+| Switch | fps, on against off (paired) | GPU errors |
+|---|---|---|
+| `VICTORY_METAL_INDIRECT_BARRIER=1` | +1.75 % (+1.2..+1.9), +1.73 % (+0.6..+2.5) | 0 |
+| `VICTORY_METAL_RELAX_FENCE=4` | +0.16 % (-0.2..+0.8) | 0 |
+| `VICTORY_METAL_RELAX_FENCE=3` | +0.31 % (-5.6..+2.4) | 0 |
+| `VICTORY_METAL_RELAX_FENCE=2` | -0.29 % (-5.1..+0.1) | 1 address fault |
+| `VICTORY_METAL_CLAMP_AHEAD=1` | +0.07 % (-0.2..+0.6) | 0 |
+
+The indirect barrier is in the player's set since 2 December (with `SERIAL_COMPUTE=0 RETIRE_SCRATCH=1 ARCHIVE=0`).
+
+`VICTORY_METAL_RELAX_FENCE` drops waits D3D12 does not ask for (each encoder still updates its own fence of a ring of
+32, and the next encoder that waits for all waits for those it skipped): `=1/2` a render pass after title compute
+with no barrier since it began, `=3` also a render pass after a render pass with no barrier between and no attachment
+in common, `=4` also title compute after a render pass with no barrier between (a barrier or bridge work ends that
+compute encoder). In every mode a pass with a title barrier inside it, or one sharing an attachment with an encoder
+it would skip, waits for everything.
+
+## The converter and exact min/max (harness `mtl/realdil`, `mtl/msclab`)
+
+The heaviest single compute dispatch in the cell, `CS_MinMaxDilate5x5` (441 texture reads and about 900 minimums and
+maximums per thread, 32x32 groups of 8x8), costs 6.05 ms of GPU time a frame on its own (`VICTORY_METAL_GPU_TIMES=2`,
+which now counts an encoder from the end of the one before it, since its start sample can come before its fence wait).
+
+- The bridge's converted copy of it (its IR cache entry, a metallib) run natively with a made-up descriptor heap:
+  4.66 ms a dispatch. The same reads and arithmetic written in Metal: 0.13 ms; with the translator's exact RDNA
+  minimum and maximum (each operand's denormal flushed by its bits, -0 below +0): 0.22 ms. Reading the texture
+  through a heap handle, as a 2D array, or with a 64-thread limit changes nothing natively.
+- Through the converter itself (HLSL compiled by D3DMetal's DXC, converted with the bridge's settings): the plain
+  dilate 0.14 ms; the same HLSL with the exact minimum and maximum 4.8 ms. Every variant that turns the floats into
+  integer bits and back on the way (the flush alone 4.8 ms, the signed-zero fix-up alone 3.3 ms) is that slow; the
+  converted copy's single 64-thread group takes about 400 us (the Metal one about 25 us) and only about two groups
+  fit on a core. The GPU compiler handles the converter's output for this pattern badly, not the pattern itself.
+- On the M1 Max the hardware's own float minimum keeps denormals and returns its second operand for +0 and -0, while
+  its add, multiply, fused multiply-add and compares flush denormals (`mtl/den`), so the exact form is needed for
+  bit-exact results.
+
 ## Native f16 with concurrent compute
 
 With `VICTORY_METAL_SERIAL_COMPUTE=0` the facial blendshape network (the MatMul family) runs beside other work and
