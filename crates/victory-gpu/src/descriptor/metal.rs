@@ -1162,16 +1162,23 @@ fn note_placed_miss(resource: &[u32; 14], desc: &[u32; 16]) {
     }
 }
 
+fn x8_alpha_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_X8_ALPHA"))
+}
+
 /// D3D12 `Shader4ComponentMapping` plus format channel-order differences as
 /// Metal's packed `ViewArgs.swizzle` (0 for identity; bit 32 marks a non-identity
 /// swizzle so an all-zero channel map is not mistaken for identity).
-fn srv_swizzle(format: u64, mapping: u32) -> u64 {
+fn srv_swizzle(format: u64, mapping: u32, opaque_x8: bool) -> u64 {
     use crate::metal::format::mtl;
     // MTLTextureSwizzle: Zero=0, One=1, Red=2, Green=3, Blue=4, Alpha=5.
     let base: [u8; 4] = match format {
         // D3D12 X32_TYPELESS_G8X24_UINT / X24_TYPELESS_G8_UINT places stencil in G;
         // Metal X32_Stencil8 places stencil in R.
         mtl::X32_STENCIL8 => [0, 2, 0, 1],
+        // The DXGI X channel always reads as one, before the SRV mapping.
+        mtl::BGRA8_UNORM | mtl::BGRA8_UNORM_SRGB if opaque_x8 => [2, 3, 4, 1],
         // D3D12 B4G4R4A4_UNORM [B,G,R,A] vs Metal ABGR4Unorm [A,B,G,R].
         mtl::ABGR4_UNORM => [3, 4, 5, 2],
         _ => [2, 3, 4, 5],
@@ -1276,10 +1283,25 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
             && t.format == format::mtl::R32_UINT
             && crate::resource::texture_memory(res).is_some_and(|(_, rd)| crate::resource::pc_format(rd.format) == 67)
     };
+    let swizzle_for_view = |format, mapping, view_dxgi| {
+        // The same native BGRA storage can back a BGRX or BGRA view. For a
+        // default view, consult this resource rather than an aliased texture.
+        let opaque_x8 = matches!(format, format::mtl::BGRA8_UNORM | format::mtl::BGRA8_UNORM_SRGB)
+            && x8_alpha_enabled()
+            && matches!(
+                if view_dxgi == 0 {
+                    crate::resource::texture_memory(resource).map_or(0, |(_, rd)| rd.format)
+                } else {
+                    view_dxgi
+                },
+                88 | 92 | 93
+            );
+        srv_swizzle(format, mapping, opaque_x8)
+    };
     let Some(d) = desc else {
         crate::metal::texture::note_viewed_mip(&t, 0);
         let format = if rgb9e5_default(resource) { format::mtl::RGB9E5_FLOAT } else { t.format };
-        let swizzle = if unordered { 0 } else { srv_swizzle(format, 0x1688) };
+        let swizzle = if unordered { 0 } else { swizzle_for_view(format, 0x1688, 0) };
         if format != t.format || swizzle != 0 {
             let slices = if t.kind == 7 { 1 } else { t.depth_or_layers.max(1) };
             let view = t.view((format, t.kind, 0, t.mips, 0, slices, swizzle))?;
@@ -1357,7 +1379,7 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
     } else {
         requested
     };
-    let swizzle = if unordered { 0 } else { srv_swizzle(format, d[2]) };
+    let swizzle = if unordered { 0 } else { swizzle_for_view(format, d[2], dxgi) };
     let Some(view) = t.view((format, kind, level, levels, slice, slices, swizzle)) else {
         static VIEW_FAILS: AtomicU64 = AtomicU64::new(0);
         if VIEW_FAILS.fetch_add(1, Ordering::Relaxed) < 12 {
@@ -1859,6 +1881,96 @@ mod tests {
 
     #[cfg(victory_dxc_metal)]
     const TYPED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-typed.dxil"));
+
+    #[cfg(victory_dxc_metal)]
+    #[test]
+    fn x8_shader_reads_supply_one_before_component_mapping() {
+        use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+        use windows::core::{Interface, IUnknown};
+
+        let name = "x8_shader_reads_supply_one_before_component_mapping";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        let layout = RootLayout {
+            params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::All }],
+            samplers: Vec::new(),
+            flags: RootLayout::flags_for(true),
+        };
+        let shader = include_bytes!(concat!(env!("OUT_DIR"), "/metal-x8-view.dxil"));
+        let container = with_root_signature(shader, &layout.serialize()).unwrap();
+        let pipeline = match m.compute_pipeline(&container) {
+            Ok(p) => p,
+            Err(e) if e.contains("VICTORY_MSC_LIB") => {
+                println!("SKIPPED {name}: {e}");
+                return;
+            }
+            Err(e) => panic!("pipeline: {e}"),
+        };
+        let upload = m.new_buffer(256).expect("source pixels");
+        let output = m.new_buffer(32).expect("shader readback");
+        let heap = m.new_buffer(256).expect("two heap entries");
+        // B,G,R,X in memory. Primary colours make linear/sRGB expectations identical.
+        let packed = [255u8, 0, 0, 0, 0, 255, 0, 64];
+        // SAFETY: eight initialized bytes from the local array to a 256-byte shared buffer.
+        unsafe { std::ptr::copy_nonoverlapping(packed.as_ptr(), upload.cpu as *mut u8, packed.len()) };
+        const ID: u32 = 0x1688;
+        const A_B_0_1: u32 = (1 << 12) | 3 | (2 << 3) | (4 << 6) | (5 << 9);
+        const ONE_ZERO_A_R: u32 = (1 << 12) | 5 | (4 << 3) | (3 << 6);
+        // Zero DXGI requests the resource format. None makes the default SRV.
+        let cases = [
+            (88, None, ID, true),
+            (93, None, ID, true),
+            (88, Some(0), A_B_0_1, true),
+            (92, Some(88), ONE_ZERO_A_R, true),
+            (92, Some(93), A_B_0_1, true),
+            (87, None, ID, false),
+            (91, Some(91), A_B_0_1, false),
+            (90, Some(87), ONE_ZERO_A_R, false),
+        ];
+        let errors = m.errors();
+        for (resource_format, view_format, mapping, x8) in cases {
+            let res = crate::resource::test_texture(2, 1, resource_format, 1);
+            // SAFETY: the fixture returns an owned IUnknown resource reference.
+            let _owner = unsafe { IUnknown::from_raw(res.cast_mut().cast()) };
+            let tex = crate::metal::texture::texture(res).expect("backing texture");
+            let desc = view_format.map(|f| [f, 4, mapping, 0, 0, 1, 0, 0, 0, 0]);
+            let view = texture_entry(res, desc.as_ref(), false, &mut SlotMeta::default()).expect("texture SRV");
+            assert_ne!(view.view, 0);
+            let raw = Entry { gpu: output.gpu, view: 0, metadata: 32 };
+            // SAFETY: the shared heap has room for both entries; previous dispatch has finished.
+            unsafe {
+                write_entry(heap.cpu as *mut Entry, view);
+                write_entry((heap.cpu as *mut Entry).add(1), raw);
+                std::ptr::write_bytes(output.cpu as *mut u8, 0xcd, 32);
+            }
+            let mut stream = crate::metal::Stream::default();
+            stream.upload(upload.handle, 0, 256, 256, tex.handle, 0, 0, [0; 3], [2, 1, 1]);
+            let args: Vec<u8> = [0u32, 1, 0, 0].into_iter().flat_map(u32::to_le_bytes).collect();
+            stream.dispatch(pipeline.handle, pipeline.threads, (heap.handle, 0), &args, [1, 1, 1]);
+            let serial = m.submit(&mut stream).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            assert_eq!(m.errors(), errors);
+            // SAFETY: both shader threads finished their four-u32 stores to this buffer.
+            let got = unsafe { std::slice::from_raw_parts(output.cpu as *const u32, 8) };
+            let mut expected = Vec::with_capacity(8);
+            for (green, blue, x) in [(0, 255, 0), (255, 0, 64)] {
+                let alpha = if x8 && x8_alpha_enabled() { 255 } else { x };
+                let pixel = match mapping {
+                    ID => [0, green, blue, alpha],
+                    A_B_0_1 => [alpha, blue, 0, 255],
+                    ONE_ZERO_A_R => [255, 0, alpha, 0],
+                    _ => unreachable!(),
+                };
+                expected.extend(pixel);
+            }
+            assert_eq!(got, expected.as_slice(), "resource={resource_format} view={view_format:?} map={mapping:#x}");
+        }
+        for handle in [upload.handle, output.handle, heap.handle, pipeline.handle] {
+            m.release(handle);
+        }
+    }
 
     /// Typed buffer views as texture buffers (`typed_view`): typed-test.hlsl
     /// reads 16 RGBA8 unorm texels through a typed SRV made from a view

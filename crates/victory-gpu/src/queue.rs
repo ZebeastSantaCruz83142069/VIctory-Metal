@@ -834,7 +834,7 @@ extern "system" fn present(
         if crate::metal::on() { crate::list::title_draws() } else { crate::draw::drawn() },
     );
     // mac: the auto-exposure's step (`VICTORY_EXPOSURE_REALTIME`).
-    crate::exposure_rate::presented();
+    crate::exposure_rate::presented(crate::exposure_rate::PresentEvent::Title);
     // mac: `VICTORY_RENDER_SIZE_LOG=1` (`crate::render_size`): its 5 s line.
     crate::render_size::presented(frame);
     // mac: `VICTORY_AB` (`crate::ab`): the frame's lines name the side its

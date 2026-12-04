@@ -1008,7 +1008,19 @@ impl Recording {
                 self.thread_counts.get(dword as usize).copied().unwrap_or(0)
             }
             // mac: the host's frame time, as f32 bits (`crate::exposure_rate`).
-            (_, RootType::Other(victory_shader::emit::USER_FRAME_SECONDS)) => crate::exposure_rate::step_bits(),
+            (_, RootType::Other(victory_shader::emit::USER_FRAME_SECONDS)) => {
+                let step = crate::exposure_rate::step_bits();
+                static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *TRACE.get_or_init(|| std::env::var("VICTORY_METAL_EXPOSURE_TRACE").as_deref() == Ok("1")) {
+                    static SAMPLES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    let sample = SAMPLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if sample < 512 || sample.is_multiple_of(120) {
+                        tracing::info!(sample, frame = crate::queue::presented(), dt = f32::from_bits(step),
+                            "metal exposure USER_FRAME_SECONDS packed");
+                    }
+                }
+                step
+            }
             // A root view the shader reads through the heap
             // (`victory_shader::emit`, "Root SRVs and root UAVs"): the raw
             // view of the wrap (or contiguous multi-wrap span) holding the

@@ -13,7 +13,11 @@
 //! else, for memory it does not track, as a sampled checksum says.
 //!
 //! shortcut: textures are kept for the run; a change the sampled checksum
-//! misses (untracked memory) is not uploaded.
+//! misses (untracked memory) is not uploaded. With
+//! `VICTORY_METAL_FULL_TEXTURE_CHECK=1` the untracked fallback compares
+//! all bytes of each subresource it can upload. Its polling budget is shared
+//! with the sampled fallback. `VICTORY_METAL_RETRY_TEXTURE_STAGING=1`
+//! requeues subresources missed by a transient staging allocation failure.
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
@@ -118,14 +122,15 @@ pub(crate) struct MetalTexture {
     tracked_state: AtomicU8,
     /// Dense dirty bit in `crate::watch` (`u32::MAX` if none).
     tracked_bit: AtomicU32,
-    /// An upload was tried (made, or failed: not tried again until the
-    /// memory changes).
+    /// An upload was tried. Staging allocation failures can be retried with
+    /// `VICTORY_METAL_RETRY_TEXTURE_STAGING`; layout failures wait for a write.
     tried: AtomicBool,
     /// Lowest mip level viewed by any SRV (or 0 once copied/default-viewed;
     /// `u8::MAX` before any view). Mips finer than this are skipped until viewed.
     min_viewed_mip: AtomicU8,
     /// Set when a new SRV lowers `min_viewed_mip` after initial upload so the
-    /// newly exposed finer mips upload without waiting for a memory write.
+    /// newly exposed finer mips upload without waiting for a memory write. Also
+    /// forces the next viewed check after an upload ran out of staging.
     needs_mip_upload: AtomicBool,
     views: RwLock<HashMap<ViewKey, Object>>,
     /// Finest mip levels the title has that this texture leaves out
@@ -588,7 +593,11 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
 #[cfg(test)]
 static TEST_UPLOADS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
-static TEST_DETILE_FAILS: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    // One test deliberately fails a staging request. Isolate it from tests of
+    // ordinary uploads running on another test thread.
+    static TEST_DETILE_FAILS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 /// The Metal pixel format a texture of `desc` is made in: its host format's,
 /// with a depth target's typeless family as Metal's depth format.
@@ -961,10 +970,19 @@ impl Drop for StagingChunk {
 struct StagingBatch {
     done: Vec<StagingChunk>,
     current: Option<(StagingChunk, usize)>,
+    #[cfg(test)]
+    fail_after: Option<usize>,
 }
 
 impl StagingBatch {
     fn alloc(&mut self, bytes: usize) -> Option<(Handle, u64, *mut u8, usize)> {
+        #[cfg(test)]
+        if let Some(left) = self.fail_after {
+            self.fail_after = left.checked_sub(1);
+            if left == 0 {
+                return None;
+            }
+        }
         let aligned = bytes.next_multiple_of(256).max(256);
         let need_new = match &self.current {
             Some((chunk, used)) => used.checked_add(aligned).is_none_or(|end| end > chunk.raw().len),
@@ -1042,7 +1060,7 @@ fn subresource_spans(layout: &victory_formats::texture::Layout, slices: u32, mip
 }
 
 /// Fast content hash of a subresource's tiled bytes: `1` if every byte is 0,
-/// else `(hash | 2)` (never 0 or 1).
+/// else `(hash | 4)` (never a sentinel).
 fn hash_bytes(bytes: &[u8]) -> u64 {
     const PRIME: u64 = 0x0100_0000_01b3;
     let mut h0 = 0xcbf2_9ce4_8422_2325u64;
@@ -1112,6 +1130,16 @@ fn read_span(dst: &mut [u8], start: usize, a: usize, b: usize, unmapped: &BTreeS
             cursor = end;
         }
     }
+}
+
+fn retry_texture_staging() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_RETRY_TEXTURE_STAGING"))
+}
+
+fn full_texture_check() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_FULL_TEXTURE_CHECK"))
 }
 
 /// A checksum of `len` bytes at `at`: a word every 256 bytes of a kernel
@@ -1454,6 +1482,10 @@ impl MetalTexture {
                 return None;
             }
             (copy, zero, 0)
+        } else if full_texture_check() {
+            // Let the detiler hash the same bytes it converts and uploads.
+            // Its per-subresource comparison covers every byte in the span.
+            (Vec::new(), Vec::new(), 0)
         } else {
             let sum = sampled_sum(memory, len);
             if tried && !mip_needed && self.sum.load(Ordering::Relaxed) == sum {
@@ -1663,7 +1695,9 @@ impl MetalTexture {
                 plan.push((sub, None));
             }
         } else {
-            if sum == 1 && !crate::texture::committed(memory as *const u8, len) {
+            // A streamed allocation can hold only the currently viewed
+            // coarser mips. Full checking probes each planned span below.
+            if !full_texture_check() && sum == 1 && !crate::texture::committed(memory as *const u8, len) {
                 self.sum.store(1, Ordering::Relaxed);
                 self.tried.store(true, Ordering::Relaxed);
                 self.uploading.store(false, Ordering::Release);
@@ -1675,8 +1709,12 @@ impl MetalTexture {
                 });
                 return;
             }
+            let level = u32::from(self.min_viewed_mip.load(Ordering::Acquire));
+            let first = if full_texture_check() && level < mips { level } else { 0 };
             for sub in 0..sub_count {
-                plan.push((sub, None));
+                if sub as u32 % mips >= first {
+                    plan.push((sub, None));
+                }
             }
         }
         if self.drop > 0 {
@@ -1701,26 +1739,42 @@ impl MetalTexture {
             return;
         }
         ensure_tiled(&mut tiled_vec);
+        let mut retry_ranges = Vec::new();
         {
             let tiled = &mut tiled_vec[..len];
             // Read only the tiled bytes actually needed by the plan.
             let mut read_spans: Vec<(usize, usize)> = Vec::new();
+            let mut unavailable = Vec::new();
+            let check_span = !is_tracked && full_texture_check();
             for &(sub, ref band) in &plan {
                 let (a, b) = match band {
                     Some((_, tr)) => (tr.start.min(len), tr.end.min(len)),
                     None => span(sub),
                 };
                 if a < b && !read_spans.contains(&(a, b)) {
-                    read_span(tiled, memory, a, b, &st.unmapped);
+                    if check_span {
+                        // The kernel may copy a prefix before reporting an
+                        // unmapped page. Consume a span only on success.
+                        if !crate::host::read_into((memory + a) as *const u8, &mut tiled[a..b]) {
+                            unavailable.push((a, b));
+                        }
+                    } else {
+                        read_span(tiled, memory, a, b, &st.unmapped);
+                    }
                     read_spans.push((a, b));
                 }
+            }
+            if !unavailable.is_empty() {
+                plan.retain(|&(sub, _)| !unavailable.contains(&span(sub)));
             }
             let element = layout.desc.element_bytes;
             let block_h = if format::compressed(self.format) { 4u32 } else { 1u32 };
             let level = |n: u32, mip: u32| (n >> mip).max(1);
             let mut uploaded_any = false;
             let mut failed_subs: Vec<usize> = Vec::new();
-            for (sub, band) in plan {
+            let mut unstaged = Vec::new();
+            let mut pending = plan.into_iter();
+            while let Some((sub, band)) = pending.next() {
                 let (slice, mip) = (sub as u32 / mips, sub as u32 % mips);
                 let info = &layout.mips[mip as usize];
                 let row = u64::from(info.width) * u64::from(element);
@@ -1738,8 +1792,11 @@ impl MetalTexture {
                     if h_px > 0 && band_bytes > 0 {
                         let Some((handle, offset, ptr, saved)) = batch.alloc(band_bytes) else {
                             #[cfg(test)]
-                            TEST_DETILE_FAILS.fetch_add(1, Ordering::Relaxed);
+                            TEST_DETILE_FAILS.set(TEST_DETILE_FAILS.get() + 1);
                             failed_subs.push(sub);
+                            if retry_texture_staging() {
+                                unstaged.push(sub);
+                            }
                             continue;
                         };
                         // SAFETY: `batch.alloc(band_bytes)` returned a unique slice of at least `band_bytes`.
@@ -1748,7 +1805,7 @@ impl MetalTexture {
                             batch.rewind(saved);
                             tracing::debug!(?e, mip, slice, "metal: texture rows not detiled");
                             #[cfg(test)]
-                            TEST_DETILE_FAILS.fetch_add(1, Ordering::Relaxed);
+                            TEST_DETILE_FAILS.set(TEST_DETILE_FAILS.get() + 1);
                             failed_subs.push(sub);
                             continue;
                         }
@@ -1783,8 +1840,15 @@ impl MetalTexture {
                 }
                 let Some((handle, offset, ptr, saved)) = batch.alloc(sub_bytes) else {
                     #[cfg(test)]
-                    TEST_DETILE_FAILS.fetch_add(1, Ordering::Relaxed);
+                    TEST_DETILE_FAILS.set(TEST_DETILE_FAILS.get() + 1);
                     failed_subs.push(sub);
+                    if retry_texture_staging() {
+                        unstaged.push(sub);
+                        for (rest, _) in pending {
+                            failed_subs.push(rest);
+                            unstaged.push(rest);
+                        }
+                    }
                     break;
                 };
                 // SAFETY: `batch.alloc(sub_bytes)` returned a unique slice of at least `sub_bytes`.
@@ -1808,7 +1872,7 @@ impl MetalTexture {
                     batch.rewind(saved);
                     tracing::debug!(?e, mip, slice, "metal: texture not detiled");
                     #[cfg(test)]
-                    TEST_DETILE_FAILS.fetch_add(1, Ordering::Relaxed);
+                    TEST_DETILE_FAILS.set(TEST_DETILE_FAILS.get() + 1);
                     failed_subs.push(sub);
                     continue;
                 }
@@ -1825,6 +1889,17 @@ impl MetalTexture {
                 });
                 st.hashes[sub] = hash;
                 uploaded_any = true;
+            }
+            // A full allocation can stop the plan after earlier uploads were
+            // recorded. A failed row allocation can coexist with successful
+            // bands of the same subresource. Keep those commands and hashes.
+            if !unstaged.is_empty() {
+                unstaged.sort_unstable();
+                unstaged.dedup();
+                for &sub in &unstaged {
+                    let (a, b) = span(sub);
+                    retry_ranges.push((memory + a, memory + b));
+                }
             }
             if is_tracked {
                 // Record page hashes for newly uploaded full subresources (only pages
@@ -1858,6 +1933,14 @@ impl MetalTexture {
                     });
                     st.page_hashes[pi] = if failed { 0 } else { h };
                 }
+                // A failed range can share a page with a successfully staged
+                // mip (including on the initial upload). Force a fresh hash
+                // for every intersecting page when the tracker returns it.
+                for &(from, to) in &retry_ranges {
+                    if from < to {
+                        st.page_hashes[from / page - first_page..to.div_ceil(page) - first_page].fill(0);
+                    }
+                }
             }
             #[cfg(test)]
             if uploaded_any {
@@ -1872,7 +1955,28 @@ impl MetalTexture {
             }
         });
         self.tried.store(true, Ordering::Relaxed);
-        self.sum.store(sum, Ordering::Relaxed);
+        if retry_ranges.is_empty() {
+            self.sum.store(sum, Ordering::Relaxed);
+        } else {
+            drop(st);
+            if is_tracked {
+                let g = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(t) = g.as_ref() {
+                    // Union with writes since the take, preserving map/unmap
+                    // classification for the next take under the watch lock.
+                    t.retry(&retry_ranges);
+                }
+            }
+            // Zero is outside sampled_sum's range. Untracked textures must
+            // retry even if the title leaves its memory unchanged.
+            self.sum.store(0, Ordering::Relaxed);
+            self.needs_mip_upload.store(true, Ordering::Release);
+            static WARNED: AtomicU64 = AtomicU64::new(0);
+            if WARNED.fetch_add(1, Ordering::Relaxed) < 5 {
+                tracing::warn!(format = self.format, width = self.width, height = self.height,
+                    unstaged_subresources = retry_ranges.len(), "metal: retrying unstaged texture subresources");
+            }
+        }
         self.uploading.store(false, Ordering::Release);
     }
 }
@@ -1890,6 +1994,310 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(a, 0);
         assert_ne!(b, 0);
+    }
+
+    /// Staging fails after one of three slices, while the guest writes a page
+    /// that the frame's watch take already consumed. Check actual blit bytes.
+    fn partial_staging_retry(tracked: bool, side: usize) {
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED staging retry: no Metal bridge");
+            return;
+        };
+        let bytes = side * side * 4;
+        let res = crate::resource::test_texture(side as u64, side as u32, 28, 1);
+        let (_, mut desc) = crate::resource::texture_memory(res).unwrap();
+        desc.depth_or_array_size = 3;
+        let layout = crate::resource::texture_layout(&desc).unwrap().planes[0].layout.clone();
+        let page = crate::watch::PAGE;
+        let memory = crate::watch::tests::pool((layout.size as usize).div_ceil(page));
+        let t = make(memory, &desc, 0).unwrap();
+        let mut expected = Vec::with_capacity(3 * bytes);
+        for slice in 0..3 {
+            let start = layout.offset(0, 0, 0, slice).unwrap() as usize;
+            let value = 55 + slice as u8;
+            assert!(start + bytes <= layout.size as usize);
+            // SAFETY: own, disjoint linear array slices.
+            unsafe { std::ptr::write_bytes((memory + start) as *mut u8, value, bytes) };
+            expected.resize(expected.len() + bytes, value);
+        }
+        if !tracked {
+            // Exercise the real untracked checksum/refresh branches using
+            // memory whose contents the test controls.
+            t.tracked_state.store(2, Ordering::Release);
+        }
+        let (is_tracked, tried, copy, zero, sum) = t.take_dirty_inner(10, false).unwrap();
+        assert_eq!(is_tracked, tracked);
+        assert!(!tried);
+        if tracked {
+            // An unrelated write between take and rearm must survive the rearm.
+            // SAFETY: the first byte of our allocation.
+            unsafe { (memory as *mut u8).write_volatile(99) };
+            expected[0] = 99;
+        }
+        let mut first = StagingBatch { fail_after: Some(1), ..Default::default() };
+        let mut commands = Vec::new();
+        t.detile_dirty_inner(is_tracked, tried, &copy, &zero, sum, &mut commands, &mut first);
+        assert_eq!(commands.iter().map(|c| c.slice).collect::<Vec<_>>(), [0]);
+        if !retry_texture_staging() {
+            assert!(!t.needs_mip_upload.load(Ordering::Acquire));
+            assert_eq!(t.sum.load(Ordering::Relaxed), sum);
+            drop((first, t));
+            crate::watch::tests::free(memory);
+            return;
+        }
+        assert_eq!(t.sum.load(Ordering::Relaxed), 0, "partial refresh cannot certify the entire texture");
+        if tracked {
+            let g = t.tracked.lock().unwrap();
+            assert!(!g.as_ref().unwrap().clean(), "retry rearmed the tracker");
+            let st = t.state.lock().unwrap();
+            let failed_start = t.spans[1].0 / page;
+            assert!(st.page_hashes[failed_start..].iter().all(|&hash| hash == 0));
+        }
+        let mut stream = Stream::default();
+        for c in commands {
+            stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+        }
+        let first_staging = first.finish().unwrap();
+        // No guest write occurs after the failed request. In particular the
+        // untracked sampled checksum of the next pass equals the first one.
+        let (tracked_again, tried, copy, zero, next_sum) = t.take_dirty_inner(11, false).expect("retry without another write");
+        assert_eq!(tracked_again, tracked);
+        assert!(tried);
+        if tracked {
+            assert!(copy.iter().any(|&(from, to)| from <= memory && memory < to), "write since the take");
+            for &(from, to) in &t.spans[1..] {
+                assert!(copy.iter().any(|&(a, b)| a <= memory + from && memory + to <= b), "failed or unvisited slice");
+            }
+        } else {
+            assert_eq!(sum, next_sum);
+        }
+        let mut second = StagingBatch::default();
+        let mut commands = Vec::new();
+        t.detile_dirty_inner(tracked_again, tried, &copy, &zero, next_sum, &mut commands, &mut second);
+        assert_eq!(commands.iter().map(|c| c.slice).collect::<Vec<_>>(), [1, 2], "first recorded slice stays valid");
+        for c in commands {
+            stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+        }
+        let second_staging = second.finish().unwrap();
+        let output = m.new_buffer(3 * bytes).unwrap();
+        for slice in 0..3 {
+            stream.download(t.handle, 0, slice, [0; 3], [side as u32, side as u32, 1],
+                output.handle, slice as u64 * bytes as u64, (4 * side) as u64, bytes as u64);
+        }
+        let errors = m.errors();
+        let serial = m.submit(&mut stream).unwrap();
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        assert_eq!(m.errors(), errors);
+        // SAFETY: the downloads completed and the shared buffer is still held.
+        let actual = unsafe { std::slice::from_raw_parts(output.cpu as *const u8, 3 * bytes) };
+        assert!(actual == expected.as_slice(), "all three Metal slices must match source bytes");
+        let mut clean = Stream::default();
+        assert!(t.refresh(12, &mut clean).is_none(), "clean after completed retry");
+        assert!(clean.is_empty());
+        m.release(output.handle);
+        drop((first_staging, second_staging, t));
+        crate::watch::tests::free(memory);
+    }
+
+    #[test]
+    fn tracked_full_staging_failure_preserves_new_writes_and_unvisited_slices() {
+        partial_staging_retry(true, 128);
+        // All three 64x64 RGBA8 slices share one tracked 64 KiB page.
+        partial_staging_retry(true, 64);
+    }
+
+    #[test]
+    fn untracked_full_staging_failure_retries_an_unchanged_checksum() {
+        partial_staging_retry(false, 128);
+    }
+
+    #[test]
+    fn failed_partial_row_staging_retries_unchanged_source_bytes() {
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED row staging retry: no Metal bridge");
+            return;
+        };
+        const ROW: usize = 1024;
+        const BYTES: usize = ROW * 256;
+        let res = crate::resource::test_texture(256, 256, 28, 1);
+        let (_, desc) = crate::resource::texture_memory(res).unwrap();
+        let layout = crate::resource::texture_layout(&desc).unwrap().planes[0].layout.clone();
+        let page = crate::watch::PAGE;
+        let memory = crate::watch::tests::pool((layout.size as usize).div_ceil(page));
+        assert!(layout.size as usize >= BYTES);
+        // SAFETY: our allocation is at least BYTES long.
+        unsafe { std::ptr::write_bytes(memory as *mut u8, 41, BYTES) };
+        let t = make(memory, &desc, 0).unwrap();
+        assert!(t.ensure_tracked());
+        let mut stream = Stream::default();
+        let initial = t.refresh(20, &mut stream).unwrap();
+        // The first and last pages form two separate dirty row bands.
+        for (offset, byte) in [(0, 53), (BYTES - 1, 97)] {
+            // SAFETY: one byte inside the write-watched allocation.
+            unsafe { ((memory + offset) as *mut u8).write_volatile(byte) };
+        }
+        let (tracked, tried, copy, zero, sum) = t.take_dirty_inner(21, false).unwrap();
+        let mut partial = StagingBatch { fail_after: Some(1), ..Default::default() };
+        let mut commands = Vec::new();
+        let fails = TEST_DETILE_FAILS.get();
+        t.detile_dirty_inner(tracked, tried, &copy, &zero, sum, &mut commands, &mut partial);
+        assert_eq!(TEST_DETILE_FAILS.get(), fails + 1);
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].origin[1], 0);
+        if !retry_texture_staging() {
+            assert!(!t.needs_mip_upload.load(Ordering::Acquire));
+            assert!(t.take_dirty_inner(22, false).is_none());
+            drop((initial, partial, t));
+            crate::watch::tests::free(memory);
+            return;
+        }
+        assert!(commands[0].size[1] < 256, "the first band was recorded, the next allocation failed");
+        for c in commands {
+            stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+        }
+        let partial_staging = partial.finish().unwrap();
+        let retried = t.refresh_now(21, &mut stream).expect("copy source retries in the same frame");
+        let result = m.new_buffer(BYTES).unwrap();
+        stream.download(t.handle, 0, 0, [0; 3], [256, 256, 1], result.handle, 0, ROW as u64, BYTES as u64);
+        let errors = m.errors();
+        let serial = m.submit(&mut stream).unwrap();
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        assert_eq!(m.errors(), errors);
+        // SAFETY: the shared readback holds BYTES and the GPU finished.
+        let data = unsafe { std::slice::from_raw_parts(result.cpu as *const u8, BYTES) };
+        assert_eq!((data[0], data[BYTES-1]), (53,97));
+        assert!(data[1..BYTES-1].iter().all(|&v| v == 41));
+        assert!(t.take_dirty_inner(22, false).is_none());
+        m.release(result.handle);
+        drop((initial, partial_staging, retried, t));
+        crate::watch::tests::free(memory);
+    }
+
+    #[test]
+    fn untracked_streamed_mips_refresh_while_finer_pages_are_unavailable() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED streamed mip readback: no Metal bridge");
+            return;
+        };
+        const COARSE: usize = 128 * 128 * 4;
+        const FINE: usize = 256 * 256 * 4;
+        let resource = crate::resource::test_texture(256, 256, 28, 1);
+        let (_, mut desc) = crate::resource::texture_memory(resource).unwrap();
+        desc.mip_levels = 2;
+        let layout = crate::resource::texture_layout(&desc).unwrap().planes[0].layout.clone();
+        assert_eq!(layout.size as usize, COARSE + FINE);
+        assert_eq!(layout.offset(1, 0, 0, 0).unwrap(), 0);
+        assert_eq!(layout.offset(0, 0, 0, 0).unwrap() as usize, COARSE);
+        // SAFETY: reserve the whole chain and initially commit only the coarse mip.
+        let at = unsafe { VirtualAlloc(std::ptr::null_mut(), COARSE + FINE, MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!at.is_null());
+        let commit = |offset, len, value| {
+            // SAFETY: offset and len describe a page-aligned part of this reservation.
+            let addr = at.wrapping_byte_add(offset);
+            assert_eq!(unsafe { VirtualAlloc(addr, len, MEM_COMMIT, PAGE_READWRITE) }, addr);
+            unsafe { std::ptr::write_bytes(addr.cast::<u8>(), value, len) };
+        };
+        commit(0, COARSE, 0x3b);
+        let tex = make(at as usize, &desc, 0).expect("two mip private texture");
+        tex.tracked_state.store(2, Ordering::Release);
+        tex.min_viewed_mip.store(1, Ordering::Release);
+        let out = m.new_buffer(COARSE + FINE).expect("readback");
+        let read = |frame: u64| {
+            let mut stream = Stream::default();
+            let staging = tex.refresh(frame, &mut stream);
+            let upload = !stream.is_empty();
+            stream.download(tex.handle, 1, 0, [0; 3], [128, 128, 1], out.handle, 0, 512, COARSE as u64);
+            stream.download(tex.handle, 0, 0, [0; 3], [256, 256, 1], out.handle, COARSE as u64, 1024, FINE as u64);
+            let serial = m.submit(&mut stream).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            drop(staging);
+            // SAFETY: both readbacks completed, and out owns this shared buffer.
+            let bytes = unsafe { std::slice::from_raw_parts(out.cpu as *const u8, COARSE + FINE) };
+            (upload, bytes.to_vec())
+        };
+        let errors = m.errors();
+        let (uploaded, picture) = read(1);
+        assert_eq!(uploaded, full_texture_check());
+        let first = if full_texture_check() { 0x3b } else { 0 };
+        assert!(picture[..COARSE].iter().all(|&v| v == first));
+        assert!(picture[COARSE..].iter().all(|&v| v == 0));
+        // Expose mip zero before its final page is available. The kernel may
+        // return a prefix. It must never be interpreted as the whole mip.
+        tex.min_viewed_mip.store(0, Ordering::Release);
+        tex.needs_mip_upload.store(true, Ordering::Release);
+        commit(COARSE, FINE / 2, 0x78);
+        let (changed, partial) = read(2);
+        assert!(!changed);
+        assert!(partial == picture);
+        commit(COARSE + FINE / 2, FINE / 2, 0x82);
+        let (changed, picture) = read(3);
+        assert!(changed);
+        assert!(picture[..COARSE].iter().all(|&v| v == 0x3b));
+        assert!(picture[COARSE..COARSE + FINE / 2].iter().all(|&v| v == 0x78));
+        assert!(picture[COARSE + FINE / 2..].iter().all(|&v| v == 0x82));
+        assert!(read(4) == (false, picture));
+        assert_eq!(m.errors(), errors);
+        m.release(out.handle);
+        drop(tex);
+        crate::object::release_ref(resource);
+        // SAFETY: the texture is dropped and every submitted transfer has completed.
+        assert_ne!(unsafe { VirtualFree(at, 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn untracked_texture_refresh_detects_writes_between_checksum_samples() {
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED untracked texture readback: no Metal bridge");
+            return;
+        };
+        let resource = crate::resource::test_texture(64, 64, 28, 1);
+        let (memory, desc) = crate::resource::texture_memory(resource).unwrap();
+        let src = memory.cast_mut();
+        let n = 64 * 64 * 4;
+        // SAFETY: the test owns this committed 64-by-64 RGBA8 linear texture.
+        unsafe { std::ptr::write_bytes(src, 0x55, n) };
+        let tex = make(src as usize, &desc, 0).expect("private texture");
+        // Exercise the fallback used by a texture outside the write-watch range.
+        tex.tracked_state.store(2, Ordering::Release);
+        let out = m.new_buffer(n).expect("readback");
+        let inspect = |frame| {
+            let mut stream = Stream::default();
+            let staging = tex.refresh(frame, &mut stream);
+            let uploaded = !stream.is_empty();
+            stream.download(tex.handle, 0, 0, [0; 3], [64, 64, 1], out.handle, 0, 256, n as u64);
+            let serial = m.submit(&mut stream).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            drop(staging);
+            // SAFETY: the completed readback contains n bytes.
+            let bytes = unsafe { std::slice::from_raw_parts(out.cpu as *const u8, n) }.to_vec();
+            (uploaded, bytes)
+        };
+        let err = m.errors();
+        let (first_upload, first) = inspect(1);
+        assert!(first_upload);
+        assert_eq!(first, vec![0x55; n]);
+        // The legacy check only reads bytes 0 through 7 of each 256-byte span.
+        for pos in [9, 254, 511, n - 1] {
+            // SAFETY: the test owns these in-range bytes, and the last submit is done.
+            unsafe { src.add(pos).write(0x6a) };
+        }
+        let (changed, second) = inspect(2);
+        let mut expected = first;
+        if full_texture_check() {
+            for pos in [9, 254, 511, n - 1] {
+                expected[pos] = 0x6a;
+            }
+        }
+        assert_eq!(changed, full_texture_check());
+        assert_eq!(second, expected);
+        let (repeated_upload, repeated) = inspect(3);
+        assert!(!repeated_upload);
+        assert_eq!(repeated, second);
+        assert_eq!(m.errors(), err);
+        m.release(out.handle);
     }
 
     #[test]
@@ -1919,11 +2327,11 @@ mod tests {
             }
             let tex = make(mem as usize, &desc, 0).expect("Metal BC texture");
             let mut stream = Stream::default();
-            let before_fail = TEST_DETILE_FAILS.load(Ordering::Relaxed);
+            let before_fail = TEST_DETILE_FAILS.get();
             let before_ok = TEST_UPLOADS.load(Ordering::Relaxed);
             let staging = tex.refresh(1, &mut stream);
             assert!(staging.is_some(), "dxgi={dxgi} {width}x{height} mips={mips} should produce staging");
-            assert_eq!(TEST_DETILE_FAILS.load(Ordering::Relaxed), before_fail, "dxgi={dxgi} had detile failures");
+            assert_eq!(TEST_DETILE_FAILS.get(), before_fail, "dxgi={dxgi} had detile failures");
             assert!(TEST_UPLOADS.load(Ordering::Relaxed) > before_ok, "dxgi={dxgi} should record upload");
             let errors_before = m.errors();
             let serial = m.submit(&mut stream).expect("submit BC upload");

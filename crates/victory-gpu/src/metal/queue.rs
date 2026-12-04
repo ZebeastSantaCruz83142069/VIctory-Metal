@@ -233,7 +233,7 @@ pub(crate) fn present(
     overlay: Option<Arc<super::texture::MetalTexture>>,
 ) {
     // mac: the auto-exposure's step (`VICTORY_EXPOSURE_REALTIME`).
-    crate::exposure_rate::presented();
+    crate::exposure_rate::presented(crate::exposure_rate::PresentEvent::MetalForward);
     let Some(m) = super::metal() else {
         return;
     };
