@@ -37,6 +37,7 @@ dll="$out/x86_64-windows/victory_metal.dll"
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <objc/runtime.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
 #include <mach/mach.h>
@@ -369,6 +370,9 @@ static _Atomic u64 *gpu_word;
 static int ab_state = 1;
 static u64 ab_t0, ab_presents, ab_gpu0, ab_phase;
 static _Atomic u64 ab_gpu_ns;  // GPU time of the completed title command buffers (gpu_word is read and reset elsewhere)
+// VICTORY_METAL_NOBOUNDS_AB (defined below): ab_present reports its twin counts each phase.
+static int nb_on(void);
+static _Atomic u64 nb_made, nb_failed, nb_used;
 static int ab_period(void)
 {
     static int v = -1;
@@ -388,7 +392,202 @@ static void ab_present(void)
     fprintf(stderr, "victory_metal: ab phase %llu %s: %.2f s, %llu presents = %.3f a second, GPU %.2f ms a present\n",
             ab_phase, ab_state ? "on" : "off", secs, ab_presents, (double)ab_presents / secs,
             ab_presents ? (double)(g - ab_gpu0) / 1e6 / (double)ab_presents : 0.0);
+    if (nb_on())
+        fprintf(stderr, "victory_metal: NOBOUNDS_AB: %llu twins made, %llu failed, %llu twin binds this phase\n",
+                atomic_load(&nb_made), atomic_load(&nb_failed), atomic_exchange(&nb_used, 0));
     ab_phase++; ab_state = !ab_state; ab_t0 = now; ab_gpu0 = g; ab_presents = 0;
+}
+
+// VICTORY_METAL_PASS_TRAFFIC=1 (diagnostics, off by default): where the render passes' tile traffic goes. As each K_PASS is
+// encoded (pt_pass, below) its attachments are counted by format and by load and store action, with the bytes a load or a
+// store moves (the pass's render area x its layers x the format's bytes a texel: compression and tiles the GPU skips are
+// not known), the draws it holds, what ran before it and what comes next; at a present, every 5 s, a block of lines says
+// per frame how many passes there are by what came before and after them, what they load and store by format and action,
+// and how much of that two rules would leave out, rules that need nothing the title does later:
+//   dead: the store of an attachment that the next pass clears whole, with nothing but barriers between (nothing between
+//         can read it);
+//   untouched: a Load attachment that no draw of the pass can change (no pipeline of the pass writes its colour slot; no
+//         depth-stencil state of it writes depth, or enables stencil), so that its store gives back what the load read
+//         (its load is needless too when no draw reads it: never for colour, a depth test or a stencil use for the others).
+// VICTORY_METAL_PASS_DONTCARE=1|dead|untouched encodes the rules as DontCare stores (and loads where nothing reads them).
+// The picture stays the same if a DontCare store leaves the texture's memory as it was (what the GPU does; Metal calls the
+// contents undefined). VICTORY_METAL_PASS_CEILING=1|2|3 leaves every store (1), every load that is not a clear (2) or both
+// (3) out whatever the title wants, to measure the most the traffic can cost: the picture is wrong while it is on. Both flip
+// with VICTORY_METAL_AB (ab_keep). All of it runs under submit_lock.
+static char pt_key;  // objc_setAssociatedObject key: what a render pipeline or a depth-stencil state can change (pt_note_*)
+static int pt_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("VICTORY_METAL_PASS_TRAFFIC");
+        on = e && strcmp(e, "0") != 0;
+        if (on) fprintf(stderr, "victory_metal: pass traffic report on (VICTORY_METAL_PASS_TRAFFIC): every 5 s, per frame\n");
+    }
+    return on;
+}
+static int pt_ceiling_asked(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("VICTORY_METAL_PASS_CEILING");
+        v = e ? atoi(e) : 0;
+        if (v < 0 || v > 3) v = 0;
+        if (v) fprintf(stderr, "victory_metal: VICTORY_METAL_PASS_CEILING=%d: %s left out whatever the title wants (the picture is wrong while it is on)\n", v,
+                       v == 1 ? "every store" : v == 2 ? "every load that is not a clear" : "every store and every load that is not a clear");
+    }
+    return v;
+}
+static int pt_ceiling(void) { int v = pt_ceiling_asked(); return v && ab_keep() ? v : 0; }
+// Bit 0 the dead rule, bit 1 the untouched rule.
+static int pt_dontcare_asked(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("VICTORY_METAL_PASS_DONTCARE");
+        v = !e || !strcmp(e, "0") ? 0 : !strcmp(e, "dead") ? 1 : !strcmp(e, "untouched") ? 2 : 3;
+        if (v) fprintf(stderr, "victory_metal: VICTORY_METAL_PASS_DONTCARE=%s: DontCare stores by the %s rule\n", e, v == 1 ? "dead" : v == 2 ? "untouched" : "dead and untouched");
+    }
+    return v;
+}
+static int pt_dontcare(void) { int v = pt_dontcare_asked(); return v && ab_keep() ? v : 0; }
+static int pt_meta(void) { return pt_on() || (pt_dontcare_asked() & 2); }
+// What a render pipeline can write (bit i: colour slot i has a format, a write mask and a pixel stage) and what a
+// depth-stencil state can (bit 0 depth writes, bit 1 depth is tested, bit 2 stencil is on), kept on the Metal objects.
+static void pt_note_pipeline(id pipeline, const u64 *colors, const u64 *blend, int fragment)
+{
+    if (!pipeline || !pt_meta()) return;
+    u64 written = 0;
+    for (int i = 0; i < 8; i++)
+        if (fragment && colors[i] && (blend[i] >> 27 & 15)) written |= 1ull << i;
+    objc_setAssociatedObject(pipeline, &pt_key, [NSNumber numberWithUnsignedLongLong:written], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+static void pt_note_depth(id state, u64 compare, u64 write, u64 stencil)
+{
+    if (!state || !pt_meta()) return;
+    u64 flags = (write ? 1 : 0) | (compare != MTLCompareFunctionAlways ? 2 : 0) | (stencil ? 4 : 0);
+    objc_setAssociatedObject(state, &pt_key, [NSNumber numberWithUnsignedLongLong:flags], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+#define PT_FMTS 40
+static struct {
+    u64 frames, passes, kind_n[4];                       // passes by the draws they hold: none, vertex, mesh, geometry
+    u64 begin[5];                                        // ... by what ran before: nothing, compute, a pass, a pass and a barrier, a copy
+    u64 end[7], end_bar[7];                              // ... and what comes next: the end, compute, a copy, a pass on other attachments, on the same (loads / clears), other
+    u64 role_n[3], role_load[3], role_store[3];          // attachments, bytes loaded, bytes stored: colour, depth, stencil
+    u64 lact_n[3], lact_b[3], sact_n[2], sact_b[2];      // attachments and bytes by load action (load, clear, don't care) and store action (store, don't care)
+    u64 dead_n, dead_b, unt_n[3], unt_load_b[3], unt_store_b[3];  // the rules
+    u64 nodraw_n, nodraw_store_b, nodraw_next[7], same_n[2][2];    // passes that draw nothing; same-attachment neighbours [barrier between][clears]
+    u64 enc_load_b, enc_store_b, enc_changed;            // what was encoded, with the switches
+    struct { NSUInteger pf; int stencil; u64 n, load_b, store_b; } fmt[PT_FMTS];
+} pt;
+static const char *pt_name(NSUInteger pf, int stencil)
+{
+    if (stencil) return "stencil8";
+    switch (pf) {
+    case 1: return "A8";
+    case 10: case 11: case 12: case 13: case 14: return "R8";
+    case 20: case 22: case 23: case 24: return "R16";
+    case 25: return "R16F";
+    case 30: case 31: case 32: case 33: case 34: return "RG8";
+    case 40: case 41: case 42: case 43: return "16bit";
+    case 53: case 54: return "R32";
+    case 55: return "R32F";
+    case 60: case 62: case 63: case 64: return "RG16";
+    case 65: return "RG16F";
+    case 70: case 72: case 73: case 74: return "RGBA8";
+    case 71: return "RGBA8s";
+    case 80: return "BGRA8";
+    case 81: return "BGRA8s";
+    case 90: case 91: return "RGB10A2";
+    case 92: return "RG11B10F";
+    case 93: return "RGB9E5";
+    case 103: case 104: return "RG32";
+    case 105: return "RG32F";
+    case 110: case 112: case 113: case 114: return "RGBA16";
+    case 115: return "RGBA16F";
+    case 123: case 124: return "RGBA32";
+    case 125: return "RGBA32F";
+    case 250: return "D16";
+    case 252: return "D32F";
+    case 255: return "D24";
+    case 260: return "D32F+S8";
+    default: return "?";
+    }
+}
+// Bytes a texel of an attachment's plane takes (the stencil plane of a depth-stencil texture is its own attachment).
+static u64 pt_bpp(NSUInteger pf, int stencil)
+{
+    if (stencil) return 1;
+    if (pf >= 1 && pf <= 14) return 1;
+    if ((pf >= 20 && pf <= 34) || (pf >= 40 && pf <= 43) || pf == 250) return 2;
+    if (pf >= 103 && pf <= 115) return 8;
+    if (pf >= 123 && pf <= 125) return 16;
+    return 4;  // R32, RG16, RGBA8, BGRA8, RGB10A2, RG11B10, RGB9E5, Depth32Float
+}
+static int pt_slot(NSUInteger pf, int stencil)
+{
+    for (int i = 0; i < PT_FMTS; i++) {
+        if (pt.fmt[i].n && pt.fmt[i].pf == pf && pt.fmt[i].stencil == stencil) return i;
+        if (!pt.fmt[i].n) { pt.fmt[i].pf = pf; pt.fmt[i].stencil = stencil; return i; }
+    }
+    return PT_FMTS - 1;
+}
+static void pt_report(void)
+{
+    static u64 last;
+    u64 now = now_ns();
+    if (!last) { last = now; return; }
+    if (now - last < 5000000000ull) return;
+    last = now;
+    const double F = pt.frames ? (double)pt.frames : 1.0, MBF = 1048576.0 * F;
+    u64 lb = pt.role_load[0] + pt.role_load[1] + pt.role_load[2], sb = pt.role_store[0] + pt.role_store[1] + pt.role_store[2];
+    fprintf(stderr, "victory_metal: pass traffic (5 s, %llu frames, all per frame): %.1f passes (no draws %.1f, vertex %.1f, mesh %.1f, geometry %.1f); began after nothing %.1f, compute %.1f, a pass %.1f, a pass and a barrier %.1f, a copy %.1f\n",
+            pt.frames, (double)pt.passes / F, (double)pt.kind_n[0] / F, (double)pt.kind_n[1] / F, (double)pt.kind_n[2] / F, (double)pt.kind_n[3] / F,
+            (double)pt.begin[0] / F, (double)pt.begin[1] / F, (double)pt.begin[2] / F, (double)pt.begin[3] / F, (double)pt.begin[4] / F);
+    fprintf(stderr, "victory_metal: pass traffic: followed by (with barriers between): the end of the command buffer %.1f, compute %.1f (%.1f), a copy %.1f (%.1f), a pass on other attachments %.1f (%.1f), a pass on the same ones that loads them %.1f (%.1f), one that clears %.1f (%.1f), other %.1f\n",
+            (double)pt.end[0] / F, (double)pt.end[1] / F, (double)pt.end_bar[1] / F, (double)pt.end[2] / F, (double)pt.end_bar[2] / F, (double)pt.end[3] / F, (double)pt.end_bar[3] / F,
+            (double)pt.end[4] / F, (double)pt.end_bar[4] / F, (double)pt.end[5] / F, (double)pt.end_bar[5] / F, (double)pt.end[6] / F);
+    fprintf(stderr, "victory_metal: pass traffic: %.1f attachments (colour %.1f, depth %.1f, stencil %.1f); loads %.0f MB (%.0f, %.0f, %.0f), stores %.0f MB (%.0f, %.0f, %.0f) = %.1f ms at 400 GB/s, %.1f ms at 250 GB/s, if every byte moved\n",
+            (double)(pt.role_n[0] + pt.role_n[1] + pt.role_n[2]) / F, (double)pt.role_n[0] / F, (double)pt.role_n[1] / F, (double)pt.role_n[2] / F,
+            (double)lb / MBF, (double)pt.role_load[0] / MBF, (double)pt.role_load[1] / MBF, (double)pt.role_load[2] / MBF,
+            (double)sb / MBF, (double)pt.role_store[0] / MBF, (double)pt.role_store[1] / MBF, (double)pt.role_store[2] / MBF,
+            (double)(lb + sb) / F / 400e9 * 1e3, (double)(lb + sb) / F / 250e9 * 1e3);
+    fprintf(stderr, "victory_metal: pass traffic: by action, attachments a frame (their MB): load %.1f (%.0f), clear %.1f (%.0f), load don't care %.1f; store %.1f (%.0f), store don't care %.1f (%.0f)\n",
+            (double)pt.lact_n[0] / F, (double)pt.lact_b[0] / MBF, (double)pt.lact_n[1] / F, (double)pt.lact_b[1] / MBF, (double)pt.lact_n[2] / F,
+            (double)pt.sact_n[0] / F, (double)pt.sact_b[0] / MBF, (double)pt.sact_n[1] / F, (double)pt.sact_b[1] / MBF);
+    {
+        char line[1100];
+        int n = snprintf(line, sizeof line, "victory_metal: pass traffic: by format, MB loaded/stored (attachments):");
+        for (int r = 0; r < 14; r++) {
+            int best = -1;
+            for (int i = 0; i < PT_FMTS; i++)
+                if (pt.fmt[i].n && (best < 0 || pt.fmt[i].load_b + pt.fmt[i].store_b > pt.fmt[best].load_b + pt.fmt[best].store_b)) best = i;
+            if (best < 0 || n > (int)sizeof line - 120) break;
+            n += snprintf(line + n, sizeof line - n, " %s %.0f/%.0f (%.1f);", pt_name(pt.fmt[best].pf, pt.fmt[best].stencil),
+                          (double)pt.fmt[best].load_b / MBF, (double)pt.fmt[best].store_b / MBF, (double)pt.fmt[best].n / F);
+            pt.fmt[best].n = 0;
+        }
+        fprintf(stderr, "%s\n", line);
+    }
+    fprintf(stderr, "victory_metal: pass traffic: passes that draw nothing %.1f, storing %.0f MB; followed by the end %.1f, compute %.1f, a copy %.1f, a pass on other attachments %.1f, on the same ones %.1f, other %.1f; same-attachment neighbours: loads %.1f (after a barrier %.1f), clears %.1f (%.1f)\n",
+            (double)pt.nodraw_n / F, (double)pt.nodraw_store_b / MBF, (double)pt.nodraw_next[0] / F, (double)pt.nodraw_next[1] / F, (double)pt.nodraw_next[2] / F,
+            (double)pt.nodraw_next[3] / F, (double)(pt.nodraw_next[4] + pt.nodraw_next[5]) / F, (double)pt.nodraw_next[6] / F,
+            (double)(pt.same_n[0][0] + pt.same_n[1][0]) / F, (double)pt.same_n[1][0] / F, (double)(pt.same_n[0][1] + pt.same_n[1][1]) / F, (double)pt.same_n[1][1] / F);
+    fprintf(stderr, "victory_metal: pass traffic: DontCare candidates: dead (the next pass clears it whole, only barriers between) %.1f attachments, %.0f MB of stores; untouched (no draw of the pass can change it): colour %.1f (stores %.0f MB, loads %.0f MB), depth %.1f (%.0f, %.0f), stencil %.1f (%.0f, %.0f)\n",
+            (double)pt.dead_n / F, (double)pt.dead_b / MBF,
+            (double)pt.unt_n[0] / F, (double)pt.unt_store_b[0] / MBF, (double)pt.unt_load_b[0] / MBF,
+            (double)pt.unt_n[1] / F, (double)pt.unt_store_b[1] / MBF, (double)pt.unt_load_b[1] / MBF,
+            (double)pt.unt_n[2] / F, (double)pt.unt_store_b[2] / MBF, (double)pt.unt_load_b[2] / MBF);
+    if (pt.enc_changed)
+        fprintf(stderr, "victory_metal: pass traffic: the switches changed %.1f attachment actions a frame: encoded loads %.0f MB, stores %.0f MB (asked for %.0f, %.0f)\n",
+                (double)pt.enc_changed / F, (double)pt.enc_load_b / MBF, (double)pt.enc_store_b / MBF, (double)lb / MBF, (double)sb / MBF);
+    memset(&pt, 0, sizeof pt);
+}
+// At a present (under submit_lock): a frame counted, and the report when its 5 s are up.
+static void pt_present(void)
+{
+    if (!pt_on()) return;
+    pt.frames++;
+    pt_report();
 }
 
 static u64 now_ns(void)
@@ -902,6 +1101,7 @@ static NTSTATUS present(void *p)
         for (int i = 0; i < rf_unjoined_n; i++) [encoder waitForFence:rf_fence[rf_unjoined[i]] beforeStages:MTLRenderStageFragment];
         rf_unjoined_n = 0; rf_last_kind = -1; rf_present_since = 1; rf_last_split = 0;
         ab_present();
+        pt_present();
         if (pipeline) {
             [encoder setRenderPipelineState:pipeline];
             [encoder setFragmentTexture:OBJ(a->texture) atIndex:0];
@@ -1212,8 +1412,11 @@ static uint64_t first_flags(int family)
 // backend was measured only on Apple 10, where they are off anyway. Flags
 // other than the first builds' join the IR cache key, so a cache made with
 // the old flags is not reused.
+// VICTORY_METAL_NOBOUNDS_AB: nonzero while a twin is converted on this thread (its flags instead).
+static __thread uint64_t compat_tls;
 static uint64_t compat_flags(void)
 {
+    if (compat_tls) return compat_tls;
     if (compat_override()) return compat_override();
     uint64_t flags = first_flags(gpu_family);
     if (gpu_family < 1009) flags &= ~(uint64_t)(8 | 32 | 0x100);
@@ -1500,6 +1703,56 @@ static void on_big_stack(void (^body)(void))
     if (pthread_create(&thread, &attr, run_block, (__bridge void *)body) == 0) pthread_join(thread, NULL);
 }
 
+// VICTORY_METAL_NOBOUNDS_AB=1 (diagnostics, off by default): each title compute pipeline also gets a twin converted
+// without the converter's bounds checks (compatibility flag 1 cleared; its own IR cache key), and with
+// VICTORY_METAL_AB=<s> the "on" phases dispatch the twins, so one run measures what the bounds checks cost (the skinning's
+// AGX code is ~1,100 bounds-checked loads). A twin may read outside a view where the title does: GPU address faults end
+// such a run. =2 dispatches the twins for the whole run (no A/B needed), to check the picture they give.
+// nb_twin() is read per dispatch without a lock; a twin is written once, before its pipeline is handed out.
+static int nb_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("VICTORY_METAL_NOBOUNDS_AB");
+        on = !e || !strcmp(e, "0") ? 0 : !strcmp(e, "2") ? 2 : 1;
+        if (on == 1) fprintf(stderr, "victory_metal: VICTORY_METAL_NOBOUNDS_AB: compute pipelines get twins without bounds checks, dispatched in the A/B toggle's on phases\n");
+        if (on == 2) fprintf(stderr, "victory_metal: VICTORY_METAL_NOBOUNDS_AB=2: compute pipelines get twins without bounds checks, dispatched for the whole run (held on, for picture checks)\n");
+    }
+    return on;
+}
+#define NB_SLOTS 8192
+static _Atomic u64 nb_key[NB_SLOTS], nb_val[NB_SLOTS];
+static void nb_put(u64 handle, u64 twin)
+{
+    u64 h = (handle >> 4) * 0x9E3779B97F4A7C15ull;
+    for (int j = 0; j < NB_SLOTS; j++) {
+        int s = (int)((h >> 51) + (u64)j) & (NB_SLOTS - 1);
+        u64 expect = 0;
+        if (atomic_load(&nb_key[s]) == 0 && atomic_compare_exchange_strong(&nb_key[s], &expect, handle)) { atomic_store(&nb_val[s], twin); return; }
+    }
+}
+static u64 nb_twin(u64 handle)
+{
+    u64 h = (handle >> 4) * 0x9E3779B97F4A7C15ull;
+    for (int j = 0; j < 64; j++) {
+        int s = (int)((h >> 51) + (u64)j) & (NB_SLOTS - 1);
+        u64 k = atomic_load(&nb_key[s]);
+        if (k == handle) return atomic_load(&nb_val[s]);
+        if (!k) return 0;
+    }
+    return 0;
+}
+// The pipeline to bind for title compute pipeline `handle` now: its twin in an "on" phase (or always, with =2), else
+// itself.
+static inline u64 nb_pick(u64 handle)
+{
+    int on = nb_on();
+    if (!on || (on == 1 && (!ab_period() || !ab_keep()))) return handle;
+    u64 t = nb_twin(handle);
+    if (t) { atomic_fetch_add(&nb_used, 1); return t; }
+    return handle;
+}
+
 // 6: a compute pipeline from a DXIL container that carries its root
 // signature; `threads` is its thread-group size.
 struct pipeline_args { u64 kind, dxil, len, ok, handle, threads_x, threads_y, threads_z, convert_us, build_us; char err[256]; };
@@ -1577,6 +1830,17 @@ static NTSTATUS make_pipeline(void *p)
             return 0;
         }
         a->handle = hand_out(pipeline);
+        if (nb_on()) {
+            // The twin: the same DXIL converted with the bounds-check flag cleared.
+            char nerr[256] = {0};
+            compat_tls = compat_flags() & ~(uint64_t)1;
+            id<MTLFunction> nf = convert(a->dxil, a->len, nerr, sizeof nerr, NULL);
+            compat_tls = 0;
+            NSError *ne = nil;
+            id<MTLComputePipelineState> np = nf ? [device newComputePipelineStateWithFunction:nf error:&ne] : nil;
+            if (np) { nb_put(a->handle, hand_out(np)); atomic_fetch_add(&nb_made, 1); }
+            else atomic_fetch_add(&nb_failed, 1);
+        }
         const char *conc_list = getenv("VICTORY_METAL_CONCURRENT_PIPES");
         if (conc_list || getenv("VICTORY_METAL_GPU_TIMES")) {
             u64 h = 1469598103934665603ull;
@@ -1812,9 +2076,13 @@ static NTSTATUS make_graphics(void *p)
             }
             a->handle = hand_out(pipeline);
             a->ok = 1;
+            pt_note_pipeline(pipeline, a->colors, a->blend, fragment != nil);
             if (a->kind == 2 && getenv("VICTORY_METAL_GPU_TIMES"))  // the mesh stage's IR cache file (harness mtl/agx/meshtool)
-                fprintf(stderr, "victory_metal: mesh pipeline %#llx ir %s fragment %s\n", a->handle, ir_cache_key(a->first, a->first_len, PLAIN, 0).UTF8String,
-                        a->fragment ? ir_cache_key(a->fragment, a->fragment_len, PLAIN, dual).UTF8String : "none");
+                fprintf(stderr, "victory_metal: mesh pipeline %#llx ir %s fragment %s formats %llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu depth %llu stencil %llu samples %llu\n",
+                        a->handle, ir_cache_key(a->first, a->first_len, PLAIN, 0).UTF8String,
+                        a->fragment ? ir_cache_key(a->fragment, a->fragment_len, PLAIN, dual).UTF8String : "none",
+                        a->colors[0], a->colors[1], a->colors[2], a->colors[3], a->colors[4], a->colors[5], a->colors[6], a->colors[7],
+                        a->depth, a->stencil, a->samples);
         }
     return 0;
 }
@@ -1846,6 +2114,7 @@ static NTSTATUS make_depth(void *p)
         }
         id<MTLDepthStencilState> state = [device newDepthStencilStateWithDescriptor:d];
         if (!state) return 0;
+        pt_note_depth(state, a->compare, a->write, a->stencil);
         a->handle = hand_out(state);
         a->ok = 1;
     }
@@ -2806,6 +3075,151 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial)
     if (enc_status_on()) report_encoders(e);
 }
 
+// VICTORY_METAL_PASS_TRAFFIC / PASS_CEILING / PASS_DONTCARE (see pt_on): per attachment, the load and store action to
+// encode when it is not the stream's (an index into loads[] and stores[] of the K_PASS case; -1: the stream's). Slots 0-7
+// are the colours, 8 the depth and 9 the stencil.
+struct pt_plan { int8_t load[10], store[10]; };
+// What ran before the next pass: `enc` 0 nothing, 1 compute, 2 a pass, 4 a copy, 5 inside a pass; `bar` a barrier since.
+static void pt_track(u64 kind, u64 len, const u64 *o, int *enc, int *bar)
+{
+    switch (kind) {
+    case K_DISPATCH: case K_CLEAR_UAV: case K_SYNC_DEPTH: case K_AMBIENT: *enc = 1; *bar = 0; break;
+    case K_INDIRECT: if (len == 17 && o[0] == 2) { *enc = 1; *bar = 0; } break;
+    case K_COPY: case K_FILL: case K_UPLOAD: case K_DOWNLOAD: case K_COPY_TEXTURE: *enc = 4; *bar = 0; break;
+    case K_END_PASS: *enc = 2; *bar = 0; break;
+    case K_BARRIER: *bar = 1; break;
+    default: break;
+    }
+}
+// Counts the pass whose K_PASS starts at word `at` (`len` words) and fills `pl` where a switch changes what an
+// attachment loads or stores. `before`: what ran before it (0 nothing, 1 compute, 2 a pass, 3 a pass and a barrier, 4 a copy).
+static void pt_pass(struct pt_plan *pl, const u64 *w, u64 words, u64 at, u64 len, int before)
+{
+    const u64 *o = w + at + 1;
+    const int trace = pt_on(), cmode = pt_ceiling(), dc = pt_dontcare();
+    // What the pass's pipelines and depth-stencil states can change, from its commands up to its end. A pipeline or state
+    // the Metal objects carry nothing for (made before the switch was read) can change everything.
+    u64 written = 0;
+    int depth_w = 0, depth_r = 0, stencil_u = 0, draws = 0;
+    u64 i = at + len;
+    while (i < words) {
+        u64 h = w[i], l = (h >> 16) & 0xffff, k = h & 0xffff;
+        if (l == 0 || k == K_END_PASS || k == K_PASS) break;
+        const u64 *c = w + i + 1;
+        if (k == K_RENDER_PIPELINE && l == 3) {
+            NSNumber *pm = c[0] ? objc_getAssociatedObject(OBJ(c[0]), &pt_key) : nil;
+            written |= pm ? [pm unsignedLongLongValue] : ~0ull;
+            if (c[1]) {
+                NSNumber *dm = objc_getAssociatedObject(OBJ(c[1]), &pt_key);
+                u64 f = dm ? [dm unsignedLongLongValue] : 7;
+                if (f & 1) depth_w = 1;
+                if (f & 2) depth_r = 1;
+                if (f & 4) stencil_u = 1;
+            }
+        } else if (k == K_DRAW || k == K_DRAW_INDEXED || k == K_DRAW_MESH || k == K_DRAW_GEOMETRY || (k == K_INDIRECT && l == 17 && c[0] != 2)) {
+            draws++;
+        }
+        i += l;
+    }
+    // What follows the pass: past its end, the barriers (they cannot read an attachment) and chain tags, the next command.
+    u64 j = i;
+    if (j < words && (w[j] & 0xffff) == K_END_PASS && ((w[j] >> 16) & 0xffff)) j += (w[j] >> 16) & 0xffff;
+    int next = 0, bar = 0;  // next: 0 the end, 1 compute, 2 a copy, 3 a pass on other attachments, 4 on the same ones (loads them), 5 (clears them), 6 other
+    const u64 *nx = NULL;
+    while (j < words) {
+        u64 h = w[j], l = (h >> 16) & 0xffff, k = h & 0xffff;
+        if (l == 0) { next = 6; break; }
+        if (k == K_BARRIER) { bar = 1; j += l; continue; }
+        if (k == K_CHAIN) { j += l; continue; }
+        if (k == K_PASS) {
+            next = 3;
+            if (l == 53) nx = w + j + 1;
+        } else if (k == K_DISPATCH || k == K_CLEAR_UAV || k == K_SYNC_DEPTH || k == K_AMBIENT || (k == K_INDIRECT && l == 17 && w[j + 1] == 2)) {
+            next = 1;
+        } else if (k == K_COPY || k == K_FILL || k == K_UPLOAD || k == K_DOWNLOAD || k == K_COPY_TEXTURE) {
+            next = 2;
+        } else {
+            next = 6;
+        }
+        break;
+    }
+    if (nx) {
+        int same = 1, nclear = 0;
+        for (int q = 0; q < 8; q++) if (o[5 * q] != nx[5 * q] || o[5 * q + 1] != nx[5 * q + 1]) same = 0;
+        if (o[40] != nx[40] || o[41] != nx[41] || o[44] != nx[44] || o[45] != nx[45]) same = 0;
+        if (o[48] != nx[48] || o[49] != nx[49] || o[50] != nx[50] || o[51] != nx[51]) same = 0;
+        for (int q = 0; q < 8; q++) if (nx[5 * q] && (nx[5 * q + 2] & 0xff) % 3 == 1) nclear = 1;
+        if (nx[40] && (nx[42] & 0xff) % 3 == 1) nclear = 1;
+        if (nx[44] && (nx[46] & 0xff) % 3 == 1) nclear = 1;
+        if (same) next = nclear ? 5 : 4;
+    }
+    const uint32_t kinds = pass_draw_kinds(w, words, at + len);
+    const int kc = (kinds & 2) ? 3 : (kinds & 1) ? 2 : (kinds & 4) ? 1 : 0;
+    const u64 area = o[48] * o[49] * (o[51] > 1 ? o[51] : 1);
+    for (int s = 0; s < 10; s++) {
+        const u64 *p = s < 8 ? o + 5 * s : s == 8 ? o + 40 : o + 44;
+        if (!p[0]) continue;
+        const int role = s < 8 ? 0 : s - 7;  // colour, depth, stencil
+        __unsafe_unretained id<MTLTexture> t = OBJ(p[0]);
+        const NSUInteger pf = t.pixelFormat;
+        const u64 b = area * pt_bpp(pf, role == 2) * (t.sampleCount > 1 ? t.sampleCount : 1);
+        const int ld = (int)((p[2] & 0xff) % 3), st = (int)((p[2] >> 8 & 0xff) % 2);
+        const int untouched = s < 8 ? !(written >> s & 1) : s == 8 ? !depth_w : !stencil_u;
+        const int reads = s < 8 ? 0 : s == 8 ? depth_r : stencil_u;
+        // Dead: the next pass clears this attachment whole (its own size is the render size), nothing between can read it.
+        int dead = 0;
+        if (nx && st == 0 && o[48] == nx[48] && o[49] == nx[49] && o[51] == nx[51]) {
+            for (int q = (s < 8 ? 0 : s); q < (s < 8 ? 8 : s + 1) && !dead; q++) {
+                const u64 *n = q < 8 ? nx + 5 * q : q == 8 ? nx + 40 : nx + 44;
+                if (n[0] == p[0] && n[1] == p[1] && (n[2] & 0xff) % 3 == 1) dead = 1;
+            }
+            if (dead) {
+                const NSUInteger level = (NSUInteger)(p[1] & 0xffff);
+                u64 aw = (u64)t.width >> level, ah = (u64)t.height >> level;
+                if (aw < 1) aw = 1;
+                if (ah < 1) ah = 1;
+                if (aw != o[48] || ah != o[49]) dead = 0;
+            }
+        }
+        int nl = ld, ns = st;
+        if (cmode & 1) ns = 1;
+        if ((cmode & 2) && nl == 0) nl = 2;
+        if ((dc & 1) && dead) ns = 1;
+        if ((dc & 2) && untouched && ld == 0) { ns = 1; if (!reads) nl = 2; }
+        if (nl != ld) pl->load[s] = (int8_t)nl;
+        if (ns != st) pl->store[s] = (int8_t)ns;
+        if (!trace) continue;
+        const int f = pt_slot(pf, role == 2);
+        pt.fmt[f].n++;
+        if (ld == 0) pt.fmt[f].load_b += b;
+        if (st == 0) pt.fmt[f].store_b += b;
+        pt.role_n[role]++;
+        if (ld == 0) pt.role_load[role] += b;
+        if (st == 0) pt.role_store[role] += b;
+        pt.lact_n[ld]++; pt.lact_b[ld] += b;
+        pt.sact_n[st]++; pt.sact_b[st] += b;
+        if (dead) { pt.dead_n++; pt.dead_b += b; }
+        if (untouched && ld == 0) {
+            pt.unt_n[role]++;
+            if (st == 0) pt.unt_store_b[role] += b;
+            if (!reads) pt.unt_load_b[role] += b;
+        }
+        if (!draws && st == 0) pt.nodraw_store_b += b;
+        if (nl == 0) pt.enc_load_b += b;
+        if (ns == 0) pt.enc_store_b += b;
+        if (nl != ld || ns != st) pt.enc_changed++;
+    }
+    if (trace) {
+        pt.passes++;
+        pt.kind_n[kc]++;
+        pt.begin[before]++;
+        pt.end[next]++;
+        if (bar) pt.end_bar[next]++;
+        if (!draws) { pt.nodraw_n++; pt.nodraw_next[next]++; }
+        if (next == 4 || next == 5) pt.same_n[bar][next == 5]++;
+    }
+}
+
 // 7: encodes one stream into one command buffer and commits it. `serial`
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
@@ -3302,6 +3716,8 @@ static NTSTATUS submit(void *p)
         int ok = 1;
         u64 cur_begin[52], prev_begin[52];
         int have_cur = 0, adj = 0;
+        const int pt_trace = pt_on();  // VICTORY_METAL_PASS_TRAFFIC: what ran before the next pass (pt_track)
+        int pt_enc = 0, pt_bar = 0;
         while (at < a->words) {
             u64 header = w[at];
             u64 kind = header & 0xffff, len = (header >> 16) & 0xffff;
@@ -3309,6 +3725,7 @@ static NTSTATUS submit(void *p)
             const u64 *o = w + at + 1;
             rf_op_title = kind == K_DISPATCH || kind == K_INDIRECT || kind == K_CLEAR_UAV;
             if (kind != K_PASS && kind != K_END_PASS) { if (adj && kind == K_BARRIER) atomic_fetch_add(&bp_bar, 1); adj = 0; }
+            if (pt_trace) pt_track(kind, len, o, &pt_enc, &pt_bar);
             if (kind != K_DISPATCH && kind != K_BARRIER) pair_last = 0;  // other work between: not back to back
             if (gt_cur && gt_cur->kind == 1 && render
                 && (kind == K_DRAW || kind == K_DRAW_INDEXED || kind == K_DRAW_MESH || kind == K_DRAW_GEOMETRY))
@@ -3402,7 +3819,7 @@ static NTSTATUS submit(void *p)
                     }
                     if (off == ~0ull) break;
                     if (gt_cur && gt_cur->kind == 0 && compute && gt_cur->calls++ == 0) gt_cur->pipe = o[8];  // a title dispatch
-                    if (cur_cpipe != o[8]) { [compute setComputePipelineState:OBJ(o[8])]; cur_cpipe = o[8]; }
+                    if (cur_cpipe != o[8]) { [compute setComputePipelineState:OBJ(nb_pick(o[8]))]; cur_cpipe = o[8]; }
                     if (o[9] && cur_ch0 != o[9]) { [compute setBuffer:OBJ(o[9]) offset:0 atIndex:0]; cur_ch0 = o[9]; }
                     if (o[10] && cur_ch1 != o[10]) { [compute setBuffer:OBJ(o[10]) offset:0 atIndex:1]; cur_ch1 = o[10]; }
                     if (tlab_ptr && o[12] && tlab_used + o[12] <= tlab_cap) {
@@ -3493,7 +3910,7 @@ static NTSTATUS submit(void *p)
                     gt_cur->tx = (uint32_t)o[8]; gt_cur->ty = (uint32_t)o[9]; gt_cur->tz = (uint32_t)o[10];
                 }
                 if (cur_cpipe != o[0]) {
-                    [compute setComputePipelineState:OBJ(o[0])]; cur_cpipe = o[0];
+                    [compute setComputePipelineState:OBJ(nb_pick(o[0]))]; cur_cpipe = o[0];
                     if (enc_status) [compute insertDebugSignpost:[NSString stringWithFormat:@"pipe %#llx %llux%llux%llu", o[0], o[5], o[6], o[7]]];
                 }
                 if (o[1] && cur_ch0 != o[1]) { [compute setBuffer:OBJ(o[1]) offset:0 atIndex:0]; cur_ch0 = o[1]; }
@@ -3741,6 +4158,12 @@ static NTSTATUS submit(void *p)
                 }
                 END_COMPUTE
                 rf_split_pending = 0;
+                // VICTORY_METAL_PASS_TRAFFIC, PASS_CEILING, PASS_DONTCARE: counts the pass and what they change in its actions.
+                struct pt_plan pl;
+                memset(&pl, 0xff, sizeof pl);
+                if (pt_trace || pt_ceiling() || pt_dontcare()) pt_pass(&pl, w, a->words, at, len, pt_enc == 2 || pt_enc == 5 ? (pt_bar ? 3 : 2) : pt_enc);
+                pt_enc = 5;
+                pt_bar = 0;
                 MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
                 static const MTLLoadAction loads[3] = {MTLLoadActionLoad, MTLLoadActionClear, MTLLoadActionDontCare};
                 static const MTLStoreAction stores[2] = {MTLStoreActionStore, MTLStoreActionDontCare};
@@ -3754,8 +4177,8 @@ static NTSTATUS submit(void *p)
                     // A 3D texture's slices are its depth planes.
                     if (ct.textureType == MTLTextureType3D) d.depthPlane = c[1] >> 16 & 0xffff;
                     else d.slice = c[1] >> 16 & 0xffff;
-                    d.loadAction = loads[(c[2] & 0xff) % 3];
-                    d.storeAction = stores[(c[2] >> 8 & 0xff) % 2];
+                    d.loadAction = loads[pl.load[i] >= 0 ? pl.load[i] : (c[2] & 0xff) % 3];
+                    d.storeAction = stores[pl.store[i] >= 0 ? pl.store[i] : (c[2] >> 8 & 0xff) % 2];
                     d.clearColor = MTLClearColorMake(as_float(c[3]), as_float(c[3] >> 32), as_float(c[4]), as_float(c[4] >> 32));
                 }
                 const u64 *dp = o + 40, *st = o + 44;
@@ -3764,8 +4187,8 @@ static NTSTATUS submit(void *p)
                     da.texture = OBJ(dp[0]);
                     da.level = dp[1] & 0xffff;
                     da.slice = dp[1] >> 16 & 0xffff;
-                    da.loadAction = loads[(dp[2] & 0xff) % 3];
-                    da.storeAction = stores[(dp[2] >> 8 & 0xff) % 2];
+                    da.loadAction = loads[pl.load[8] >= 0 ? pl.load[8] : (dp[2] & 0xff) % 3];
+                    da.storeAction = stores[pl.store[8] >= 0 ? pl.store[8] : (dp[2] >> 8 & 0xff) % 2];
                     da.clearDepth = as_float(dp[3]);
                 }
                 if (st[0]) {
@@ -3773,8 +4196,8 @@ static NTSTATUS submit(void *p)
                     sa.texture = OBJ(st[0]);
                     sa.level = st[1] & 0xffff;
                     sa.slice = st[1] >> 16 & 0xffff;
-                    sa.loadAction = loads[(st[2] & 0xff) % 3];
-                    sa.storeAction = stores[(st[2] >> 8 & 0xff) % 2];
+                    sa.loadAction = loads[pl.load[9] >= 0 ? pl.load[9] : (st[2] & 0xff) % 3];
+                    sa.storeAction = stores[pl.store[9] >= 0 ? pl.store[9] : (st[2] >> 8 & 0xff) % 2];
                     sa.clearStencil = (uint32_t)st[3];
                 }
                 // A pass with no attachment (rasterizing for its side effects)
