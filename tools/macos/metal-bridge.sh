@@ -61,6 +61,7 @@ typedef uint64_t u64;
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
 static id<MTLSharedEvent> event;
+static bool pipeline_labels;
 // Every resource is untracked, so Metal orders nothing by itself: every
 // encoder waits for this fence when it starts and updates it when it ends,
 // which keeps all work on the queue in order (to be relaxed later).
@@ -711,6 +712,8 @@ static NTSTATUS init(void *p)
             return 0;
         }
         if (!device) {
+            const char *labels = getenv("VICTORY_METAL_LABELS");
+            pipeline_labels = labels && labels[0] && strcmp(labels, "0") != 0;
             device = MTLCreateSystemDefaultDevice();
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
             event = [device newSharedEvent];
@@ -1787,6 +1790,17 @@ static void conc_drop(u64 handle)
     os_unfair_lock_unlock(&conc_lock);
 }
 
+// VICTORY_METAL_LABELS=1 names title pipelines in Metal shader validation reports.
+// VICTORY_METAL_PIPE_NAMES=1 joins the logged handles to the title's shader hashes.
+// Use translated shader keys so a reported label can enable validation in another run.
+static NSString *pipeline_shader_key(u64 dxil, u64 len, int mode, int dual)
+{
+    return [ir_cache_key(dxil, len, mode, dual) substringToIndex:16];
+}
+static void log_pipeline_label(NSString *label, u64 handle)
+{
+    if (label) fprintf(stderr, "victory_metal: label %s = pipeline %#llx\n", label.UTF8String, (unsigned long long)handle);
+}
 static NTSTATUS make_pipeline(void *p)
 {
     struct pipeline_args *a = p;
@@ -1801,12 +1815,14 @@ static NTSTATUS make_pipeline(void *p)
         a->convert_us = (now_ns() - t) / 1000;
         if (!function) return 0;
         three(json, "tg_size", &a->threads_x);
+        NSString *label = pipeline_labels ? [@"c-" stringByAppendingString:pipeline_shader_key(a->dxil, a->len, PLAIN, 0)] : nil;
         t = now_ns();
         NSError *error = nil;
         id<MTLComputePipelineState> pipeline = nil;
         if (use_binary_archive()) {
             MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
             cd.computeFunction = function;
+            if (label) cd.label = label;
             cd.binaryArchives = @[binary_archive];
             pthread_rwlock_rdlock(&archive_lock);
             pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
@@ -1821,6 +1837,11 @@ static NTSTATUS make_pipeline(void *p)
                     mark_archive_dirty(0, a->dxil, a->len, 0, 0, t);
                 }
             }
+        } else if (label) {
+            MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+            cd.computeFunction = function;
+            cd.label = label;
+            pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&error];
         } else {
             pipeline = [device newComputePipelineStateWithFunction:function error:&error];
         }
@@ -1830,6 +1851,7 @@ static NTSTATUS make_pipeline(void *p)
             return 0;
         }
         a->handle = hand_out(pipeline);
+        if (pipeline_labels) log_pipeline_label(pipeline.label, a->handle);
         if (nb_on()) {
             // The twin: the same DXIL converted with the bounds-check flag cleared.
             char nerr[256] = {0};
@@ -1886,6 +1908,20 @@ struct graphics_args {
     u64 ok, handle, threads[3], convert_us, build_us;
     char err[256];
 };
+
+// Render pipeline variants with the same translated stages share their label.
+static NSString *graphics_pipeline_label(const struct graphics_args *a, int dual)
+{
+    int first_mode = a->kind == 3 ? EMULATED_VERTEX : PLAIN;
+    NSMutableString *label = [NSMutableString stringWithFormat:@"g%llu-%@", (unsigned long long)a->kind,
+                              pipeline_shader_key(a->first, a->first_len, first_mode, 0)];
+    if (a->kind == 3)
+        [label appendFormat:@"-%@", pipeline_shader_key(a->geometry, a->geometry_len, EMULATED_GEOMETRY, 0)];
+    if (a->fragment)
+        [label appendFormat:@"-%@", pipeline_shader_key(a->fragment, a->fragment_len, PLAIN, dual)];
+    return label;
+}
+
 static NTSTATUS make_graphics(void *p)
 {
     struct graphics_args *a = p;
@@ -1912,6 +1948,7 @@ static NTSTATUS make_graphics(void *p)
             ? convert_as(a->fragment, a->fragment_len, PLAIN, NULL, dual, a->err, sizeof(a->err), NULL) : nil;
         a->convert_us = (now_ns() - t) / 1000;
         if (!first || (a->kind == 3 && !geometry) || (a->fragment && !fragment)) return 0;
+        NSString *label = pipeline_labels ? graphics_pipeline_label(a, dual) : nil;
             t = now_ns();
             NSError *error = nil;
             id<MTLRenderPipelineState> pipeline = nil;
@@ -1933,6 +1970,7 @@ static NTSTATUS make_graphics(void *p)
             };
             if (a->kind == 1) {
                 MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+                if (label) d.label = label;
                 d.vertexFunction = first;
                 d.fragmentFunction = fragment;
                 targets(d.colorAttachments);
@@ -1992,6 +2030,7 @@ static NTSTATUS make_graphics(void *p)
             } else if (a->kind == 2) {
                 three(json, "num_threads", a->threads);
                 MTLMeshRenderPipelineDescriptor *d = [MTLMeshRenderPipelineDescriptor new];
+                if (label) d.label = label;
                 d.meshFunction = first;
                 d.fragmentFunction = fragment;
                 targets(d.colorAttachments);
@@ -2027,6 +2066,7 @@ static NTSTATUS make_graphics(void *p)
                     return 0;
                 }
                 MTLMeshRenderPipelineDescriptor *d = [MTLMeshRenderPipelineDescriptor new];
+                if (label) d.label = label;
                 d.objectFunction = first;
                 d.meshFunction = geometry;
                 d.fragmentFunction = fragment;
@@ -2075,6 +2115,7 @@ static NTSTATUS make_graphics(void *p)
                 return 0;
             }
             a->handle = hand_out(pipeline);
+            if (pipeline_labels) log_pipeline_label(pipeline.label, a->handle);
             a->ok = 1;
             pt_note_pipeline(pipeline, a->colors, a->blend, fragment != nil);
             if (a->kind == 2 && getenv("VICTORY_METAL_GPU_TIMES"))  // the mesh stage's IR cache file (harness mtl/agx/meshtool)

@@ -93,8 +93,6 @@ fn pending_fence_value(f: usize) -> u64 {
 }
 
 struct State {
-    /// The frame whose viewed textures were brought up to date.
-    refreshed: u64,
     held: Held<Arc<Segment>>,
 }
 
@@ -197,7 +195,7 @@ struct CompletionState {
     last: u64,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { refreshed: u64::MAX, held: Held::new() });
+static STATE: Mutex<State> = Mutex::new(State { held: Held::new() });
 static SUBMIT: Mutex<VecDeque<SubmitJob>> = Mutex::new(VecDeque::new());
 static SUBMIT_CV: Condvar = Condvar::new();
 static PENDING_PRESENTS: Mutex<u64> = Mutex::new(0);
@@ -591,6 +589,9 @@ fn report_by_kind() {
 
 /// CPU time in [`upload_viewed`] (ns).
 static UPLOAD_NS: AtomicU64 = AtomicU64::new(0);
+/// The last scheduled full refresh. Hold the lock until uploads have
+/// entered the submit FIFO so another title queue cannot overtake them.
+static REFRESHED: Mutex<Option<u64>> = Mutex::new(None);
 
 /// The CPU time spent bringing viewed textures up to date since the last call.
 pub(crate) fn take_upload_ns() -> u64 {
@@ -603,16 +604,9 @@ pub(crate) fn take_upload_ns() -> u64 {
 /// untried CPU-fed textures so mid-frame `sync_heaps` does not leave them
 /// blank for a frame.
 fn upload_viewed() {
+    let mut refreshed = REFRESHED.lock().unwrap_or_else(|e| e.into_inner());
     let frame = crate::frame::current();
-    let full = {
-        let mut s = state();
-        if s.refreshed == frame {
-            false
-        } else {
-            s.refreshed = frame;
-            true
-        }
-    };
+    let full = *refreshed != Some(frame);
     if !full && !super::texture::has_untried() {
         return;
     }
@@ -627,10 +621,10 @@ fn upload_viewed() {
         super::texture::refresh_untried(frame, &mut uploads)
     };
     UPLOAD_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    if uploads.is_empty() {
-        return;
+    if !uploads.is_empty() {
+        enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging });
     }
-    enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging });
+    *refreshed = Some(frame);
 }
 
 /// A queue's `Signal`: behind what the queue holds, else once what was

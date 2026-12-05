@@ -135,17 +135,10 @@ fn the_binding_contract_runs_on_metal_through_the_converter() {
     run_binding(m, BINDING, name);
 }
 
-/// The same shader built with no root signature, given one by
-/// `victory_shader::emit::root` (the Metal backend's way): the converter
-/// must read it as DXC's.
 #[cfg(victory_dxc_metal)]
-#[test]
-fn a_root_signature_of_ours_binds_as_dxcs_does() {
-    use victory_shader::emit::root::{Param, ParamKind, RootLayout, RootSampler, Visibility, with_root_signature};
-    let name = "a_root_signature_of_ours_binds_as_dxcs_does";
-    let Some(m) = bridge(name) else { return };
-    let view = |kind, register, space| Param { kind, register, space, visibility: Visibility::All };
-    let linear = victory_shader::emit::StaticSampler {
+fn binding_static_sampler() -> victory_shader::emit::root::RootSampler {
+    use victory_shader::emit::root::{RootSampler, Visibility};
+    let sampler = victory_shader::emit::StaticSampler {
         filter: 0x15,
         address: [1, 1, 1],
         mip_lod_bias: 0.0,
@@ -155,6 +148,25 @@ fn a_root_signature_of_ours_binds_as_dxcs_does() {
         min_lod: 0.0,
         max_lod: f32::MAX,
     };
+    RootSampler {
+        sampler,
+        filter: sampler.filter,
+        register: 0,
+        space: 0,
+        visibility: Visibility::All,
+    }
+}
+
+/// The same shader built with no root signature, given one by
+/// `victory_shader::emit::root` (the Metal backend's way): the converter
+/// must read it as DXC's.
+#[cfg(victory_dxc_metal)]
+#[test]
+fn a_root_signature_of_ours_binds_as_dxcs_does() {
+    use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "a_root_signature_of_ours_binds_as_dxcs_does";
+    let Some(m) = bridge(name) else { return };
+    let view = |kind, register, space| Param { kind, register, space, visibility: Visibility::All };
     let layout = RootLayout {
         params: vec![
             view(ParamKind::Constants { dwords: 16 }, 0, 0),
@@ -165,7 +177,7 @@ fn a_root_signature_of_ours_binds_as_dxcs_does() {
             view(ParamKind::Uav, 0, 2),
             view(ParamKind::Srv, 1, 2),
         ],
-        samplers: vec![RootSampler { sampler: linear, filter: 0x15, register: 0, space: 0, visibility: Visibility::All }],
+        samplers: vec![binding_static_sampler()],
         flags: RootLayout::flags_for(true),
     };
     let container = with_root_signature(BARE, &layout.serialize()).expect("container");
@@ -188,15 +200,23 @@ fn run_binding(m: &Metal, container: &[u8], name: &str) {
         Err(e) => panic!("pipeline: {e}"),
     };
     assert_eq!(pipeline.threads, [64, 1, 1]);
-    // A 4x4 texture of 1.5 everywhere: any filter gives 1.5.
+    // At the fixture's UV, nearest samples the first column (1.0), while
+    // linear interpolates a quarter of the way toward the second (2.0).
     const RGBA32_FLOAT: u64 = 125;
     let texture = m
         .texture(TextureArgs { kind: 2, format: RGBA32_FLOAT, width: 4, height: 4, usage: 1, storage: 0, ..Default::default() })
         .expect("texture");
-    let mut texels = [1.5f32; 64];
+    let mut texels = [0.0f32; 64];
+    for (i, texel) in texels.chunks_exact_mut(4).enumerate() {
+        texel.fill((1 + 4 * (i % 4)) as f32);
+    }
     m.texture_region(texture.handle, true, (4, 4), texels.as_mut_ptr().cast(), 64);
     let sampler = m
-        .sampler(SamplerArgs { min: 1, mag: 1, lod_max: u64::from(f32::MAX.to_bits()), normalized: 1, ..Default::default() })
+        .sampler(SamplerArgs {
+            lod_max: u64::from(f32::MAX.to_bits()),
+            normalized: 1,
+            ..Default::default()
+        })
         .expect("sampler");
     // Heaps and data, each its own wrap (a heap is bound from its start).
     let (heap, samplers, data) = (Memory::new(1 << 16), Memory::new(1 << 16), Memory::new(1 << 20));
@@ -210,7 +230,7 @@ fn run_binding(m: &Metal, container: &[u8], name: &str) {
     unsafe {
         let views = heap.at.cast::<Entry>();
         views.add(5).write(Entry { gpu: 0, view: texture.resource_id, metadata: 0 });
-        views.add(7).write(Entry { gpu: at(0x2000), view: 0, metadata: 256 });
+        views.add(7).write(Entry { gpu: at(0x2000), view: 0, metadata: 512 });
         samplers.at.cast::<Entry>().add(3).write(Entry { gpu: sampler.resource_id, view: 0, metadata: 0 });
     }
     let words = data.words();
@@ -221,7 +241,8 @@ fn run_binding(m: &Metal, container: &[u8], name: &str) {
         words[0x8000 / 4 + i] = 7 * i as u32;
     }
     // The top-level argument buffer, as the converter's reflection lays it
-    // out: 16 user-data dwords, then each root view's GPU address.
+    // out: 16 user-data dwords, the root view GPU addresses, then the
+    // converter's extra table for static samplers.
     let mut arguments = [0u8; 128];
     for (i, v) in [5u32, 3, 7].iter().enumerate() {
         arguments[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
@@ -229,14 +250,20 @@ fn run_binding(m: &Metal, container: &[u8], name: &str) {
     for (i, offset) in [0x5000u64, 0x6000, 0x3000, 0x8000, 0x4000, 0x7000].iter().enumerate() {
         arguments[64 + i * 8..72 + i * 8].copy_from_slice(&at(*offset).to_le_bytes());
     }
+    let static_samplers = crate::descriptor::metal::static_sampler_table(&[binding_static_sampler()])
+        .expect("static sampler table");
+    arguments[112..120].copy_from_slice(&static_samplers.to_le_bytes());
     let mut s = Stream::default();
     s.dispatch(pipeline.handle, pipeline.threads, (wh.handle, ws.handle), &arguments, [1, 1, 1]);
     let serial = m.submit(&mut s).expect("submit");
     assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
     assert_eq!(m.errors(), 0);
-    let base = 3.0f32.to_bits();
     for i in 0..64u32 {
-        assert_eq!(words[0x2000 / 4 + i as usize], base + 7 * i + 10 + 100 + 1000, "output {i}");
+        let expected = 1.0f32.to_bits() + 7 * i + 10 + 100 + 1000;
+        let output = 0x2000 / 4 + 2 * i as usize;
+        assert_eq!(words[output], expected, "heap sampler and buffer inputs, thread {i}");
+        assert_eq!(words[output + 1], 2.0f32.to_bits(), "static sampler, thread {i}");
+        assert_eq!(words[0x3000 / 4 + i as usize], expected, "root UAV, thread {i}");
     }
     assert_eq!(words[0x4000 / 4], 1, "the written-pages bitmap");
     for h in [wh.handle, ws.handle, wd.handle, texture.handle, sampler.handle, pipeline.handle] {

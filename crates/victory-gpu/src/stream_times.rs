@@ -26,6 +26,8 @@ pub(crate) fn on() -> bool {
 static REFRESH: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 /// Dirty pages of already uploaded textures that were hashed, and those whose hash had changed.
 static PAGES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Batches of texture requests, and requests in those batches.
+static BATCHES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Microseconds draws waited for pipelines, waits that used up the frame's budget, pipelines made, microseconds
 /// making them.
 static PIPELINES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -50,6 +52,12 @@ pub(crate) fn pages(hashed: u64, changed: u64) {
     PAGES[1].fetch_add(changed, Relaxed);
 }
 
+/// A nonempty group passed to the write watch by the experimental texture take.
+pub(crate) fn texture_batch(requests: usize) {
+    BATCHES[0].fetch_add(1, Relaxed);
+    BATCHES[1].fetch_add(requests as u64, Relaxed);
+}
+
 /// A draw's wait for a pipeline (`pipeline::make::wait`): `us`, and whether the frame's budget ran out.
 pub(crate) fn waited(us: u64, ran_out: bool) {
     PIPELINES[0].fetch_add(us, Relaxed);
@@ -70,6 +78,11 @@ pub(crate) fn report(frames: f64) {
     let r: [u64; 9] = std::array::from_fn(|i| if i == 4 { REFRESH[i].load(Relaxed) } else { REFRESH[i].swap(0, Relaxed) });
     let p: [u64; 4] = std::array::from_fn(|i| PIPELINES[i].swap(0, Relaxed));
     let pages: [u64; 2] = std::array::from_fn(|i| PAGES[i].swap(0, Relaxed));
+    let batches = BATCHES[0].swap(0, Relaxed);
+    let requests = BATCHES[1].swap(0, Relaxed);
+    if batches > 0 || requests > 0 {
+        tracing::info!(batches, requests, "metal: viewed texture batched takes (5 s)");
+    }
     let per = |us: u64| us as f64 / 1e3 / frames.max(1.0);
     tracing::info!(
         refreshes = r[0],

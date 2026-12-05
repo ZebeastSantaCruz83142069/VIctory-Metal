@@ -136,6 +136,30 @@ unsafe impl Send for MetalHeap {}
 unsafe impl Sync for MetalHeap {}
 
 impl MetalHeap {
+    /// Snapshot of the descriptor currently mirrored at `index`. Used in
+    /// selected pipeline diagnostics after its table has been synchronized.
+    pub(crate) fn diagnostic_entry(&self, index: u32) -> Option<(u64, u64, Entry)> {
+        if index >= self.count {
+            return None;
+        }
+        let index = index as usize;
+        let _stripe = self.slot_locks[(index >> 8) & (SLOT_LOCKS - 1)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: The index is in the live entries array. Read atomically
+        // because a slot can also be maintained by the wrap retirement path.
+        let words = unsafe { &*self.entries.add(index).cast::<[AtomicU64; 3]>() };
+        Some((
+            self.keys[index].load(Ordering::Acquire),
+            self.slot_wraps[index].load(Ordering::Acquire),
+            Entry {
+                gpu: words[0].load(Ordering::Acquire),
+                view: words[1].load(Ordering::Acquire),
+                metadata: words[2].load(Ordering::Acquire),
+            },
+        ))
+    }
+
     /// A twin of `count` slots, all null. Returned in `Arc` so its address is
     /// fixed in memory before any slot registers itself in [`USES`].
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Arc<MetalHeap>> {
@@ -987,7 +1011,7 @@ pub(crate) fn buffer_range(desc: &[u32; 10], unordered: bool, len: u64) -> (u64,
     } else {
         crate::resource::element(format).map_or(4, |(bytes, _)| bytes)
     };
-    let offset = (first * size).min(len);
+    let offset = first.saturating_mul(size).min(len);
     (offset, (elements * size).min(len - offset))
 }
 
@@ -1417,6 +1441,13 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
 /// view says. Typed views are counted: made as raw ones for now.
 fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, meta: &mut SlotMeta) -> Entry {
     let (offset, size) = desc.map_or((0, len), |d| buffer_range(d, unordered, len));
+    if size == 0 {
+        // An empty view must not resolve the byte immediately after its
+        // resource, which may already belong to another wrapped allocation.
+        let view = stand_in(desc.map_or(0, |d| d[0])).unwrap_or(0);
+        meta.null_view = view;
+        return Entry { view, ..Entry::default() };
+    }
     // Shaders may reach it at computed addresses too (`crate::metal::pages`).
     pages::name_holding(at + offset, size);
     // A typed view (a format, neither raw nor structured): a texture buffer
@@ -2451,6 +2482,29 @@ mod tests {
         // A typed SRV of RGBA32F: 16 bytes an element; clipped to the buffer.
         let typed = [2, 1, 0x1688, 0, 4, 0, 1000, 0, 0, 0];
         assert_eq!(buffer_range(&typed, false, 1024), (64, 960));
+        let overflowing = [39, 1, 0x1688, 0, 0, 1 << 30, 64, 0, 1, 0];
+        assert_eq!(buffer_range(&overflowing, false, 4096), (4096, 0));
+    }
+
+    #[test]
+    fn an_empty_buffer_view_does_not_bind_an_address() {
+        let Some(_) = crate::metal::metal() else {
+            println!("SKIPPED an_empty_buffer_view_does_not_bind_an_address: no Metal bridge");
+            return;
+        };
+        let storage = Ours::new(1 << 16).expect("storage");
+        let address = storage.at as u64;
+        crate::metal::memory::wrap(address as usize, 1 << 16);
+        let mut raw = [39, 1, 0x1688, 0, 0, 0, 1, 0, 1, 0];
+        let regular = buffer_view(address, 1 << 16, Some(&raw), false, &mut SlotMeta::default());
+        raw[6] = 0;
+        let mut meta = SlotMeta::default();
+        let empty = buffer_view(address, 1 << 16, Some(&raw), false, &mut meta);
+        crate::metal::memory::unwrap(address as usize, 0);
+        assert_ne!(regular.gpu, 0);
+        assert_eq!(regular.metadata, 4);
+        assert_eq!((empty.gpu, empty.metadata, meta.wrap_id), (0, 0, 0));
+        assert_eq!(empty.view, regular.view);
     }
 
     #[test]

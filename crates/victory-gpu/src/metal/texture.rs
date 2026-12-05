@@ -326,8 +326,17 @@ pub(crate) fn add_slot(t: &Arc<MetalTexture>) {
             t.last_used.store(f, Ordering::Relaxed);
         }
         t.live_slots.fetch_add(1, Ordering::Relaxed);
-        if !t.listed.swap(true, Ordering::Relaxed) {
-            VIEWED.write().unwrap_or_else(|e| e.into_inner()).push(t.clone());
+        // Publish the new live slot to a concurrent refresh that unlists
+        // this texture while deciding whether to detach its tracker.
+        if t.listed.compare_exchange(true, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            let mut viewed = VIEWED.write().unwrap_or_else(|e| e.into_inner());
+            if !t.listed.load(Ordering::Relaxed) {
+                viewed.push(t.clone());
+                // A second heap slot can skip this lock once the texture is
+                // visible to a full refresh. Publishing first lets that slot's
+                // submission miss the texture in both upload lists.
+                t.listed.store(true, Ordering::Release);
+            }
         }
         if !t.tried.load(Ordering::Relaxed) && !t.gpu_written.load(Ordering::Relaxed) {
             UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).push(t.clone());
@@ -440,6 +449,81 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     }
 }
 
+/// Take a consecutive prefix of already attached, previously uploaded textures.
+/// No texture state changes until at least two trackers are pinned. A scalar
+/// take can therefore handle the first remaining texture after any fallback.
+fn take_viewed_batch(todo: &[Arc<MetalTexture>], frame: u64, work: &mut Vec<DirtyWork>) -> usize {
+    use crate::watch::{PAGE, Tracked};
+
+    // Bound both the number of pinned trackers and the maximum pages in a
+    // single global guard hold, including unaligned ends and overlapping views.
+    const MAX_TEXTURES: usize = 16;
+    const MAX_PAGES: usize = 256;
+    let mut locked = Vec::new();
+    let mut pages = 0;
+    for t in todo.iter().take(MAX_TEXTURES) {
+        if t.target || t.gpu_written.load(Ordering::Relaxed) || !t.tried.load(Ordering::Acquire)
+            || t.tracked_state.load(Ordering::Acquire) != 1
+        {
+            break;
+        }
+        let Some(layout) = &t.layout else { break };
+        let Some(end) = t.memory.checked_add(layout.size as usize) else { break };
+        if end == t.memory || layout.mips.is_empty() || t.mips == 0 || t.depth_or_layers == 0 {
+            break;
+        }
+        pages += end.div_ceil(PAGE) - t.memory / PAGE;
+        if pages > MAX_PAGES {
+            break;
+        }
+        // Never block for a second texture mutex. In particular, the same
+        // tracker cannot enter twice. Attachment cannot change during the take.
+        let Ok(guard) = t.tracked.try_lock() else { break };
+        if guard.is_none() {
+            break;
+        }
+        locked.push((guard, end));
+    }
+    if locked.len() < 2 {
+        return 0;
+    }
+
+    let mut selected = Vec::with_capacity(locked.len());
+    let mut requests = Vec::with_capacity(locked.len());
+    for (i, (guard, end)) in locked.iter().enumerate() {
+        let t = &todo[i];
+        if t.gpu_written.load(Ordering::Relaxed) || t.checked.swap(frame, Ordering::Relaxed) == frame {
+            continue;
+        }
+        let mip_needed = t.needs_mip_upload.swap(false, Ordering::AcqRel);
+        let tracker = guard.as_ref().expect("pinned texture tracker");
+        if mip_needed || !tracker.clean() {
+            selected.push((i, mip_needed));
+            requests.push((tracker, t.memory, *end));
+        }
+    }
+
+    // Each result is clipped to its own texture and remains in request order.
+    // take_many guards known aliases and keeps unguardable or busy pages dirty.
+    if crate::stream_times::on() && !requests.is_empty() {
+        crate::stream_times::texture_batch(requests.len());
+    }
+    for ((i, mip_needed), (copy, zero)) in selected.into_iter().zip(Tracked::take_many(&requests)) {
+        let tex = &todo[i];
+        if copy.is_empty() && zero.is_empty() && !mip_needed {
+            continue;
+        }
+        if tex.claim_upload(mip_needed, || {
+            let tracker = locked[i].0.as_ref().expect("pinned texture tracker");
+            tracker.retry(&copy);
+            tracker.retry(&zero);
+        }) {
+            work.push(DirtyWork { tex: tex.clone(), tracked: true, tried: true, copy, zero, sum: 0 });
+        }
+    }
+    locked.len()
+}
+
 pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     if HAS_UNTRIED.swap(false, Ordering::AcqRel) {
         UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -462,12 +546,11 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
                 || viewed[i].gpu_written.load(Ordering::Relaxed);
             if dead {
                 let t = viewed.swap_remove(i);
-                t.listed.store(false, Ordering::Release);
-                // Re-check in case `add_slot` raced before `listed` cleared.
+                t.listed.swap(false, Ordering::AcqRel);
+                // Acquire live slots added before we cleared `listed`.
                 if t.live_slots.load(Ordering::Acquire) > 0 && !t.gpu_written.load(Ordering::Relaxed) {
-                    if !t.listed.swap(true, Ordering::AcqRel) {
-                        viewed.push(t);
-                    }
+                    t.listed.store(true, Ordering::Release);
+                    viewed.push(t);
                 } else if t.tracked_state.load(Ordering::Relaxed) == 1 {
                     detach.push(t);
                 }
@@ -511,9 +594,28 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     // Phase 1 (single-threaded): attach trackers and take dirty pages without
     // spawning a multi-thread convoy on `watch::PROTECT_SYSCALL`.
     let mut work: Vec<DirtyWork> = Vec::with_capacity(todo.len());
-    for t in todo {
-        if let Some(dw) = t.take_dirty(frame) {
-            work.push(dw);
+    static BATCH_TAKES: OnceLock<bool> = OnceLock::new();
+    if *BATCH_TAKES.get_or_init(|| crate::switch::on("VICTORY_METAL_TEXTURE_BATCH_TAKE"))
+        && crate::watch::take_many_allowed() && !crate::nmt_copies::counting()
+    {
+        let mut remaining = todo.as_slice();
+        while let Some((first, rest)) = remaining.split_first() {
+            let consumed = take_viewed_batch(remaining, frame, &mut work);
+            if consumed == 0 {
+                if let Some(dw) = first.take_dirty(frame) {
+                    work.push(dw);
+                }
+                remaining = rest;
+            } else {
+                remaining = &remaining[consumed..];
+            }
+        }
+        drop(todo);
+    } else {
+        for t in todo {
+            if let Some(dw) = t.take_dirty(frame) {
+                work.push(dw);
+            }
         }
     }
     let taken = scanned.map(|(t0, t1, listed)| {
@@ -1137,9 +1239,14 @@ fn retry_texture_staging() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_RETRY_TEXTURE_STAGING"))
 }
 
+fn zero_unmapped() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_ZERO_UNMAPPED"))
+}
+
 fn full_texture_check() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_FULL_TEXTURE_CHECK"))
+    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_FULL_TEXTURE_CHECK") || zero_unmapped())
 }
 
 /// A checksum of `len` bytes at `at`: a word every 256 bytes of a kernel
@@ -1493,10 +1600,7 @@ impl MetalTexture {
             }
             (Vec::new(), Vec::new(), sum)
         };
-        if self.uploading.swap(true, Ordering::Acquire) {
-            if mip_needed {
-                self.needs_mip_upload.store(true, Ordering::Release);
-            }
+        if !self.claim_upload(mip_needed, || {
             if is_tracked {
                 let g = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(t) = g.as_ref() {
@@ -1504,9 +1608,23 @@ impl MetalTexture {
                     t.retry(&zero);
                 }
             }
+        }) {
             return None;
         }
         Some((is_tracked, tried, copy, zero, sum))
+    }
+
+    /// A concurrent upload owns the image. Return this take to its tracker
+    /// and keep any newly exposed mips pending for the next refresh.
+    fn claim_upload(&self, mip_needed: bool, retry: impl FnOnce()) -> bool {
+        if self.uploading.swap(true, Ordering::Acquire) {
+            if mip_needed {
+                self.needs_mip_upload.store(true, Ordering::Release);
+            }
+            retry();
+            return false;
+        }
+        true
     }
 
     fn detile_dirty(&self, dw: &DirtyWork, cmds: &mut Vec<UploadCmd>, batch: &mut StagingBatch) {
@@ -1556,6 +1674,7 @@ impl MetalTexture {
         let mut changed_pages: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut plan: Vec<(usize, Band)> = Vec::new();
         let mut first_upload_subs: Vec<usize> = Vec::new();
+        let initialize_zeros = zero_unmapped();
         if is_tracked {
             for &(f, e) in copy {
                 for p in f / page..e.div_ceil(page) {
@@ -1567,7 +1686,7 @@ impl MetalTexture {
                     st.unmapped.insert(p);
                 }
             }
-            if !tried && copy.is_empty() {
+            if !initialize_zeros && !tried && copy.is_empty() {
                 st.hashes.fill(1);
                 st.page_hashes.fill(1);
                 self.tried.store(true, Ordering::Relaxed);
@@ -1652,7 +1771,7 @@ impl MetalTexture {
                 let (a, b) = span(sub);
                 let unmapped_all = all_pages_unmapped(&st.unmapped, memory + a, memory + b);
                 if !tried || st.hashes[sub] == 0 {
-                    if unmapped_all {
+                    if !initialize_zeros && unmapped_all {
                         st.hashes[sub] = 1;
                         let p0 = (memory + a) / page;
                         let p1 = (memory + b).div_ceil(page);
@@ -1765,7 +1884,7 @@ impl MetalTexture {
                 }
             }
             if !unavailable.is_empty() {
-                plan.retain(|&(sub, _)| !unavailable.contains(&span(sub)));
+                plan.retain(|&(sub, _)| (initialize_zeros && st.hashes[sub] == 0) || !unavailable.contains(&span(sub)));
             }
             let element = layout.desc.element_bytes;
             let block_h = if format::compressed(self.format) { 4u32 } else { 1u32 };
@@ -1829,12 +1948,18 @@ impl MetalTexture {
                     }
                 }
                 let (a, b) = span(sub);
-                let hash = hash_bytes(&tiled[a..b]);
+                let hash = if unavailable.contains(&(a, b)) {
+                    // Only first uploads can reach this path for unavailable spans.
+                    // Leave overlapping, readable spans intact in the tiled buffer.
+                    1
+                } else {
+                    hash_bytes(&tiled[a..b])
+                };
                 if tried && st.hashes[sub] != 2 && st.hashes[sub] == hash {
                     continue;
                 }
-                if !tried && hash == 1 {
-                    // Fresh Metal private textures already contain zeros.
+                if !initialize_zeros && !tried && hash == 1 {
+                    // The legacy path assumes fresh textures contain zeros.
                     st.hashes[sub] = 1;
                     continue;
                 }
@@ -1853,7 +1978,12 @@ impl MetalTexture {
                 };
                 // SAFETY: `batch.alloc(sub_bytes)` returned a unique slice of at least `sub_bytes`.
                 let linear = unsafe { std::slice::from_raw_parts_mut(ptr, sub_bytes) };
-                let detile_res = if depth == 1 && sub_bytes >= (512 << 10) && info.height >= 128 && row > 0 {
+                let detile_res = if initialize_zeros && hash == 1 {
+                    // A heap allocation can retain the previous texture's
+                    // bytes. Write the zero-filled source explicitly.
+                    linear.fill(0);
+                    Ok(())
+                } else if depth == 1 && sub_bytes >= (512 << 10) && info.height >= 128 && row > 0 {
                     // Split large 2D frames (e.g. 1920x1088 video textures) across rayon workers.
                     let band_rows = (info.height.div_ceil(4) + 1) & !1;
                     let chunk_bytes = band_rows as usize * row as usize;
@@ -1984,6 +2114,65 @@ impl MetalTexture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_texture_data_replaces_old_gpu_bytes_and_refreshes_when_mapped() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED missing texture data: no Metal bridge");
+            return;
+        };
+        const ROW: u64 = 256;
+        const BYTES: usize = ROW as usize * 64;
+        let res = crate::resource::test_texture(64, 64, 28, 0);
+        let (_, desc) = crate::resource::texture_memory(res).unwrap();
+        let size = crate::resource::texture_layout(&desc).unwrap().planes[0].layout.size as usize;
+        let poison = m.new_buffer(BYTES).unwrap();
+        // SAFETY: this shared buffer has BYTES bytes.
+        unsafe { std::ptr::write_bytes(poison.cpu as *mut u8, 0x5b, BYTES) };
+        let result = m.new_buffer(2 * BYTES).unwrap();
+        for tracked in [false, true] {
+            // SAFETY: fresh process-local reservation, committed later in the test.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_READWRITE) };
+            assert!(!at.is_null());
+            let memory = at as usize;
+            let tex = make(memory, &desc, 0).unwrap();
+            let mut stream = Stream::default();
+            stream.upload(poison.handle, 0, ROW, BYTES as u64, tex.handle, 0, 0, [0; 3], [64, 64, 1]);
+            let missing = [(memory, memory + size)];
+            let upload = |stream: &mut Stream, tried, copy: &[(usize, usize)], zero: &[(usize, usize)], offset| {
+                let mut cmds = Vec::new();
+                let mut staging = StagingBatch::default();
+                tex.detile_dirty_inner(tracked, tried, copy, zero, 1, &mut cmds, &mut staging);
+                for c in cmds {
+                    stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+                }
+                stream.download(tex.handle, 0, 0, [0; 3], [64, 64, 1], result.handle, offset, ROW, BYTES as u64);
+                staging.finish()
+            };
+            let first = upload(&mut stream, false, &[], if tracked { &missing } else { &[] }, 0);
+            // SAFETY: commit and fill the same reservation with valid texture bytes.
+            unsafe {
+                assert_eq!(VirtualAlloc(at, size, MEM_COMMIT, PAGE_READWRITE), at);
+                std::ptr::write_bytes(at.cast::<u8>(), 0x6d, size);
+            }
+            let mapped = upload(&mut stream, true, &missing, &[], BYTES as u64);
+            let errors = m.errors();
+            let serial = m.submit(&mut stream).unwrap();
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            assert_eq!(m.errors(), errors);
+            // SAFETY: the completed blits wrote two BYTES-sized slices.
+            let read = unsafe { std::slice::from_raw_parts(result.cpu as *const u8, 2 * BYTES) };
+            let initial = if zero_unmapped() { 0 } else { 0x5b };
+            assert!(read[..BYTES].iter().all(|&b| b == initial), "first upload, tracked={tracked}");
+            assert!(read[BYTES..].iter().all(|&b| b == 0x6d), "later upload, tracked={tracked}");
+            drop((first, mapped, tex));
+            // SAFETY: release this test's private reservation after the GPU work.
+            assert_ne!(unsafe { VirtualFree(at, 0, MEM_RELEASE) }, 0);
+        }
+        m.release(poison.handle);
+        m.release(result.handle);
+    }
 
     #[test]
     fn the_sampled_checksum_sees_a_changed_sample_and_is_never_zero() {
@@ -2176,7 +2365,7 @@ mod tests {
     #[test]
     fn untracked_streamed_mips_refresh_while_finer_pages_are_unavailable() {
         use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
         let Some(m) = super::super::metal() else {
             println!("SKIPPED streamed mip readback: no Metal bridge");
@@ -2205,10 +2394,19 @@ mod tests {
         tex.tracked_state.store(2, Ordering::Release);
         tex.min_viewed_mip.store(1, Ordering::Release);
         let out = m.new_buffer(COARSE + FINE).expect("readback");
+        let previous_contents = 0x57;
+        // SAFETY: this shared buffer holds both mips. Seed the GPU allocation
+        // before its first refresh so its initial heap contents are irrelevant.
+        unsafe { std::ptr::write_bytes(out.cpu as *mut u8, previous_contents, COARSE + FINE) };
         let read = |frame: u64| {
             let mut stream = Stream::default();
+            if frame == 1 {
+                stream.upload(out.handle, 0, 512, COARSE as u64, tex.handle, 1, 0, [0; 3], [128, 128, 1]);
+                stream.upload(out.handle, COARSE as u64, 1024, FINE as u64, tex.handle, 0, 0, [0; 3], [256, 256, 1]);
+            }
+            let initial_commands = stream.commands();
             let staging = tex.refresh(frame, &mut stream);
-            let upload = !stream.is_empty();
+            let upload = stream.commands() > initial_commands;
             stream.download(tex.handle, 1, 0, [0; 3], [128, 128, 1], out.handle, 0, 512, COARSE as u64);
             stream.download(tex.handle, 0, 0, [0; 3], [256, 256, 1], out.handle, COARSE as u64, 1024, FINE as u64);
             let serial = m.submit(&mut stream).expect("submit");
@@ -2221,24 +2419,31 @@ mod tests {
         let errors = m.errors();
         let (uploaded, picture) = read(1);
         assert_eq!(uploaded, full_texture_check());
-        let first = if full_texture_check() { 0x3b } else { 0 };
+        let first = if full_texture_check() { 0x3b } else { previous_contents };
         assert!(picture[..COARSE].iter().all(|&v| v == first));
-        assert!(picture[COARSE..].iter().all(|&v| v == 0));
+        assert!(picture[COARSE..].iter().all(|&v| v == previous_contents));
         // Expose mip zero before its final page is available. The kernel may
-        // return a prefix. It must never be interpreted as the whole mip.
+        // return a prefix. The first upload must never contain that prefix.
         tex.min_viewed_mip.store(0, Ordering::Release);
         tex.needs_mip_upload.store(true, Ordering::Release);
         commit(COARSE, FINE / 2, 0x78);
         let (changed, partial) = read(2);
-        assert!(!changed);
-        assert!(partial == picture);
+        assert_eq!(changed, zero_unmapped());
+        assert_eq!(partial[..COARSE], picture[..COARSE]);
+        let missing = if zero_unmapped() { 0 } else { previous_contents };
+        assert!(partial[COARSE..].iter().all(|&v| v == missing));
         commit(COARSE + FINE / 2, FINE / 2, 0x82);
         let (changed, picture) = read(3);
         assert!(changed);
         assert!(picture[..COARSE].iter().all(|&v| v == 0x3b));
         assert!(picture[COARSE..COARSE + FINE / 2].iter().all(|&v| v == 0x78));
         assert!(picture[COARSE + FINE / 2..].iter().all(|&v| v == 0x82));
-        assert!(read(4) == (false, picture));
+        let (changed, stable) = read(4);
+        assert!(!changed && stable == picture);
+        // SAFETY: this page-aligned range is inside the test's reservation.
+        assert_ne!(unsafe { VirtualFree(at.wrapping_byte_add(COARSE), FINE / 2, MEM_DECOMMIT) }, 0);
+        let (changed, partially_unmapped) = read(5);
+        assert!(!changed && partially_unmapped == picture);
         assert_eq!(m.errors(), errors);
         m.release(out.handle);
         drop(tex);
@@ -2298,6 +2503,59 @@ mod tests {
         assert_eq!(repeated, second);
         assert_eq!(m.errors(), err);
         m.release(out.handle);
+    }
+
+    #[test]
+    fn viewed_batch_preserves_overlaps_and_retries_a_busy_texture() {
+        let name = "viewed_batch_preserves_overlaps_and_retries_a_busy_texture";
+        if super::super::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        let res = crate::resource::test_texture(64, 64, 28, 0);
+        let (_, desc) = crate::resource::texture_memory(res).expect("test texture");
+        let len = crate::resource::texture_layout(&desc).unwrap().planes[0].layout.size as usize;
+        assert!(len > 256);
+        let pool = crate::watch::tests::pool((len + 256).div_ceil(crate::watch::PAGE));
+        let textures = [pool, pool + 256].map(|addr| {
+            let t = Arc::new(make(addr, &desc, 0).expect("Metal test texture"));
+            assert!(t.ensure_tracked());
+            t.tried.store(true, Ordering::Relaxed);
+            t
+        });
+
+        let mut work = Vec::new();
+        let busy_tracker = textures[1].tracked.lock().unwrap();
+        assert_eq!(take_viewed_batch(&textures, 1, &mut work), 0);
+        assert_eq!(textures[0].checked.load(Ordering::Relaxed), u64::MAX);
+        drop(busy_tracker);
+        assert_eq!(take_viewed_batch(&textures, 1, &mut work), 2);
+        assert_eq!(work.len(), 2);
+        for (dw, t) in work.drain(..).zip(&textures) {
+            assert!(Arc::ptr_eq(&dw.tex, t));
+            assert_eq!(dw.copy, [(t.memory, t.memory + len)]);
+            assert!(dw.zero.is_empty());
+        }
+        // Both trackers saw the first take. A subsequent write to their
+        // shared physical page must reach both, even if one is still busy.
+        textures[0].uploading.store(false, Ordering::Release);
+        textures[1].needs_mip_upload.store(true, Ordering::Release);
+        // SAFETY: the byte lies in both texture ranges in our write-watched pool.
+        unsafe { ((pool + 256) as *mut u8).write_volatile(7) };
+        assert_eq!(take_viewed_batch(&textures, 2, &mut work), 2);
+        assert_eq!(work.len(), 1);
+        assert!(Arc::ptr_eq(&work[0].tex, &textures[0]));
+        work.clear();
+        assert!(textures[1].needs_mip_upload.load(Ordering::Acquire));
+        textures[1].uploading.store(false, Ordering::Release);
+        assert_eq!(take_viewed_batch(&textures, 3, &mut work), 2);
+        assert_eq!(work.len(), 1);
+        assert!(Arc::ptr_eq(&work[0].tex, &textures[1]));
+        assert_eq!(work[0].copy, [(pool + 256, (pool + crate::watch::PAGE).min(pool + 256 + len))]);
+        assert!(!textures[1].needs_mip_upload.load(Ordering::Acquire));
+        drop(work);
+        drop(textures);
+        crate::watch::tests::free(pool);
     }
 
     #[test]

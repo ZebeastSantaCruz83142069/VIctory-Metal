@@ -354,6 +354,19 @@ fn root_view_note(hash: &str, why: usize, address: u64, len: u64, left: u64) {
     }
 }
 
+/// Sample the view-table arguments of one translated shader. Enable with
+/// `VICTORY_METAL_TRACE_TABLE=<shader hash>`. Record the first few bindings
+/// and logarithmically fewer after that.
+fn trace_table(hash: &str) -> Option<u64> {
+    static HASH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    if HASH.get_or_init(|| std::env::var("VICTORY_METAL_TRACE_TABLE").ok()).as_deref() != Some(hash) {
+        return None;
+    }
+    let n = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    (n <= 16 || n.is_power_of_two()).then_some(n)
+}
+
 /// Runs `f` with list `this`'s recording for state-only methods (never calls
 /// `memory::translate`, so skips `collecting_into` and timing overhead).
 #[inline]
@@ -895,6 +908,8 @@ impl Recording {
         let mut dirty_stack = [(0u32, 0u64); 32];
         let mut dirty_len = 0usize;
         let mut dirty_heap: Vec<(u32, u64)> = Vec::new();
+        let trace = trace_table(&shader.hash);
+        let mut bindings = Vec::new();
         for u in translated.used.iter().filter(|u| u.root == RootType::Table) {
             let resolved = match last_slot {
                 Some((s, handle, start, end, step, twin)) if s == u.slot => Some((handle, start, end, step, twin)),
@@ -914,10 +929,12 @@ impl Recording {
                     found
                 }
             };
+            let mut binding = None;
             if let Some((handle, start, end, step, twin)) = resolved {
                 let at = handle + u64::from(u.table_offset_dwords) * 4;
                 if at >= start && at < end {
                     let index = ((at - start) / step) as u32;
+                    binding = Some((twin, index));
                     if twin.needs_mirror(index, at) {
                         if dirty_twin.is_some_and(|dt| !std::ptr::eq(dt, twin)) {
                             let prev = dirty_twin.unwrap();
@@ -965,6 +982,9 @@ impl Recording {
                     }
                 }
             }
+            if trace.is_some() {
+                bindings.push((u, binding));
+            }
         }
         if let Some(twin) = dirty_twin {
             if !dirty_heap.is_empty() {
@@ -987,6 +1007,20 @@ impl Recording {
                         self.note_texback(res);
                     }
                 }
+            }
+        }
+        if let Some(call) = trace {
+            let frame = crate::queue::presented();
+            for (u, binding) in bindings {
+                let info = binding.and_then(|(heap, index)| {
+                    heap.diagnostic_entry(index).map(|(key, wrap, entry)| (index, key, wrap, entry))
+                });
+                tracing::info!(
+                    hash = %shader.hash, frame, call, root_slot = u.slot,
+                    register = u.lower_bound, kind = ?u.kind, stride = u.stride,
+                    offset_dwords = u.table_offset_dwords, binding = ?info,
+                    "metal: traced descriptor table binding"
+                );
             }
         }
         true

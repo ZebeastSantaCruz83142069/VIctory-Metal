@@ -45,6 +45,13 @@ timestamps; `=2` gives each dispatch an encoder of its own and sums GPU time per
 | Render | 34-36 | 160 passes; 1024x576 passes 17-20 ms |
 | Gaps between encoders | about 20-25 | every encoder waits for the one before on one fence |
 
+`VICTORY_METAL_LABELS=1` logs each pipeline label and handle. With `VICTORY_METAL_PIPE_NAMES=1`, the handle identifies
+the title shader hashes. The same translated shaders and converter settings keep the same label across runs. Enable
+`MTL_SHADER_VALIDATION=1` and `MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1` to include those labels in validation reports.
+Set `MTL_SHADER_VALIDATION_DEFAULT_STATE=none` and `MTL_SHADER_VALIDATION_ENABLE_PIPELINES` to a reported label to
+instrument that pipeline on the next run.
+[Metal Shader Validation](https://developer.apple.com/documentation/xcode/validating-your-apps-metal-shader-usage)
+
 Per compute pipeline, two dispatches in a row almost never have a title barrier between them
 (ComputeImposterTransform 599 such pairs a frame, CS_ZeroOperation 521, the skinning 398, VecMatMulAligned 214, all
 without one). D3D12 lets those overlap; the serial compute encoders (the default) ran them one after another.

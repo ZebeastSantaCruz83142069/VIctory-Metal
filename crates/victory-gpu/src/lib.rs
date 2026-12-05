@@ -119,6 +119,7 @@ mod native_format_reads;
 // over it; plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod native_write_dests;
+#[cfg(windows)]
 pub(crate) mod metal;
 pub mod object;
 pub mod pipeline;
