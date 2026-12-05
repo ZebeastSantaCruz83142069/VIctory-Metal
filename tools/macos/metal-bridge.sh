@@ -4947,6 +4947,23 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
     return t;
 }
 
+// VICTORY_METAL_STANDALONE_TEXTURES=1|2|3: textures the title feeds from its memory (1), render targets and
+// shader-written textures (2), or both (3) get an allocation of their own instead of a slot in a texture heap. A heap
+// slot keeps every byte of the texture that held it before (M1 Max readback, 5 Dec: 262144 of 262144 prior bytes),
+// so a part that no upload or title write covers shows another texture; an allocation of its own starts as zeros.
+static int standalone_texture(MTLTextureUsage usage)
+{
+    static dispatch_once_t once;
+    static int mode;
+    dispatch_once(&once, ^{
+        const char *e = getenv("VICTORY_METAL_STANDALONE_TEXTURES");
+        mode = e ? atoi(e) & 3 : 0;
+        if (mode) fprintf(stderr, "victory_metal: standalone texture allocations (mode %d)\n", mode);
+    });
+    const int target = (usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0;
+    return (mode & (target ? 2 : 1)) != 0;
+}
+
 // 9: a texture, made resident. `usage` and `storage` are MTLTextureUsage and
 // MTLStorageMode values; `resource_id` is its gpuResourceID for heap entries.
 struct texture_args { u64 type, format, width, height, depth, layers, levels, samples, usage, storage, ok, handle, resource_id; };
@@ -4970,7 +4987,7 @@ static NTSTATUS make_texture(void *p)
         d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
         id<MTLTexture> t = nil;
         int pooled = 0;
-        if (a->storage == MTLStorageModePrivate) {
+        if (a->storage == MTLStorageModePrivate && !standalone_texture(d.usage)) {
             t = alloc_private_texture(d);
             pooled = (t != nil);
         }

@@ -152,6 +152,10 @@ struct RefreshState {
     /// 1: all zeros / unmapped, >= 4: non-zero `hash_bytes`).
     page_hashes: Vec<u64>,
     unmapped: BTreeSet<usize>,
+    /// `VICTORY_METAL_COPY_SUBS`: subresources a copy wrote on the GPU since
+    /// the title last wrote their memory. `hashes` holds their memory as it
+    /// was at the copy: they are uploaded again only once that changes.
+    gpu_subs: BTreeSet<usize>,
 }
 
 // SAFETY: the texture's memory address is only read; the handles are
@@ -531,7 +535,8 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     // `VICTORY_METAL_STREAM_TIMES=1` (`crate::stream_times`): scan, take, detile.
     let timed = crate::stream_times::on().then(std::time::Instant::now);
     let mut n_viewed = 0u64;
-    let (todo, to_detach): (Vec<Arc<MetalTexture>>, Vec<Arc<MetalTexture>>) = {
+    let audit = texture_audit();
+    let (todo, to_detach, audit_now): (Vec<Arc<MetalTexture>>, Vec<Arc<MetalTexture>>, Vec<Arc<MetalTexture>>) = {
         let mut viewed = VIEWED.write().unwrap_or_else(|e| e.into_inner());
         if viewed.is_empty() {
             return Vec::new();
@@ -540,6 +545,8 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         let mut out = Vec::new();
         let mut detach = Vec::new();
         let mut untracked_indices = Vec::new();
+        // `VICTORY_METAL_TEXTURE_AUDIT`: uploaded, tracked textures the watch calls clean.
+        let mut audit_indices = Vec::new();
         let mut i = 0usize;
         while i < viewed.len() {
             let dead = viewed[i].live_slots.load(Ordering::Relaxed) == 0
@@ -565,6 +572,8 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
                     let clean = bit != u32::MAX && crate::watch::clean_bit(Some(bit));
                     if !tried || !clean {
                         out.push(t.clone());
+                    } else if audit.is_some() {
+                        audit_indices.push(i);
                     }
                 }
                 _ => {
@@ -583,12 +592,33 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
                 out.push(viewed[untracked_indices[(start + k) % untracked_indices.len()]].clone());
             }
         }
-        (out, detach)
+        // Swaps above only moved later entries into the slot being looked at,
+        // so the indices taken stay valid.
+        let mut audit_now = Vec::new();
+        if let Some((budget, _)) = audit
+            && !audit_indices.is_empty()
+            && !AUDIT_BUSY.load(Ordering::Acquire)
+        {
+            let start = AUDIT_NEXT.load(Ordering::Relaxed);
+            let mut bytes = 0usize;
+            let mut k = 0usize;
+            while k < audit_indices.len() && bytes < budget {
+                let t = &viewed[audit_indices[(start + k) % audit_indices.len()]];
+                bytes += t.layout.as_ref().map_or(0, |l| l.size as usize);
+                audit_now.push(t.clone());
+                k += 1;
+            }
+            AUDIT_NEXT.store((start + k) % audit_indices.len(), Ordering::Relaxed);
+        }
+        (out, detach, audit_now)
     };
     // Drop write-watch trackers for textures no longer viewed or now GPU-written
     // outside all descriptor/VIEWED locks so dead textures leave `GUARDS`.
     for t in to_detach {
         t.detach_tracked();
+    }
+    if let Some((_, fix)) = audit {
+        audit_textures(audit_now, fix, frame);
     }
     let scanned = timed.map(|t0| (t0, std::time::Instant::now(), todo.len() as u64));
     // Phase 1 (single-threaded): attach trackers and take dirty pages without
@@ -750,6 +780,7 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
             && needed & !t.usage == 0
         {
             if desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0 {
+                note_taken_over(t, "a target or unordered resource at its memory");
                 t.gpu_written.store(true, Ordering::Relaxed);
             }
             let f = crate::frame::current();
@@ -771,6 +802,7 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
         // resource placed over others' memory.
         if needed & !t.usage == 0 {
             if desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0 {
+                note_taken_over(t, "a target or unordered resource at its memory");
                 t.gpu_written.store(true, Ordering::Relaxed);
             }
             let f = crate::frame::current();
@@ -979,11 +1011,13 @@ pub(crate) fn keep_all_mips(t: &MetalTexture) {
 
 /// Marks `t` as GPU-written when an unordered-access view is created for it.
 pub(crate) fn note_unordered(t: &MetalTexture) {
+    note_taken_over(t, "unordered-access view");
     t.gpu_written.store(true, Ordering::Relaxed);
 }
 
 /// Marks `t` as GPU-written when a render pass targets it.
 pub(crate) fn note_target(t: &MetalTexture) {
+    note_taken_over(t, "render pass target");
     t.gpu_written.store(true, Ordering::Relaxed);
 }
 
@@ -1239,6 +1273,14 @@ fn retry_texture_staging() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_RETRY_TEXTURE_STAGING"))
 }
 
+/// `VICTORY_METAL_COPY_SUBS=1` (off by default): a copy into a texture fed
+/// from title memory takes only the subresource it writes from the title
+/// ([`MetalTexture::gpu_wrote_sub`]) instead of the whole texture for good.
+fn copy_subs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_COPY_SUBS"))
+}
+
 fn zero_unmapped() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_ZERO_UNMAPPED"))
@@ -1247,6 +1289,129 @@ fn zero_unmapped() -> bool {
 fn full_texture_check() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_FULL_TEXTURE_CHECK") || zero_unmapped())
+}
+
+/// `VICTORY_METAL_TEXTURE_AUDIT=<MiB>[,fix]` (off by default): each frame,
+/// up to that many MiB of viewed textures the write watch calls clean
+/// (uploaded, nothing written since) are read back from title memory on a
+/// worker and compared, page by page, with the hashes of what was uploaded.
+/// A page that differs changed where the watch did not see it (the GPU
+/// writing title memory through a buffer view, a mapping change it missed):
+/// reported (the first 300, then counts every 300 frames), and with `fix`
+/// handed back to the texture's tracker, so the next refresh uploads it.
+/// It also reports textures fed from title memory that the GPU takes over
+/// (`gpu_written`): from then on nothing the title writes there is uploaded.
+fn texture_audit() -> Option<(usize, bool)> {
+    static SET: OnceLock<Option<(usize, bool)>> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let v = std::env::var("VICTORY_METAL_TEXTURE_AUDIT").ok()?;
+        let mut parts = v.split(',').map(str::trim);
+        let mib: usize = parts.next()?.parse().ok().filter(|&m: &usize| m > 0)?;
+        let fix = parts.any(|p| p == "fix");
+        tracing::info!(mib, fix, "VICTORY_METAL_TEXTURE_AUDIT: clean viewed textures compared with title memory, this many MiB a frame");
+        Some((mib << 20, fix))
+    })
+}
+
+/// Where the next audit starts among the clean viewed textures, whether one
+/// is still running on its worker, and its counts: textures and bytes read,
+/// textures and pages found stale, reports made.
+static AUDIT_NEXT: AtomicUsize = AtomicUsize::new(0);
+static AUDIT_BUSY: AtomicBool = AtomicBool::new(false);
+static AUDIT_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Compares `textures` with title memory on a worker (one audit at a time).
+fn audit_textures(textures: Vec<Arc<MetalTexture>>, fix: bool, frame: u64) {
+    if frame.is_multiple_of(300) {
+        let c = |i: usize| AUDIT_COUNTS[i].load(Ordering::Relaxed);
+        tracing::info!(
+            frame,
+            textures = c(0),
+            mib = c(1) >> 20,
+            stale_textures = c(2),
+            stale_pages = c(3),
+            taken_over = TAKEN_OVER.load(Ordering::Relaxed),
+            "metal: texture audit so far"
+        );
+    }
+    if textures.is_empty() || AUDIT_BUSY.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    rayon::spawn(move || {
+        let mut scratch = Vec::new();
+        for t in &textures {
+            if t.target || t.gpu_written.load(Ordering::Relaxed) {
+                continue;
+            }
+            let Some((stale, compared, bytes)) = t.stale_pages(&mut scratch) else {
+                continue;
+            };
+            AUDIT_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+            AUDIT_COUNTS[1].fetch_add(bytes as u64, Ordering::Relaxed);
+            if stale.is_empty() {
+                continue;
+            }
+            // A write since the scan is the watch's to report: the next
+            // refresh takes it anyway.
+            let guard = t.tracked.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(tracker) = guard.as_ref().filter(|tr| tr.clean()) else {
+                continue;
+            };
+            if fix {
+                tracker.retry(&stale);
+            }
+            drop(guard);
+            let pages: usize = stale.iter().map(|&(a, b)| (b - a).div_ceil(crate::watch::PAGE)).sum();
+            AUDIT_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+            AUDIT_COUNTS[3].fetch_add(pages as u64, Ordering::Relaxed);
+            if AUDIT_COUNTS[4].fetch_add(1, Ordering::Relaxed) < 300 {
+                tracing::info!(
+                    memory = format_args!("{:#x}", t.memory),
+                    first = format_args!("{:#x}", stale[0].0),
+                    format = t.format,
+                    console_format = t.console_format,
+                    width = t.width,
+                    height = t.height,
+                    layers = t.depth_or_layers,
+                    mips = t.mips,
+                    stale_pages = pages,
+                    runs = stale.len(),
+                    compared,
+                    idle_frames = frame.saturating_sub(t.last_used.load(Ordering::Relaxed)),
+                    fix,
+                    "metal: texture memory changed where the write watch did not see it"
+                );
+            }
+        }
+        AUDIT_BUSY.store(false, Ordering::Release);
+    });
+}
+
+/// Textures fed from title memory the GPU took over (`gpu_written`).
+static TAKEN_OVER: AtomicU64 = AtomicU64::new(0);
+
+/// Reports (with `VICTORY_METAL_TEXTURE_AUDIT`) a texture uploaded from
+/// title memory that the GPU now writes (`why`): nothing the title writes
+/// into that memory is uploaded from here on.
+fn note_taken_over(t: &MetalTexture, why: &'static str) {
+    if texture_audit().is_none() || t.target || !t.tried.load(Ordering::Relaxed) || t.gpu_written.load(Ordering::Relaxed) {
+        return;
+    }
+    let n = TAKEN_OVER.fetch_add(1, Ordering::Relaxed);
+    if n < 200 || n.is_power_of_two() {
+        tracing::info!(
+            n,
+            why,
+            memory = format_args!("{:#x}", t.memory),
+            format = t.format,
+            width = t.width,
+            height = t.height,
+            layers = t.depth_or_layers,
+            mips = t.mips,
+            live_slots = t.live_slots.load(Ordering::Relaxed),
+            "metal: a texture fed from title memory is now written by the GPU"
+        );
+    }
 }
 
 /// A checksum of `len` bytes at `at`: a word every 256 bytes of a kernel
@@ -1510,9 +1675,136 @@ impl MetalTexture {
         drop(old);
     }
 
+    /// `VICTORY_METAL_TEXTURE_AUDIT`: the pages of its memory (as byte runs)
+    /// whose bytes now differ from the hashes its uploads recorded, how many
+    /// pages were compared and how many bytes were read; `None` while an
+    /// upload runs or before any page hash was recorded. Pages with no hash
+    /// (shared with a failed or partial upload) and pages known unmapped are
+    /// left out.
+    fn stale_pages(&self, scratch: &mut Vec<u8>) -> Option<(Vec<(usize, usize)>, usize, usize)> {
+        let layout = self.layout.as_ref()?;
+        let (memory, len) = (self.memory, layout.size as usize);
+        if len == 0 || self.uploading.load(Ordering::Acquire) {
+            return None;
+        }
+        let (expected, unmapped) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.page_hashes.iter().all(|&h| h == 0) {
+                return None;
+            }
+            (st.page_hashes.clone(), st.unmapped.clone())
+        };
+        let page = crate::watch::PAGE;
+        let first_page = memory / page;
+        if scratch.len() < len {
+            scratch.resize(len, 0);
+        }
+        // One kernel read for the whole texture; page by page if a page of
+        // it is not readable.
+        let whole = crate::host::read_into(memory as *const u8, &mut scratch[..len]);
+        let mut stale: Vec<(usize, usize)> = Vec::new();
+        let mut compared = 0;
+        for (pi, &hash) in expected.iter().enumerate() {
+            let p = first_page + pi;
+            if hash == 0 || unmapped.contains(&p) {
+                continue;
+            }
+            let (lo, hi) = ((p * page).max(memory) - memory, ((p + 1) * page).min(memory + len) - memory);
+            if lo >= hi || (!whole && !crate::host::read_into((memory + lo) as *const u8, &mut scratch[lo..hi])) {
+                continue;
+            }
+            compared += 1;
+            if hash_bytes(&scratch[lo..hi]) != hash {
+                match stale.last_mut() {
+                    Some((_, end)) if *end == memory + lo => *end = memory + hi,
+                    _ => stale.push((memory + lo, memory + hi)),
+                }
+            }
+        }
+        Some((stale, compared, len))
+    }
+
+    /// A copy wrote subresource (`level`, `slice`) of it on the GPU (`level`
+    /// as the Metal texture counts, past any left-out levels). With
+    /// `VICTORY_METAL_COPY_SUBS=1` a texture fed from title memory stays fed:
+    /// only that subresource becomes the GPU's, and its memory as it is now
+    /// counts as uploaded, so the title writing it later is uploaded again
+    /// (memory reused for another texture of the same shape) and every other
+    /// subresource keeps following title memory (finer levels streamed in
+    /// after the coarser ones were copied). Otherwise, and for textures
+    /// that are not fed, as [`MetalTexture::gpu_wrote`].
+    pub(crate) fn gpu_wrote_sub(&self, level: u32, slice: u32) {
+        if !copy_subs() || self.target || self.gpu_written.load(Ordering::Relaxed) {
+            return self.gpu_wrote();
+        }
+        let Some(layout) = self.layout.as_ref() else {
+            return self.gpu_wrote();
+        };
+        let three_d = layout.desc.dimension == victory_formats::texture::Dimension::Tex3d;
+        let slices = if three_d { 1 } else { self.depth_or_layers };
+        let mips = self.mips.min(layout.mips.len() as u32);
+        let (level, slice) = (level + self.drop, if three_d { 0 } else { slice });
+        if level >= mips || slice >= slices {
+            return self.gpu_wrote();
+        }
+        let sub = (slice * mips + level) as usize;
+        let Some(&(a, b)) = self.spans.get(sub) else {
+            return self.gpu_wrote();
+        };
+        let memory = self.memory;
+        // Its memory now: what the title has to change to take it back.
+        let mut bytes = vec![0u8; b.saturating_sub(a)];
+        let hash = if bytes.is_empty() || !crate::host::read_into((memory + a) as *const u8, &mut bytes) {
+            1
+        } else {
+            hash_bytes(&bytes)
+        };
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let count = (slices * mips) as usize;
+            if st.hashes.len() != count {
+                st.hashes.resize(count, 0);
+            }
+            st.hashes[sub] = hash;
+            st.gpu_subs.insert(sub);
+            // Pages wholly inside it: hashed as they are, so a later write
+            // there shows as a change and nothing else does.
+            let page = crate::watch::PAGE;
+            let first_page = memory / page;
+            if hash != 1 {
+                for p in (memory + a).div_ceil(page)..(memory + b) / page {
+                    let pi = p - first_page;
+                    if pi < st.page_hashes.len() {
+                        let (lo, hi) = (p * page - memory - a, (p + 1) * page - memory - a);
+                        st.page_hashes[pi] = hash_bytes(&bytes[lo..hi]);
+                    }
+                }
+            }
+        }
+        if texture_audit().is_some() {
+            static N: AtomicU64 = AtomicU64::new(0);
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            if n < 100 || n.is_power_of_two() {
+                tracing::info!(
+                    n,
+                    memory = format_args!("{memory:#x}"),
+                    format = self.format,
+                    width = self.width,
+                    height = self.height,
+                    level,
+                    slice,
+                    tried = self.tried.load(Ordering::Relaxed),
+                    "metal: a copy wrote one subresource of a fed texture (VICTORY_METAL_COPY_SUBS)"
+                );
+            }
+        }
+        self.written.store(crate::frame::current(), Ordering::Relaxed);
+    }
+
     /// The GPU wrote the texture (a copy into it): mark it GPU-written so
     /// stale CPU memory is never uploaded over it (matching D3D12's `host_written`).
     pub(crate) fn gpu_wrote(&self) {
+        note_taken_over(self, "copy into it");
         self.written.store(crate::frame::current(), Ordering::Relaxed);
         self.gpu_written.store(true, Ordering::Relaxed);
         self.tried.store(true, Ordering::Relaxed);
@@ -1770,6 +2062,13 @@ impl MetalTexture {
                 }
                 let (a, b) = span(sub);
                 let unmapped_all = all_pages_unmapped(&st.unmapped, memory + a, memory + b);
+                let gpu_sub = st.gpu_subs.contains(&sub);
+                if gpu_sub && (!tried || st.hashes[sub] == 0) {
+                    // Whole, before the texture's first upload too: the hash
+                    // below says whether the title wrote it since the copy.
+                    plan.push((sub, None));
+                    continue;
+                }
                 if !tried || st.hashes[sub] == 0 {
                     if !initialize_zeros && unmapped_all {
                         st.hashes[sub] = 1;
@@ -1793,6 +2092,11 @@ impl MetalTexture {
                     continue;
                 }
                 if st.hashes[sub] == 1 && unmapped_all {
+                    continue;
+                }
+                if gpu_sub {
+                    // Whole: the hash below says whether the title wrote it.
+                    plan.push((sub, None));
                     continue;
                 }
                 let depth = layout.subresource_depth(mip);
@@ -1955,8 +2259,12 @@ impl MetalTexture {
                 } else {
                     hash_bytes(&tiled[a..b])
                 };
-                if tried && st.hashes[sub] != 2 && st.hashes[sub] == hash {
+                let gpu_sub = st.gpu_subs.contains(&sub);
+                if (tried || gpu_sub) && st.hashes[sub] != 2 && st.hashes[sub] == hash {
                     continue;
+                }
+                if gpu_sub {
+                    st.gpu_subs.remove(&sub);
                 }
                 if !initialize_zeros && !tried && hash == 1 {
                     // The legacy path assumes fresh textures contain zeros.

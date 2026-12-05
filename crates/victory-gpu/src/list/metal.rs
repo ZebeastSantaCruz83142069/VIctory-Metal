@@ -2687,7 +2687,7 @@ impl Recording {
                     s.barrier();
                     s.upload(buf.handle, 0, row, image, to.handle, to_level, to_slice, at, dst_size);
                     s.barrier();
-                    to.gpu_wrote();
+                    to.gpu_wrote_sub(to_level, to_slice);
                     self.current.keep.extend([from, to]);
                     self.current.temp_buffers.push(TempBuffer(buf.handle));
                     return true;
@@ -2764,7 +2764,7 @@ impl Recording {
                 if bracket {
                     s.barrier();
                 }
-                to.gpu_wrote();
+                to.gpu_wrote_sub(to_level, to_slice);
                 self.current.keep.extend([from, to]);
                 self.note_texback(dst.resource);
                 true
@@ -2807,7 +2807,7 @@ impl Recording {
                         handle: buf.handle,
                     });
                 }
-                to.gpu_wrote();
+                to.gpu_wrote_sub(level, slice);
                 self.current.keep.push(to);
                 true
             }

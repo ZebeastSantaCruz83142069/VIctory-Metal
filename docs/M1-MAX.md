@@ -256,6 +256,33 @@ named one: a 1024x576 render pass whose last pipelines were three mesh pipelines
 before, as new content streamed in. Not the heap pruning (`VICTORY_METAL_RETIRE_HEAPS=1` runs fault as often). Every
 run has the bridge refuse some title-memory wraps as the world comes up; the bridge now logs each one.
 
+## Texture garbage: recycled heap slots (5 December)
+
+Purple and green faces, a purple towel with the cell wall's cinderblock normal map on it, a green or vivid blue cell
+door, a green table and blue streaks on bunks came and went between runs of one build (cell, 4K output, 1024x576
+scene, `VICTORY_METAL_ZERO_UNMAPPED=1`). A Metal texture taken from a texture heap keeps every byte of the texture that
+held the slot before (M1 Max readback, harness `agents/codex`: 262144 of 262144 bytes; an allocation of its own reads
+zeros). With `VICTORY_METAL_STANDALONE_TEXTURES=3`, every texture gets its own allocation:
+
+| Run (vmb57/vmb58, 90 s of gameplay, a capture every 5-6 s) | Allocation | Gameplay captures with garbage | fps (median of 5 s windows) |
+|---|---|---|---|
+| vb57-cell-audit | heap slots | 5 of 15 (purple cloths, green door, green table, blue bunk) | 11.39 |
+| vb58-cell-cs (`VICTORY_METAL_COPY_SUBS=1`) | heap slots | 3 of 15 (blue door, green-lit cellmate, speckled box) | 11.11 |
+| vb57-cell-sa3 | standalone | 0 of 15 | 12.04 |
+| vb57-cell-sa3fix (+ audit fix) | standalone | 0 of 15 | 11.32 |
+| vb58-cell-fix (+ audit fix, `COPY_SUBS`) | standalone | 0 of 15 | 10.86 |
+
+No GPU errors or page faults in any of them, and loads took as long. Two related defects, now switches:
+
+- `VICTORY_METAL_TEXTURE_AUDIT=<MiB>[,fix]` compares clean tracked textures with title memory on a worker. It found
+  1-8 textures a run whose memory changed where the write watch did not see it (512x512 BC7/BC5, views 8 KiB apart),
+  and `fix` uploads them again. It also logs fed textures that the GPU takes over.
+- A copy into a texture fed from title memory made the whole texture GPU-only for good (44 a cell run: 256x256 BC3/BC1
+  with all 9 levels copied, the coarse levels 5-6 of a 2048x2048 BC3, a 5808x5808 BC1). Later title writes to it were
+  never uploaded, whether the memory was reused for a texture of the same shape or held finer levels streamed in after
+  the copy. `VICTORY_METAL_COPY_SUBS=1` makes only the copied subresource the GPU's. It records that memory's hash, so a
+  later title write there uploads again.
+
 ## Native f16 with concurrent compute
 
 With `VICTORY_METAL_SERIAL_COMPUTE=0` the facial blendshape network (the MatMul family) runs beside other work and
