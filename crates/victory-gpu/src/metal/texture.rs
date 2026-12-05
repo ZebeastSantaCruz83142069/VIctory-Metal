@@ -1281,6 +1281,9 @@ fn copy_subs() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_COPY_SUBS"))
 }
 
+/// The largest subresource [`MetalTexture::gpu_wrote_sub`] hashes.
+const COPY_SUB_BYTES: usize = 4 << 20;
+
 fn zero_unmapped() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_ZERO_UNMAPPED"))
@@ -1748,7 +1751,9 @@ impl MetalTexture {
             return self.gpu_wrote();
         }
         let sub = (slice * mips + level) as usize;
-        let Some(&(a, b)) = self.spans.get(sub) else {
+        // Hashed on the recording thread at each copy: subresources past
+        // 4 MiB (a 5808x5808 BC1 map is 16.8 MB) are left to the GPU whole.
+        let Some(&(a, b)) = self.spans.get(sub).filter(|&&(a, b)| b.saturating_sub(a) <= COPY_SUB_BYTES) else {
             return self.gpu_wrote();
         };
         let memory = self.memory;
