@@ -38,6 +38,7 @@ dll="$out/x86_64-windows/victory_metal.dll"
 #import <QuartzCore/QuartzCore.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
 #include <mach/mach.h>
@@ -652,26 +653,59 @@ static int fm_on(void)
     if (on < 0) {
         const char *e = getenv("VICTORY_METAL_FAULT_MAP");
         on = e && strcmp(e, "0") != 0;
-        if (on) fprintf(stderr, "victory_metal: fault map on (VICTORY_METAL_FAULT_MAP): a GPU page fault is looked up among the buffers\n");
+        if (on) fprintf(stderr, "victory_metal: fault map on (VICTORY_METAL_FAULT_MAP): the address of a failed GPU access is looked up among the buffers\n");
     }
     return on;
 }
-#define FM_GRAVE 8192
-struct fm_dead { u64 gpu, len, contents, at_ns; char label[8]; };
+#define FM_GRAVE 16384
+struct fm_dead { u64 gpu, len, contents, at_ns; char label[40]; };
 static struct fm_dead fm_grave[FM_GRAVE];
 static _Atomic u64 fm_graves;
-// A handle's object is about to be released: remember a buffer's address range.
+// The GPU range of a buffer, texture or heap: textures and heaps answer IOGPUMetalResource's -gpuAddress (private, but
+// present on macOS 26: an M1 Max lab check gives a texture's address between the buffers made before and after it,
+// and a heap's base as its first texture's address). Their length: allocatedSize, or the heap's size.
+static int fm_range(id object, u64 *gpu, u64 *len, u64 *contents, char *label, size_t label_len)
+{
+    static SEL sel_gpu;
+    if (!sel_gpu) sel_gpu = sel_registerName("gpuAddress");
+    if ([object conformsToProtocol:@protocol(MTLBuffer)]) {
+        id<MTLBuffer> b = (id<MTLBuffer>)object;
+        *gpu = b.gpuAddress; *len = b.length; *contents = (u64)(uintptr_t)b.contents;
+        snprintf(label, label_len, "%s", b.label.UTF8String ?: "");
+        return 1;
+    }
+    if (![object respondsToSelector:sel_gpu]) return 0;
+    *gpu = ((u64 (*)(id, SEL))objc_msgSend)(object, sel_gpu);
+    *contents = 0;
+    if ([object conformsToProtocol:@protocol(MTLTexture)]) {
+        id<MTLTexture> t = (id<MTLTexture>)object;
+        *len = t.allocatedSize;
+        snprintf(label, label_len, "texture %lux%lux%lu fmt %lu%s", (unsigned long)t.width, (unsigned long)t.height,
+                 (unsigned long)(t.depth > 1 ? t.depth : t.arrayLength), (unsigned long)t.pixelFormat, t.heap ? " (heap)" : "");
+        return t.heap == nil;  // a heap's texture lies inside its heap: the heap is listed
+    }
+    if ([object conformsToProtocol:@protocol(MTLHeap)]) {
+        id<MTLHeap> h = (id<MTLHeap>)object;
+        *len = h.size;
+        snprintf(label, label_len, "heap %.0f MiB, %.1f MiB used", h.size / 1048576.0, h.usedSize / 1048576.0);
+        return 1;
+    }
+    return 0;
+}
+// A handle's object (or a heap) is about to be released: remember its address range.
 static void fm_note_release(id object)
 {
-    if (!fm_on() || ![object conformsToProtocol:@protocol(MTLBuffer)]) return;
-    id<MTLBuffer> b = (id<MTLBuffer>)object;
+    if (!fm_on()) return;
+    u64 gpu = 0, len = 0, contents = 0;
+    char label[40];
+    if (!fm_range(object, &gpu, &len, &contents, label, sizeof label) || !gpu || !len) return;
     struct fm_dead *d = &fm_grave[atomic_fetch_add(&fm_graves, 1) % FM_GRAVE];
-    d->gpu = b.gpuAddress; d->len = b.length; d->contents = (u64)(uintptr_t)b.contents; d->at_ns = now_ns();
-    snprintf(d->label, sizeof d->label, "%s", b.label.UTF8String ?: "");
+    d->gpu = gpu; d->len = len; d->contents = contents; d->at_ns = now_ns();
+    memcpy(d->label, label, sizeof d->label);
 }
 static void fm_describe(const char *what, u64 gpu, u64 len, u64 contents, const char *label, u64 addr)
 {
-    fprintf(stderr, "victory_metal:   %s: buffer '%s' [%#llx, %#llx) %.2f MiB, memory at %#llx; the fault is %s %#llx bytes %s it\n",
+    fprintf(stderr, "victory_metal:   %s: '%s' [%#llx, %#llx) %.2f MiB, memory at %#llx; the fault is %s %#llx bytes %s it\n",
             what, label, gpu, gpu + len, len / 1048576.0, contents,
             addr >= gpu + len ? "past" : "before", addr >= gpu + len ? addr - (gpu + len) : gpu - addr,
             addr >= gpu + len ? "the end of" : "the start of");
@@ -707,26 +741,28 @@ static void *fm_thread(void *arg)
                 os_unfair_lock_lock(&residency_lock);
                 NSArray<id<MTLAllocation>> *all = [residency allAllocations];
                 os_unfair_lock_unlock(&residency_lock);
-                u64 nbuf = 0, below_end = 0, above_start = ~0ull;
-                id<MTLBuffer> below = nil, above = nil, inside = nil;
+                // Buffers, standalone textures and heaps (fm_range).
+                u64 nseen = 0, below_end = 0, above_start = ~0ull;
+                struct { u64 gpu, len, contents; char label[40]; } below = {0}, above = {0}, inside = {0};
+                int have_below = 0, have_above = 0, have_inside = 0;
                 for (id<MTLAllocation> a in all) {
-                    if (![(id)a conformsToProtocol:@protocol(MTLBuffer)]) continue;
-                    id<MTLBuffer> b = (id<MTLBuffer>)a;
-                    nbuf++;
-                    u64 g = b.gpuAddress, e = g + b.length;
-                    if (addr >= g && addr < e) { inside = b; break; }
-                    if (e <= addr && e >= below_end) { below_end = e; below = b; }
-                    if (g > addr && g < above_start) { above_start = g; above = b; }
+                    u64 g = 0, l = 0, ct = 0;
+                    char lb[40];
+                    if (!fm_range((id)a, &g, &l, &ct, lb, sizeof lb) || !g) continue;
+                    nseen++;
+                    u64 e = g + l;
+                    if (addr >= g && addr < e) { inside.gpu = g; inside.len = l; inside.contents = ct; memcpy(inside.label, lb, sizeof lb); have_inside = 1; break; }
+                    if (e <= addr && e >= below_end) { below_end = e; below.gpu = g; below.len = l; below.contents = ct; memcpy(below.label, lb, sizeof lb); have_below = 1; }
+                    if (g > addr && g < above_start) { above_start = g; above.gpu = g; above.len = l; above.contents = ct; memcpy(above.label, lb, sizeof lb); have_above = 1; }
                 }
-                fprintf(stderr, "victory_metal:   %lu resident allocations, %llu of them buffers searched\n", (unsigned long)all.count, nbuf);
-                if (inside) {
-                    fprintf(stderr, "victory_metal:   INSIDE buffer '%s' [%#llx, %#llx) %.2f MiB at offset %#llx, memory at %#llx\n",
-                            inside.label.UTF8String ?: "", inside.gpuAddress, inside.gpuAddress + inside.length, inside.length / 1048576.0,
-                            addr - inside.gpuAddress, (u64)(uintptr_t)inside.contents);
+                fprintf(stderr, "victory_metal:   %lu resident allocations, %llu buffers, textures and heaps searched\n", (unsigned long)all.count, nseen);
+                if (have_inside) {
+                    fprintf(stderr, "victory_metal:   INSIDE '%s' [%#llx, %#llx) %.2f MiB at offset %#llx, memory at %#llx\n",
+                            inside.label, inside.gpu, inside.gpu + inside.len, inside.len / 1048576.0, addr - inside.gpu, inside.contents);
                 } else {
-                    fprintf(stderr, "victory_metal:   in no resident buffer\n");
-                    if (below) fm_describe("nearest below", below.gpuAddress, below.length, (u64)(uintptr_t)below.contents, below.label.UTF8String ?: "", addr);
-                    if (above) fm_describe("nearest above", above.gpuAddress, above.length, (u64)(uintptr_t)above.contents, above.label.UTF8String ?: "", addr);
+                    fprintf(stderr, "victory_metal:   in no resident buffer, texture or heap\n");
+                    if (have_below) fm_describe("nearest below", below.gpu, below.len, below.contents, below.label, addr);
+                    if (have_above) fm_describe("nearest above", above.gpu, above.len, above.contents, above.label, addr);
                 }
                 // The buffers released lately: one holding the address, else the closest.
                 u64 total = atomic_load(&fm_graves), have = total < FM_GRAVE ? total : FM_GRAVE, now = now_ns();
@@ -736,7 +772,7 @@ static void *fm_thread(void *arg)
                     const struct fm_dead *d = &fm_grave[i];
                     if (!d->len) continue;
                     if (addr >= d->gpu && addr < d->gpu + d->len) {
-                        fprintf(stderr, "victory_metal:   RELEASED %.1f ms before the failure: buffer '%s' [%#llx, %#llx) %.2f MiB, memory at %#llx holds the address (offset %#llx)\n",
+                        fprintf(stderr, "victory_metal:   RELEASED %.1f ms before the failure: '%s' [%#llx, %#llx) %.2f MiB, memory at %#llx holds the address (offset %#llx)\n",
                                 ((double)t_fail - (double)d->at_ns) / 1e6, d->label, d->gpu, d->gpu + d->len, d->len / 1048576.0, d->contents, addr - d->gpu);
                         hit = 1;
                     } else {
@@ -745,7 +781,7 @@ static void *fm_thread(void *arg)
                     }
                 }
                 if (!hit) {
-                    fprintf(stderr, "victory_metal:   none of the last %llu released buffers holds the address", have);
+                    fprintf(stderr, "victory_metal:   none of the last %llu released buffers, textures and heaps holds the address", have);
                     if (best) fprintf(stderr, "; the closest, '%s' [%#llx, %#llx), was released %.1f s before the failure and lies %#llx bytes away", best->label, best->gpu, best->gpu + best->len,
                                       ((double)t_fail - (double)best->at_ns) / 1e9, best_d);
                     fprintf(stderr, "\n");
@@ -5538,6 +5574,7 @@ static void reap_heaps(void)
         int w = 0;
         for (int i = 0; i < heap_grave_n; i++) {
             if (heap_grave_serial[i] <= done) {
+                fm_note_release(heap_grave[i]);
                 os_unfair_lock_lock(&residency_lock);
                 [residency removeAllocation:heap_grave[i]];
                 residency_dirty = 1;
@@ -5576,6 +5613,7 @@ static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger
             continue;
         }
         if (eh.usedSize == 0) {
+            fm_note_release(eh);
             os_unfair_lock_lock(&residency_lock);
             [residency removeAllocation:eh];
             residency_dirty = 1;
