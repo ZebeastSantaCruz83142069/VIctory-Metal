@@ -382,6 +382,13 @@ fn pump(s: &mut State) {
                         u.depth.record_twin_sync(to_depth, &mut prelude);
                     }
                 }
+                // `VICTORY_METAL_LATE_COPY_SOURCE`: the textures its copies
+                // read, from title memory as it is now.
+                for t in &segment.copy_sources {
+                    if let Some(staging) = t.refresh_now(crate::frame::current(), &mut prelude) {
+                        o.staging.push(staging);
+                    }
+                }
                 if !prelude.is_empty() {
                     batch_words.extend_from_slice(prelude.sealed());
                 }

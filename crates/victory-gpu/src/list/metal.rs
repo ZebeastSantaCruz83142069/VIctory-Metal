@@ -175,6 +175,9 @@ pub(crate) struct Segment {
     /// Title memory ranges written directly on the GPU (`copy_memory`, `t2b`),
     /// notified to `crate::watch` once the segment finishes.
     gpu_writes: Vec<(usize, usize)>,
+    /// `VICTORY_METAL_LATE_COPY_SOURCE`: textures its copies read, brought up
+    /// to date from title memory when it is submitted, not when recorded.
+    pub(crate) copy_sources: Vec<Arc<MetalTexture>>,
     /// Temporary GPU buffers (e.g. uncompressed <-> BC texture copies).
     temp_buffers: Vec<TempBuffer>,
     /// List upload allocations (0x4a0) kept alive until this segment finishes on the GPU.
@@ -2595,7 +2598,13 @@ impl Recording {
     /// Brings copy source `t` up to date with what the title wrote into its
     /// memory, as before a draw reads it (bypassing the once-per-frame check
     /// so reused staging textures updated mid-frame are never copied stale).
-    fn fresh(&mut self, t: &MetalTexture) {
+    fn fresh(&mut self, t: &Arc<MetalTexture>) {
+        if late_copy_source() {
+            if !self.current.copy_sources.iter().any(|s| Arc::ptr_eq(s, t)) {
+                self.current.copy_sources.push(t.clone());
+            }
+            return;
+        }
         if let Some(staging) = t.refresh_now(crate::frame::current(), &mut self.current.stream) {
             self.current.staging.push(staging);
         }
@@ -2885,6 +2894,19 @@ impl Recording {
         self.current.stream.barrier();
         all
     }
+}
+
+/// `VICTORY_METAL_LATE_COPY_SOURCE=1` (off by default): a texture a copy
+/// reads is brought up to date from title memory when the segment holding
+/// the copy is submitted (after the waits that held it), in a prelude before
+/// its commands, instead of when the copy is recorded. The title may record
+/// a copy before the CPU or DirectStorage finishes writing its source and
+/// run it after a fence; a refresh at recording then copies stale or half
+/// written texels, which land in the destination's levels (coarse levels
+/// a streamed texture takes from a smaller one) and stay there.
+pub(crate) fn late_copy_source() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_LATE_COPY_SOURCE"))
 }
 
 /// `VICTORY_DEPTH_PLANE_COPY=0`: depth-stencil to depth copies are dropped
