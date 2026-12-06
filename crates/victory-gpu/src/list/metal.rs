@@ -421,25 +421,42 @@ fn defer_clears() -> bool {
     })
 }
 
-/// One rule of `VICTORY_METAL_PASS_SKIP`: a target of `w` x `h`, drawn in every `every`-th frame only.
-type PassSkipRule = (u32, u32, u32);
+/// One rule of `VICTORY_METAL_PASS_SKIP`: a target of `w` x `h`, drawn in every `every`-th frame only, the one
+/// whose number leaves `phase` (modulo `every`).
+type PassSkipRule = (u32, u32, u32, u32);
 
-/// `VICTORY_METAL_PASS_SKIP=<w>x<h>[/<n>],...` (a diagnostic, off by default; `report` alone counts instead):
+/// The depth-only targets the title draws its shadows into on the Series X profile (the `shadows` rule).
+const SHADOW_SIZES: [(u32, u32); 6] = [(2048, 8192), (1024, 4096), (2048, 2048), (1024, 1024), (512, 512), (768, 768)];
+
+/// `VICTORY_METAL_PASS_SKIP=<w>x<h>[/<n>[@<k>]],...` (off by default; `report` alone counts instead):
 /// the draws to a depth-only target of that size, and the full-target depth clears of it, are left out in every
-/// frame but each `n`-th (`/1`: never left out; no `/n` or `/0`: left out in every frame). The target keeps what it
-/// held, so for a shadow map the shadows lag by up to `n - 1` frames. It measures what those passes cost and what
-/// the picture loses without them; in-run A/B: `VICTORY_AB=VICTORY_METAL_PASS_SKIP=<rules>:<seconds>`.
+/// frame but each `n`-th (`/1`: never left out; no `/n` or `/0`: left out in every frame), the kept ones being the
+/// frames numbered `k` modulo `n` (`@0` when no `@k`). The target keeps what it held, so for a shadow map the
+/// shadows lag by up to `n - 1` frames. `shadows[/<n>[@<k>]]` names the six shadow targets ([`SHADOW_SIZES`]); with
+/// no `@k` their kept frames are staggered (the i-th keeps frames numbered i modulo n), so the frames cost alike.
+/// It measures what those passes cost and what the picture loses without them; in-run A/B:
+/// `VICTORY_AB=VICTORY_METAL_PASS_SKIP=<rules>:<seconds>`.
 fn parse_pass_skip(value: Option<&str>) -> Vec<PassSkipRule> {
     let mut rules = Vec::new();
     for part in value.unwrap_or_default().split(',') {
         let part = part.trim();
-        let (size, every) = part.split_once('/').unwrap_or((part, "0"));
-        let Some((w, h)) = size.trim().split_once(['x', 'X']) else { continue };
-        let (Ok(w), Ok(h), Ok(every)) = (w.trim().parse::<u32>(), h.trim().parse::<u32>(), every.trim().parse::<u32>()) else {
-            continue;
+        let (size, rest) = part.split_once('/').unwrap_or((part, "0"));
+        let (every, phase) = match rest.split_once('@') {
+            Some((n, k)) => (n.trim().parse::<u32>(), k.trim().parse::<u32>().map(Some)),
+            None => (rest.trim().parse::<u32>(), Ok(None)),
         };
+        let (Ok(every), Ok(phase)) = (every, phase) else { continue };
+        if size.trim().eq_ignore_ascii_case("shadows") {
+            for (i, (w, h)) in SHADOW_SIZES.into_iter().enumerate() {
+                let k = phase.unwrap_or(if every > 1 { i as u32 % every } else { 0 });
+                rules.push((w, h, every, k));
+            }
+            continue;
+        }
+        let Some((w, h)) = size.trim().split_once(['x', 'X']) else { continue };
+        let (Ok(w), Ok(h)) = (w.trim().parse::<u32>(), h.trim().parse::<u32>()) else { continue };
         if w > 0 && h > 0 {
-            rules.push((w, h, every));
+            rules.push((w, h, every, phase.unwrap_or(0)));
         }
     }
     rules
@@ -447,7 +464,9 @@ fn parse_pass_skip(value: Option<&str>) -> Vec<PassSkipRule> {
 
 /// Whether a depth target of `size` is left out in `frame` under `rules`.
 fn pass_skip_frame(rules: &[PassSkipRule], size: (u32, u32), frame: u64) -> bool {
-    rules.iter().any(|&(w, h, every)| (w, h) == size && (every == 0 || (every > 1 && frame % u64::from(every) != 0)))
+    rules.iter().any(|&(w, h, every, phase)| {
+        (w, h) == size && (every == 0 || (every > 1 && frame % u64::from(every) != u64::from(phase) % u64::from(every)))
+    })
 }
 
 /// `VICTORY_METAL_PASS_SKIP`'s rules on side `b` of the in-run A/B (A: the environment's; B: the toggle's value).
@@ -4103,7 +4122,7 @@ mod tests {
         assert!(parse_pass_skip(Some("report")).is_empty(), "report counts and leaves nothing out");
         assert!(parse_pass_skip(Some("0x512,512x0,bogus,512/2")).is_empty());
         let rules = parse_pass_skip(Some(" 2048x8192/2, 512X512 ,1024x1024/4,64x64/1"));
-        assert_eq!(rules, vec![(2048, 8192, 2), (512, 512, 0), (1024, 1024, 4), (64, 64, 1)]);
+        assert_eq!(rules, vec![(2048, 8192, 2, 0), (512, 512, 0, 0), (1024, 1024, 4, 0), (64, 64, 1, 0)]);
         // /2: every second frame is kept; none or /0: every frame is left out; /1: none is.
         assert!(!pass_skip_frame(&rules, (2048, 8192), 10));
         assert!(pass_skip_frame(&rules, (2048, 8192), 11));
@@ -4114,6 +4133,32 @@ mod tests {
         assert!(!pass_skip_frame(&rules, (64, 64), 13));
         assert!(!pass_skip_frame(&rules, (1024, 576), 13), "a size no rule names");
         assert!(!pass_skip_frame(&[], (512, 512), 13));
+        // /n@k keeps the frames numbered k modulo n.
+        let odd = parse_pass_skip(Some("512x512/2@1,1024x1024/4@3,64x64/2@5"));
+        assert_eq!(odd, vec![(512, 512, 2, 1), (1024, 1024, 4, 3), (64, 64, 2, 5)]);
+        assert!(pass_skip_frame(&odd, (512, 512), 10) && !pass_skip_frame(&odd, (512, 512), 11));
+        assert!(pass_skip_frame(&odd, (1024, 1024), 4) && !pass_skip_frame(&odd, (1024, 1024), 7));
+        assert!(!pass_skip_frame(&odd, (64, 64), 7), "a phase past n counts modulo n");
+        assert!(parse_pass_skip(Some("512x512/2@x,512x512/y@1")).is_empty());
+    }
+
+    #[test]
+    fn pass_skip_shadows_names_the_six_shadow_targets_and_staggers_their_frames() {
+        let every = |v: &str| parse_pass_skip(Some(v));
+        let phases = |r: &[PassSkipRule]| r.iter().map(|&(_, _, _, k)| k).collect::<Vec<_>>();
+        let two = every("shadows/2");
+        assert_eq!(two.len(), 6);
+        assert_eq!((two[0].0, two[0].1), (2048, 8192));
+        assert_eq!(phases(&two), vec![0, 1, 0, 1, 0, 1]);
+        assert_eq!(phases(&every("shadows/4")), vec![0, 1, 2, 3, 0, 1]);
+        assert_eq!(phases(&every("SHADOWS/2@1")), vec![1; 6], "an explicit phase is the same for all");
+        let never = every("shadows");
+        assert_eq!(never.len(), 6);
+        assert!(never.iter().all(|&(_, _, n, _)| n == 0), "no /n: every frame left out");
+        // Staggered: the first target is kept on even frames and left out on odd ones, the second the other way.
+        assert!(!pass_skip_frame(&two, (2048, 8192), 10) && pass_skip_frame(&two, (2048, 8192), 11));
+        assert!(pass_skip_frame(&two, (1024, 4096), 10) && !pass_skip_frame(&two, (1024, 4096), 11));
+        assert!(every("shadows/x").is_empty());
     }
 
     #[test]

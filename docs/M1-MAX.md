@@ -245,6 +245,43 @@ All the empty passes clear. Leaving them out and handing their clears to the nex
 (tried as a switch, not kept) reached 216 of ~1,730 in 5 s: the rest are followed by compute (1,080) or by passes on
 other targets (432), and the ones it could fold cost almost nothing. Encoder boundaries are not where the time is.
 
+## What a draw, a dispatch and an encoder cost (6 December)
+
+Measured outside the game on the M1 Max (harness `agents/claude/tools/meshbench4.m` and `dispbench.m`: 3,000 records
+shaped like the title's cell frame, 45 % of them empty; the beach has ~7,000):
+
+| One command | Cost on the GPU |
+|---|---|
+| indirect mesh draw (`drawMeshThreadgroups(indirectBuffer:)`), empty or not | 4.0 us; changing the argument offset, the pipeline or both adds nothing |
+| the same draw with the group count known to the CPU | 2.05 us; a zero-group draw costs nothing |
+| one merged draw of all the groups | 0.18 us a record |
+| compute dispatch in a concurrent encoder | 0.07 us |
+| dispatch in a serial encoder, or each followed by a barrier | 1.85-1.97 us (a barrier every 4th: 0.54 us, every 16th: 0.17 us) |
+| indirect dispatch | 0.24 us |
+| a new encoder (end, begin, fence) | 26 us |
+
+Mesh pipelines are not supported in indirect command buffers, and one object threadgroup launches at most 1,024 mesh
+groups, so there is no way to hand the title's draws to the GPU in one go. The title issues ~3,100 mesh
+ExecuteIndirects a frame in the cell (~7,000 on the beach), each exactly one record, 45 % of them with zero groups, and
+no two consecutive ones share state (the pipeline changes ~25 % of the time, the mesh root arguments differ in ~70 % by
+2-8 words). Merging them means giving every record its own root constants inside the shaders, which is a rewrite of the
+converted programs, not a bridge change; `VICTORY_METAL_MESH_MERGE=report` is the diagnostic that counted them. The
+per-draw cost (~12 ms a frame in the cell) is therefore a floor until the title issues fewer draws. Fusing compute
+dispatches is pointless for the same reason: a dispatch costs 0.07 us when nothing orders them.
+
+`VICTORY_RAY_SKIP=probes` (leaving out the screen-probe ray dispatches as well) measured -0.75 %: noise, not adopted.
+
+**Shadow passes at half rate** (`VICTORY_METAL_PASS_SKIP=<WxH>/<n>[@<k>],...` or `shadows[/<n>[@<k>]]`, off by
+default; `shadows/2` names the six sizes below and staggers their kept frames so that no frame is much heavier): depth-only render passes
+(the shadow maps and atlas: 2048x8192, 1024x4096, 2048x2048, 1024x1024, 512x512, 768x768) are about half of all draws
+and ~11 ms a frame of the cell's GPU time. With a rule such as `2048x8192/2`, a pass of that size with no colour target
+is dropped (its draws and its depth clear) on every frame whose number is not a multiple of 2, so the shadow maps keep
+the previous frame's content. `/4` draws one frame in four; no `/n` never draws them (an upper bound, shadows stay
+as the last drawn frame left them). In-run A/B on the beach (still camera, n=9 phases each, no GPU errors): `/2` +9 %,
+`/4` +19.1 % (range +1 to +37 %), never drawn +19.2 %: the six shadow sizes cost ~16 % of the beach frame and `/4`
+recovers all of it; in the cell `/2` gave +12 % (noisy: the scene moves the frame time by +-30 % between phases). It trades correct moving shadows for speed: shadows
+lag by a frame when anything moves. `VICTORY_AB=VICTORY_METAL_PASS_SKIP=<rules>:<seconds>` flips it inside a run.
+
 ## GPU address faults (3 December)
 
 About one run in eight takes a GPU address fault in the cutscene's streaming burst, ~30-45 s after the world comes
@@ -255,6 +292,13 @@ repeat every frame on a slow path (1024x576 mesh passes at 400-540 ms, 0.3 fps).
 named one: a 1024x576 render pass whose last pipelines were three mesh pipelines and a vertex pipeline all made ~30 s
 before, as new content streamed in. Not the heap pruning (`VICTORY_METAL_RETIRE_HEAPS=1` runs fault as often). Every
 run has the bridge refuse some title-memory wraps as the world comes up; the bridge now logs each one.
+
+Update, 6 December: still ~5 % of runs (15 logs with a faulted encoder from vb32 to vb70, mostly 1024x576 passes, three
+2048x8192), always at command buffer ~4,600-4,800, 10-15 s after the world, and on the beach as well as in the cell.
+`PIPE_NAMES=1` named the pipelines of one (vb70-beach-gt4: two mesh pipelines alternating in the main 1024x576 pass);
+the only other named fault (vb32-gt1) had four different ones, so it is not one bad shader: whatever draws when an
+address is not mapped faults. Wraps refused and crossings are 0 in the faulting frame summary, so the refused-span
+explanation does not cover it either.
 
 ## Texture garbage: recycled heap slots (5 December)
 

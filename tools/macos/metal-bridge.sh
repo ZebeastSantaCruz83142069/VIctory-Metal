@@ -639,6 +639,130 @@ static void say_memory(const char *when)
             resident / 1073741824.0, count);
 }
 
+// VICTORY_METAL_FAULT_MAP=1 (diagnostics, off by default): macOS writes a report for every GPU fault,
+// /Library/Logs/DiagnosticReports/gpuEvent-<process>-<time>.ips, a few ms after the command buffer fails; it names the
+// faulting address ("bif0_fault"). A detached thread waits for the report, reads the address and says where it lies
+// among the buffers the residency set holds (title-memory wraps and the bridge's own) and the last buffers released:
+// inside one (so the GPU read what is mapped), just past the end of one or before the start of the next (a read
+// beyond a view, or a hole between wraps) or inside one released a moment ago (a lifetime race). Buffers a heap
+// holds, textures and heaps are not told apart: an address in none of the buffers may be one of those.
+static int fm_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("VICTORY_METAL_FAULT_MAP");
+        on = e && strcmp(e, "0") != 0;
+        if (on) fprintf(stderr, "victory_metal: fault map on (VICTORY_METAL_FAULT_MAP): a GPU page fault is looked up among the buffers\n");
+    }
+    return on;
+}
+#define FM_GRAVE 8192
+struct fm_dead { u64 gpu, len, contents, at_ns; char label[8]; };
+static struct fm_dead fm_grave[FM_GRAVE];
+static _Atomic u64 fm_graves;
+// A handle's object is about to be released: remember a buffer's address range.
+static void fm_note_release(id object)
+{
+    if (!fm_on() || ![object conformsToProtocol:@protocol(MTLBuffer)]) return;
+    id<MTLBuffer> b = (id<MTLBuffer>)object;
+    struct fm_dead *d = &fm_grave[atomic_fetch_add(&fm_graves, 1) % FM_GRAVE];
+    d->gpu = b.gpuAddress; d->len = b.length; d->contents = (u64)(uintptr_t)b.contents; d->at_ns = now_ns();
+    snprintf(d->label, sizeof d->label, "%s", b.label.UTF8String ?: "");
+}
+static void fm_describe(const char *what, u64 gpu, u64 len, u64 contents, const char *label, u64 addr)
+{
+    fprintf(stderr, "victory_metal:   %s: buffer '%s' [%#llx, %#llx) %.2f MiB, memory at %#llx; the fault is %s %#llx bytes %s it\n",
+            what, label, gpu, gpu + len, len / 1048576.0, contents,
+            addr >= gpu + len ? "past" : "before", addr >= gpu + len ? addr - (gpu + len) : gpu - addr,
+            addr >= gpu + len ? "the end of" : "the start of");
+}
+static void *fm_thread(void *arg)
+{
+    u64 t_fail = (u64)(uintptr_t)arg;
+    pthread_setname_np("victory-faultmap");
+    @autoreleasepool {
+        NSString *dir = @"/Library/Logs/DiagnosticReports";
+        NSFileManager *fmgr = [NSFileManager defaultManager];
+        NSMutableSet *seen = [NSMutableSet set];
+        int reports = 0;
+        for (int round = 0; round < 100 && reports < 3; round++) {
+            usleep(50000);
+            for (NSString *n in [fmgr contentsOfDirectoryAtPath:dir error:nil]) {
+                if (![n hasPrefix:@"gpuEvent-"] || [seen containsObject:n]) continue;
+                NSString *path = [dir stringByAppendingPathComponent:n];
+                NSDate *mt = [fmgr attributesOfItemAtPath:path error:nil][NSFileModificationDate];
+                if (!mt || -[mt timeIntervalSinceNow] > (now_ns() - t_fail) / 1e9 + 1.0) continue;
+                [seen addObject:n];
+                NSString *txt = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+                const char *c = txt.UTF8String;
+                const char *bif = c ? strstr(c, "\"bif0_fault\"") : NULL;
+                const char *ad = bif ? strstr(bif, "\"address\":") : NULL;
+                if (!ad) continue;
+                u64 addr = strtoull(ad + 10, NULL, 10);
+                const char *rd = strstr(bif, "\"is_read\":");
+                const char *dm = strstr(c, "\"guilty_dm\":");
+                fprintf(stderr, "victory_metal: GPU fault report %s: %s of address %#llx (data master %d)\n", n.UTF8String,
+                        rd && !strncmp(rd + 10, "true", 4) ? "read" : "access", addr, dm ? atoi(dm + 12) : -1);
+                reports++;
+                os_unfair_lock_lock(&residency_lock);
+                NSArray<id<MTLAllocation>> *all = [residency allAllocations];
+                os_unfair_lock_unlock(&residency_lock);
+                u64 nbuf = 0, below_end = 0, above_start = ~0ull;
+                id<MTLBuffer> below = nil, above = nil, inside = nil;
+                for (id<MTLAllocation> a in all) {
+                    if (![(id)a conformsToProtocol:@protocol(MTLBuffer)]) continue;
+                    id<MTLBuffer> b = (id<MTLBuffer>)a;
+                    nbuf++;
+                    u64 g = b.gpuAddress, e = g + b.length;
+                    if (addr >= g && addr < e) { inside = b; break; }
+                    if (e <= addr && e >= below_end) { below_end = e; below = b; }
+                    if (g > addr && g < above_start) { above_start = g; above = b; }
+                }
+                fprintf(stderr, "victory_metal:   %lu resident allocations, %llu of them buffers searched\n", (unsigned long)all.count, nbuf);
+                if (inside) {
+                    fprintf(stderr, "victory_metal:   INSIDE buffer '%s' [%#llx, %#llx) %.2f MiB at offset %#llx, memory at %#llx\n",
+                            inside.label.UTF8String ?: "", inside.gpuAddress, inside.gpuAddress + inside.length, inside.length / 1048576.0,
+                            addr - inside.gpuAddress, (u64)(uintptr_t)inside.contents);
+                } else {
+                    fprintf(stderr, "victory_metal:   in no resident buffer\n");
+                    if (below) fm_describe("nearest below", below.gpuAddress, below.length, (u64)(uintptr_t)below.contents, below.label.UTF8String ?: "", addr);
+                    if (above) fm_describe("nearest above", above.gpuAddress, above.length, (u64)(uintptr_t)above.contents, above.label.UTF8String ?: "", addr);
+                }
+                // The buffers released lately: one holding the address, else the closest.
+                u64 total = atomic_load(&fm_graves), have = total < FM_GRAVE ? total : FM_GRAVE, now = now_ns();
+                int hit = 0;
+                u64 best_d = ~0ull; const struct fm_dead *best = NULL;
+                for (u64 i = 0; i < have; i++) {
+                    const struct fm_dead *d = &fm_grave[i];
+                    if (!d->len) continue;
+                    if (addr >= d->gpu && addr < d->gpu + d->len) {
+                        fprintf(stderr, "victory_metal:   RELEASED %.1f ms before the failure: buffer '%s' [%#llx, %#llx) %.2f MiB, memory at %#llx holds the address (offset %#llx)\n",
+                                ((double)t_fail - (double)d->at_ns) / 1e6, d->label, d->gpu, d->gpu + d->len, d->len / 1048576.0, d->contents, addr - d->gpu);
+                        hit = 1;
+                    } else {
+                        u64 dist = addr >= d->gpu + d->len ? addr - (d->gpu + d->len) : d->gpu - addr;
+                        if (dist < best_d) { best_d = dist; best = d; }
+                    }
+                }
+                if (!hit) {
+                    fprintf(stderr, "victory_metal:   none of the last %llu released buffers holds the address", have);
+                    if (best) fprintf(stderr, "; the closest, '%s' [%#llx, %#llx), was released %.1f s before the failure and lies %#llx bytes away", best->label, best->gpu, best->gpu + best->len,
+                                      ((double)t_fail - (double)best->at_ns) / 1e9, best_d);
+                    fprintf(stderr, "\n");
+                }
+                (void)now;
+            }
+        }
+        if (!reports) fprintf(stderr, "victory_metal: GPU fault report: none appeared within 5 s of the failure (is /Library/Logs/DiagnosticReports readable?)\n");
+    }
+    return NULL;
+}
+static void fm_start(void)
+{
+    pthread_t th;
+    if (pthread_create(&th, NULL, fm_thread, (void *)(uintptr_t)now_ns()) == 0) pthread_detach(th);
+}
+
 // VICTORY_METAL_CPU_TIMES=1: time spent waiting for the residency lock and adding in make_resident, and committing the set in submit.
 static _Atomic u64 rs_ns[4], rs_n[4];
 static int rs_on(void)
@@ -1269,6 +1393,7 @@ static NTSTATUS release_handle(void *p)
     conc_drop(a->handle);
     @autoreleasepool {
         id object = (__bridge_transfer id)(void *)(uintptr_t)a->handle;
+        fm_note_release(object);
         // Heap-backed resources stay resident via their owning MTLHeap and are
         // never added to or removed from the residency set individually.
         int from_heap = [object conformsToProtocol:@protocol(MTLResource)] && [(id<MTLResource>)object heap] != nil;
@@ -3666,6 +3791,7 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial)
     fprintf(stderr, "victory_metal: command buffer %llu failed: code %ld, %s\n", serial, (long)e.code,
             e.localizedDescription.UTF8String ?: "?");
     if (enc_status_on()) report_encoders(e);
+    if (fm_on() && e.code == MTLCommandBufferErrorPageFault) fm_start();
 }
 
 // VICTORY_METAL_PASS_TRAFFIC / PASS_CEILING / PASS_DONTCARE (see pt_on): per attachment, the load and store action to
