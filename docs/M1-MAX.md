@@ -300,6 +300,20 @@ the only other named fault (vb32-gt1) had four different ones, so it is not one 
 address is not mapped faults. Wraps refused and crossings are 0 in the faulting frame summary, so the refused-span
 explanation does not cover it either.
 
+Fault addresses (6 December): macOS writes `/Library/Logs/DiagnosticReports/gpuEvent-<process>-<time>.ips` for each
+fault, with the address read (`"bif0_fault":{"is_read":true,...,"address":N}`). It keeps at most 25 reports of that
+type (284) in the folder and drops new ones silently after that: the unified log says `Report of type '284' not saved
+because the limit of 25 logs has been reached` (osanalyticshelper). Move the old ones out (the folder is writable by
+the `_analyticsusers` group) before a fault hunt. `VICTORY_METAL_FAULT_MAP=1` (bridge) says where the address lies
+among Metal's buffers, standalone textures and heaps (both answer a private `-gpuAddress`);
+`VICTORY_METAL_FAULT_SCAN=1` (Rust, `metal/fault_scan.rs`) records every place `memory::translate` and
+`translate_root_view` hand out and lists the ones at or below the address, with the title address the fault stands
+for, then the wraps, spans and page-table pairs near it. The first fault mapped (vb71-fm02) read 6.7 MiB past the end
+of a 64 KiB standalone wrap, in no buffer live or released. Either a GPU address handed out from that wrap was used
+for far more bytes than the wrap holds, or a texture or heap held the address (the map looked only at buffers then).
+In the kernel log a refused client-buffer wrap (`IOGPUResource::newResourceWithClientBuffer: fMemory is NULL`) came
+1-16 s before both faults checked.
+
 ## Texture garbage: recycled heap slots (5 December)
 
 Purple and green faces, a purple towel with the cell wall's cinderblock normal map on it, a green or vivid blue cell
