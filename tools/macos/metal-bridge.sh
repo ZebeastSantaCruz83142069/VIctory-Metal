@@ -1852,7 +1852,24 @@ static NTSTATUS make_pipeline(void *p)
         }
         a->handle = hand_out(pipeline);
         if (pipeline_labels) log_pipeline_label(pipeline.label, a->handle);
+        // VICTORY_METAL_NOBOUNDS_SKIP=<fnv,fnv,...> (the DXIL FNV-1a hashes VICTORY_METAL_GPU_TIMES=1 logs): these
+        // pipelines get no twin and keep their bounds checks, for programs Metal's shader validation saw read or write
+        // outside their views (CS_Prop_BatchCull, CS_Tree_BatchCull, CS_DefragHeap_ComputeRelocations, ...).
+        int nb_keep_checks = 0;
         if (nb_on()) {
+            const char *skip = getenv("VICTORY_METAL_NOBOUNDS_SKIP");
+            if (skip && *skip) {
+                u64 fh = 1469598103934665603ull;
+                for (u64 i = 0; i < a->len; i++) fh = (fh ^ ((const unsigned char *)(uintptr_t)a->dxil)[i]) * 1099511628211ull;
+                char fx[17];
+                snprintf(fx, sizeof fx, "%016llx", fh);
+                if (strcasestr(skip, fx)) {
+                    nb_keep_checks = 1;
+                    fprintf(stderr, "victory_metal: pipeline %#llx (fnv %s) keeps its bounds checks (VICTORY_METAL_NOBOUNDS_SKIP)\n", a->handle, fx);
+                }
+            }
+        }
+        if (nb_on() && !nb_keep_checks) {
             // The twin: the same DXIL converted with the bounds-check flag cleared.
             char nerr[256] = {0};
             compat_tls = compat_flags() & ~(uint64_t)1;
@@ -2768,6 +2785,9 @@ static const char *AMBIENT_SOURCE =
     "    float has = luma(c.xyz);\n"
     "    if (has > cap) scattered.write(float4(c.xyz * (cap / has), c.w), at);\n"
     "}\n"
+    "#ifndef HOLD_FLOOR\n"
+    "#define HOLD_FLOOR 1.0f\n"
+    "#endif\n"
     "kernel void ambient_hold(device const float4 *cells [[buffer(0)]], device const float4 *points [[buffer(1)]],\n"
     "                         constant AmbientSet &s [[buffer(2)]], texture2d<uint, access::read_write> light [[texture(0)]],\n"
     "                         uint2 at [[thread_position_in_grid]]) {\n"
@@ -2775,7 +2795,7 @@ static const char *AMBIENT_SOURCE =
     "    uint2 q = min(uint2((float2(at) + 0.5f) / float2(s.width, s.height) * float2(PX, PY)), uint2(PX - 1u, PY - 1u));\n"
     "    uint at0 = (q.y * PX + q.x) * 3u;\n"
     "    float3 seen_there = float3(points[at0].w, points[at0 + 1u].w, points[at0 + 2u].w);\n"
-    "    float cap = max(luma(mix(seen_there, cells[CELLS].xyz, s.mean_part)) * s.level, luma(cells[FLOOR_AT].xyz)) * s.held;\n"
+    "    float cap = max(luma(mix(seen_there, cells[CELLS].xyz, s.mean_part)) * s.level, luma(cells[FLOOR_AT].xyz) * HOLD_FLOOR) * s.held;\n"
     "    float3 there = unpack9995(light.read(at).x);\n"
     "    float has = luma(there);\n"
     "    if (has > cap) {\n"
@@ -2798,7 +2818,22 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
         if (ambient_cells) memset(ambient_cells.contents, 0, ambient_cells.length);
         if (ambient_points) memset(ambient_points.contents, 0, ambient_points.length);
         NSError *e = nil;
-        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:AMBIENT_SOURCE] options:nil error:&e];
+        // VICTORY_AMBIENT_HOLD_FLOOR=<multiple> (1 by default): how much of the floor's light (VICTORY_AMBIENT_FLOOR)
+        // counts toward the reflection hold's cap. Without rays the title's reflections hold noisy colour that the
+        // cap keeps near the light around; where the floor is that light (dark rooms), raising the floor raised the cap
+        // with it and showed the noise as blue and magenta speckles (vb58-light-f30/-f50/-f30r5, 5 Dec). A multiple
+        // below 1 lets the floor brighten the diffuse light while the cap stays where it was.
+        MTLCompileOptions *ambient_options = nil;
+        const char *hold_floor = getenv("VICTORY_AMBIENT_HOLD_FLOOR");
+        if (hold_floor && *hold_floor) {
+            float v = strtof(hold_floor, NULL);
+            if (v >= 0.0f && v < 100.0f) {
+                ambient_options = [MTLCompileOptions new];
+                ambient_options.preprocessorMacros = @{ @"HOLD_FLOOR": [NSString stringWithFormat:@"%.6ff", v] };
+                fprintf(stderr, "victory_metal: VICTORY_AMBIENT_HOLD_FLOOR: the reflection cap counts %.3f of the floor's light\n", v);
+            }
+        }
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:AMBIENT_SOURCE] options:ambient_options error:&e];
         if (!l) fprintf(stderr, "victory_metal: ambient library failed: %s\n", e.localizedDescription.UTF8String ?: "?");
         static NSString *names[7] = {@"ambient_keep", @"ambient_mean", @"ambient_place", @"ambient_gather", @"ambient_raise", @"ambient_air", @"ambient_hold"};
         for (int i = 0; i < 7; i++) {

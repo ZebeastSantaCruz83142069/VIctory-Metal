@@ -1232,6 +1232,17 @@ fn srv_swizzle(format: u64, mapping: u32, opaque_x8: bool) -> u64 {
 /// texture `resource` with D3D12 view description `desc` (none: all of it
 /// in its own format): its Metal view's id. The texture is listed for the
 /// uploads before submissions (`crate::metal::texture::refresh_viewed`).
+/// `VICTORY_METAL_VIEW_TOP_MIP=<n>` ([`texture_entry`]): `None` unless set
+/// to a whole number from 1.
+fn view_top_mip() -> Option<u32> {
+    static N: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("VICTORY_METAL_VIEW_TOP_MIP").ok()?.trim().parse::<u32>().ok().filter(|&n| n >= 1)?;
+        tracing::info!(n, "VICTORY_METAL_VIEW_TOP_MIP: shader views hold at most this many levels (diagnostics)");
+        Some(n)
+    })
+}
+
 fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta: &mut SlotMeta) -> Option<Entry> {
     use crate::metal::format;
     // In the view's format where Metal views the texture's so, else the
@@ -1377,6 +1388,15 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
     // console/D3D12 descriptors frequently pass 15 / 4095 for "all remaining".
     let level = level.min(t.mips.saturating_sub(1));
     let levels = levels.min(t.mips.saturating_sub(level)).max(1);
+    // `VICTORY_METAL_VIEW_TOP_MIP=<n>` (diagnostics, off by default): shader
+    // views hold at most `n` levels from their most detailed one, so a far or
+    // grazing look samples the finest levels (aliasing) instead of the
+    // coarse ones: tells whether texture garbage seen only at a distance
+    // lives in a texture's coarse levels.
+    let levels = match view_top_mip() {
+        Some(n) if !unordered => levels.min(n),
+        _ => levels,
+    };
     crate::metal::texture::note_viewed_mip(&t, level);
     let max_slices = if t.kind == 7 { 1 } else { t.depth_or_layers.max(1) };
     let slice = if t.kind == 7 { 0 } else { slice.min(max_slices.saturating_sub(1)) };
