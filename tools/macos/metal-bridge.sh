@@ -596,6 +596,7 @@ static void pt_present(void)
     pt.frames++;
     pt_report();
 }
+static void mm_present(void);  // VICTORY_METAL_MESH_MERGE=report (mm_note, below the command kinds)
 
 static u64 now_ns(void)
 {
@@ -1110,6 +1111,7 @@ static NTSTATUS present(void *p)
         rf_unjoined_n = 0; rf_last_kind = -1; rf_present_since = 1; rf_last_split = 0;
         ab_present();
         pt_present();
+        mm_present();
         if (pipeline) {
             [encoder setRenderPipelineState:pipeline];
             [encoder setFragmentTexture:OBJ(a->texture) atIndex:0];
@@ -2490,6 +2492,122 @@ enum {
     K_EXPAND_RECTS_INDIRECT = 26, // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
     K_CHAIN = 27,    // VICTORY_METAL_QUEUE_CHAINS: the title queue of what follows: chain index, D3D12 list type, flags
 };
+
+// VICTORY_METAL_MESH_MERGE=report (diagnostics, off by default): what the title's mesh ExecuteIndirects look like in the
+// command stream, to see whether neighbouring ones could be one draw. The title issues about 3,000 of them a frame, each
+// with ONE record (ExecuteIndirect stats: commands == record slots), and the GPU spends ~3.8 us on each (meshbench). Every
+// mesh K_INDIRECT is compared with the one before it in the same render pass: a run goes on while nothing but the same
+// pipeline, depth-stencil state and K_ARGS bytes (mesh and pixel stage) lie between them, since one draw could then take
+// both records; otherwise a new run starts, for the first reason that applies. Printed every 5 s: the reasons, the run
+// lengths (counted in commands, so "16-63: 900" means 900 commands sit in runs that long), and for runs that only the mesh
+// stage's arguments broke, how many of their 32-bit words changed. All of it runs under submit_lock.
+#define MM_ARGS_MAX 512
+static int mm_report_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("VICTORY_METAL_MESH_MERGE");
+        on = e && !strcmp(e, "report");
+        if (on) fprintf(stderr, "victory_metal: mesh merge report on (VICTORY_METAL_MESH_MERGE=report): every 5 s\n");
+    }
+    return on;
+}
+static struct mm_stats {
+    u64 frames, total, starts, first, other, pipe, dstate, margs, fargs, same, same_contig, contig, many, counted;
+    u64 other_kind[32];
+    u64 run_hist[7], wdiff_hist[7], runs;
+} mm;
+static struct mm_track {
+    int have; u64 pipe, dstate; u64 other_kind;
+    uint8_t margs[MM_ARGS_MAX], fargs[MM_ARGS_MAX], pmargs[MM_ARGS_MAX], pfargs[MM_ARGS_MAX];
+    u64 mlen, flen, pmlen, pflen, mheap[2], fheap[2], pmheap[2], pfheap[2];
+    u64 run, in_buf, in_off, in_next;
+} mmt;
+static void mm_run_end(void)
+{
+    if (!mmt.run) return;
+    u64 r = mmt.run;
+    mm.run_hist[r == 1 ? 0 : r < 4 ? 1 : r < 8 ? 2 : r < 16 ? 3 : r < 64 ? 4 : r < 256 ? 5 : 6] += r;
+    mm.runs++;
+    mmt.run = 0;
+}
+static void mm_note(u64 kind, u64 len, const u64 *o, u64 cur_pipe, u64 cur_dstate)
+{
+    switch (kind) {
+    case K_ARGS:
+        if (len == 6 && (o[0] == 1 || o[0] == 2)) {
+            u64 n = o[2] < MM_ARGS_MAX ? o[2] : MM_ARGS_MAX;
+            if (o[0] == 2) { memcpy(mmt.margs, (const void *)(uintptr_t)o[1], n); mmt.mlen = o[2]; mmt.mheap[0] = o[3]; mmt.mheap[1] = o[4]; }
+            else { memcpy(mmt.fargs, (const void *)(uintptr_t)o[1], n); mmt.flen = o[2]; mmt.fheap[0] = o[3]; mmt.fheap[1] = o[4]; }
+            return;
+        }
+        break;
+    case K_RENDER_PIPELINE:
+        return;
+    case K_PASS: case K_END_PASS:
+        mm_run_end();
+        mmt.have = 0; mmt.other_kind = 0;
+        return;
+    case K_INDIRECT:
+        if (len == 17 && o[0] == 3) {
+            mm.total++;
+            if (o[4] > 1) mm.many++;
+            if (o[5]) mm.counted++;
+            int cont = mmt.have && o[1] == mmt.in_buf && o[2] == mmt.in_next;
+            if (cont) mm.contig++;
+            u64 mn = mmt.mlen < MM_ARGS_MAX ? mmt.mlen : MM_ARGS_MAX, fn = mmt.flen < MM_ARGS_MAX ? mmt.flen : MM_ARGS_MAX;
+            int new_run = 1;
+            if (!mmt.have) mm.first++;
+            else if (mmt.other_kind) { mm.other++; mm.other_kind[mmt.other_kind & 31]++; }
+            else if (cur_pipe != mmt.pipe) mm.pipe++;
+            else if (cur_dstate != mmt.dstate) mm.dstate++;
+            else if (mmt.mlen != mmt.pmlen || mmt.mheap[0] != mmt.pmheap[0] || mmt.mheap[1] != mmt.pmheap[1] || memcmp(mmt.margs, mmt.pmargs, mn)) {
+                mm.margs++;
+                if (mmt.mlen == mmt.pmlen) {
+                    u64 w = 0;
+                    for (u64 i = 0; i + 4 <= mn; i += 4) w += memcmp(mmt.margs + i, mmt.pmargs + i, 4) != 0;
+                    mm.wdiff_hist[w == 0 ? 0 : w == 1 ? 1 : w == 2 ? 2 : w <= 4 ? 3 : w <= 8 ? 4 : w <= 16 ? 5 : 6]++;
+                }
+            }
+            else if (mmt.flen != mmt.pflen || mmt.fheap[0] != mmt.pfheap[0] || mmt.fheap[1] != mmt.pfheap[1] || memcmp(mmt.fargs, mmt.pfargs, fn)) mm.fargs++;
+            else { mm.same++; if (cont) mm.same_contig++; new_run = 0; }
+            if (new_run) { mm_run_end(); mm.starts++; }
+            mmt.run++;
+            memcpy(mmt.pmargs, mmt.margs, mn); memcpy(mmt.pfargs, mmt.fargs, fn);
+            mmt.pmlen = mmt.mlen; mmt.pflen = mmt.flen;
+            mmt.pmheap[0] = mmt.mheap[0]; mmt.pmheap[1] = mmt.mheap[1]; mmt.pfheap[0] = mmt.fheap[0]; mmt.pfheap[1] = mmt.fheap[1];
+            mmt.pipe = cur_pipe; mmt.dstate = cur_dstate; mmt.have = 1; mmt.other_kind = 0;
+            mmt.in_buf = o[1]; mmt.in_off = o[2]; mmt.in_next = o[2] + o[3] * o[4];
+            return;
+        }
+        break;
+    }
+    if (!mmt.other_kind) mmt.other_kind = kind;
+}
+static void mm_present(void)
+{
+    if (!mm_report_on()) return;
+    static u64 last;
+    mm.frames++;
+    u64 now = now_ns();
+    if (!last) { last = now; memset(&mm, 0, sizeof mm); return; }
+    if (now - last < 5000000000ull) return;
+    last = now;
+    mm_run_end();
+    const double F = mm.frames ? (double)mm.frames : 1.0;
+    fprintf(stderr, "victory_metal: mesh ExecuteIndirect runs (5 s, %llu frames): %llu commands (%.0f a frame), %llu runs; same state as the previous command %llu (%.1f %%, records contiguous %llu); "
+            "run starts %llu: first in pass %llu, other command %llu, pipeline %llu, depth state %llu, mesh args %llu, pixel args %llu; records > 1: %llu, counted: %llu, source contiguous: %llu\n",
+            mm.frames, mm.total, mm.total / F, mm.runs, mm.same, mm.total ? 100.0 * mm.same / mm.total : 0.0, mm.same_contig,
+            mm.starts, mm.first, mm.other, mm.pipe, mm.dstate, mm.margs, mm.fargs, mm.many, mm.counted, mm.contig);
+    fprintf(stderr, "victory_metal: mesh ExecuteIndirect runs: commands by run length: 1: %llu; 2-3: %llu; 4-7: %llu; 8-15: %llu; 16-63: %llu; 64-255: %llu; 256+: %llu\n",
+            mm.run_hist[0], mm.run_hist[1], mm.run_hist[2], mm.run_hist[3], mm.run_hist[4], mm.run_hist[5], mm.run_hist[6]);
+    fprintf(stderr, "victory_metal: mesh ExecuteIndirect runs: mesh args changed by 32-bit words (same length): 0: %llu; 1: %llu; 2: %llu; 3-4: %llu; 5-8: %llu; 9-16: %llu; 17+: %llu\n",
+            mm.wdiff_hist[0], mm.wdiff_hist[1], mm.wdiff_hist[2], mm.wdiff_hist[3], mm.wdiff_hist[4], mm.wdiff_hist[5], mm.wdiff_hist[6]);
+    char line[400]; int n = snprintf(line, sizeof line, "victory_metal: mesh ExecuteIndirect runs: runs ended by another command, by its kind:");
+    for (int k = 0; k < 32; k++) if (mm.other_kind[k] && n < (int)sizeof line - 40) n += snprintf(line + n, sizeof line - n, " %d: %llu;", k, mm.other_kind[k]);
+    fprintf(stderr, "%s\n", line);
+    memset(&mm, 0, sizeof mm);
+}
 
 // Indirect records are clamped on the GPU before they run, as the D3D12
 // path clamps them (src/indirect-clamp.hlsl, the same rules): vertex and
@@ -4229,6 +4347,7 @@ static NTSTATUS submit(void *p)
         u64 cur_begin[52], prev_begin[52];
         int have_cur = 0, adj = 0;
         const int pt_trace = pt_on();  // VICTORY_METAL_PASS_TRAFFIC: what ran before the next pass (pt_track)
+        const int mm_trace = mm_report_on();  // VICTORY_METAL_MESH_MERGE=report: how alike neighbouring mesh ExecuteIndirects are (mm_note)
         int pt_enc = 0, pt_bar = 0;
         while (at < a->words) {
             u64 header = w[at];
@@ -4238,6 +4357,7 @@ static NTSTATUS submit(void *p)
             rf_op_title = kind == K_DISPATCH || kind == K_INDIRECT || kind == K_CLEAR_UAV;
             if (kind != K_PASS && kind != K_END_PASS) { if (adj && kind == K_BARRIER) atomic_fetch_add(&bp_bar, 1); adj = 0; }
             if (pt_trace) pt_track(kind, len, o, &pt_enc, &pt_bar);
+            if (mm_trace) mm_note(kind, len, o, cur_rpipe, cur_rdstate);
             if (kind != K_DISPATCH && kind != K_BARRIER) pair_last = 0;  // other work between: not back to back
             if (gt_cur && gt_cur->kind == 1 && render
                 && (kind == K_DRAW || kind == K_DRAW_INDEXED || kind == K_DRAW_MESH || kind == K_DRAW_GEOMETRY))
