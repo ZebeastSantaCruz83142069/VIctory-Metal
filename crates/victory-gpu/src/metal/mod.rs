@@ -8,6 +8,7 @@
 //! stream directly into Metal command buffers and `CAMetalLayer`.
 
 mod bridge;
+pub(crate) mod fault_scan;
 pub(crate) mod format;
 pub(crate) mod memory;
 pub(crate) mod pages;
@@ -114,6 +115,7 @@ fn make() -> Result<Metal, String> {
     crate::alpha_light::announce();
     crate::exposure_rate::announce();
     crate::texback::announce();
+    fault_scan::start();
     Ok(Metal { bridge, presenting: Mutex::new(Presenting::default()) })
 }
 

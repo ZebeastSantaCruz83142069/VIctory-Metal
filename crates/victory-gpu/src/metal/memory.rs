@@ -125,6 +125,7 @@ pub(crate) fn resolve(va: u64, len: u64) -> (super::Handle, u64, u64, u64, Optio
 /// Resolves a root SRV/UAV read through a heap pair slot (`ROOT_SRV_VIEW` /
 /// `ROOT_UAV_VIEW` / `ROOT_VIEW_OFFSET`), spanning contiguous mapped wraps so
 /// shaders reading past a single 64 KiB physical-page view stay in bounds.
+#[track_caller]
 pub(crate) fn resolve_root_view(va: u64) -> (super::Handle, u64, u64, u64, Option<u32>) {
     match translate_root_view(va) {
         Some(p) => (p.handle, p.offset, p.wrap_offset, p.gpu, p.id),
@@ -138,6 +139,7 @@ pub(crate) fn resolve_root_view(va: u64) -> (super::Handle, u64, u64, u64, Optio
 /// contiguous mapped run (up to the enclosing title buffer or a 16–32 MiB
 /// aligned window, stopping at any unmapped gap) and ensures the span has a
 /// heap pair slot (`Place::id`).
+#[track_caller]
 pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
     const CHUNK: u64 = 16 << 20;
     const MAX_BUF: u64 = 32 << 20;
@@ -212,8 +214,78 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
     };
     if let Some(p) = found {
         collect(p.handle);
+        if super::fault_scan::on() {
+            super::fault_scan::note(std::panic::Location::caller(), va, 0, &p, super::fault_scan::Kind::RootPair);
+        }
     }
     found
+}
+
+/// `VICTORY_METAL_FAULT_SCAN`: the wrap holding title address `va` (start, length, the GPU address of `va`), with no
+/// side effects.
+pub(crate) fn peek(va: u64) -> Option<(u64, u64, u64)> {
+    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let (&start, w) = map.range(..=va as usize).next_back()?;
+    let offset = va as usize - start;
+    (offset < w.len).then(|| (start as u64, w.len as u64, w.gpu + offset as u64))
+}
+
+/// `VICTORY_METAL_FAULT_SCAN`: the wraps and spans whose GPU range holds `addr`, else the nearest below and above
+/// it, each with the title address `addr` would stand for in it and what holds that address now.
+pub(crate) fn fault_lines(addr: u64, out: &mut Vec<String>) {
+    /// (title address, length, GPU address, handle, base offset, owned, pair id)
+    type Item = (usize, usize, u64, Handle, usize, bool, Option<u32>);
+    fn scan(what: &str, items: impl Iterator<Item = Item>, addr: u64, out: &mut Vec<String>) {
+        let (mut inside, mut below, mut above): (Vec<Item>, Option<(u64, Item)>, Option<(u64, Item)>) = (Vec::new(), None, None);
+        let mut n = 0usize;
+        for it in items {
+            n += 1;
+            let (_, len, gpu, ..) = it;
+            let end = gpu + len as u64;
+            if addr >= gpu && addr < end {
+                inside.push(it);
+            } else if end <= addr {
+                let d = addr - end;
+                if below.is_none_or(|(bd, _)| d < bd) {
+                    below = Some((d, it));
+                }
+            } else {
+                let d = gpu - addr;
+                if above.is_none_or(|(ad, _)| d < ad) {
+                    above = Some((d, it));
+                }
+            }
+        }
+        let describe = |how: String, (va, len, gpu, handle, base, owned, id): Item| {
+            let meant = (va as u64).wrapping_add(addr.wrapping_sub(gpu));
+            let now = peek(meant)
+                .map_or_else(|| "no wrap holds it now".to_string(), |(s, l, g)| format!("wrap {s:#x}+{l:#x} holds it now at GPU {g:#x}"));
+            format!(
+                "{what} {how}: title {va:#x}+{len:#x} at GPU {gpu:#x} (handle {handle:#x}, base {base:#x}, owned {owned}, pair {id:?}); the address stands for title {meant:#x}: {now}"
+            )
+        };
+        out.push(format!("{what}s: {n}, {} hold the address", inside.len()));
+        for it in inside.into_iter().take(8) {
+            out.push(describe("HOLDS it".into(), it));
+        }
+        if let Some((d, it)) = below {
+            out.push(describe(format!("nearest below ({d:#x} past its end)"), it));
+        }
+        if let Some((d, it)) = above {
+            out.push(describe(format!("nearest above ({d:#x} before its start)"), it));
+        }
+    }
+    // Copied out first: `scan` takes `WRAPS` again (`peek`), and `remove_in` takes `SPANS` under `WRAPS`.
+    let wraps: Vec<Item> = {
+        let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+        map.iter().map(|(&s, w)| (s, w.len, w.gpu, w.handle, w.base_offset, w.owned, w.id)).collect()
+    };
+    scan("wrap", wraps.into_iter(), addr, out);
+    let spans: Vec<Item> = {
+        let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
+        spans.iter().map(|(&(s, _), w)| (s, w.len, w.gpu, w.handle, w.base_offset, w.owned, w.id)).collect()
+    };
+    scan("span", spans.into_iter(), addr, out);
 }
 
 /// Finds or builds a span covering `[va, run_end)` with an allocated heap pair
@@ -517,6 +589,10 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
     };
     if let Some(p) = found {
         collect(p.handle);
+        if super::fault_scan::on() {
+            let kind = if is_single { super::fault_scan::Kind::Wrap } else { super::fault_scan::Kind::Span };
+            super::fault_scan::note(std::panic::Location::caller(), va, len, &p, kind);
+        }
         if is_single && (p.left as u64) >= len && p.wrap_offset <= va && p.wrap_offset <= p.offset && p.wrap_offset <= p.gpu {
             WRAP_CACHE.with(|c| {
                 let mut c = c.borrow_mut();
