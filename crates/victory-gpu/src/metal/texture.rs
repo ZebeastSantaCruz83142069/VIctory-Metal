@@ -1268,6 +1268,85 @@ fn read_span(dst: &mut [u8], start: usize, a: usize, b: usize, unmapped: &BTreeS
     }
 }
 
+/// Whether page slice `[olo, ohi)` has at least one intersecting active
+/// subresource (past `drop_mips`) and every intersecting active subresource has
+/// already been hashed (`hashes[sub] != 0`) and did not fail in this pass.
+/// Prevents certifying a page that still shares space with an un-uploaded or
+/// failed subresource (such as a fine mip hidden by `min_viewed_mip`).
+fn page_ready_for_hash(
+    olo: usize,
+    ohi: usize,
+    sub_count: usize,
+    mips: u32,
+    drop_mips: u32,
+    hashes: &[u64],
+    failed_subs: &[usize],
+    span: impl Fn(usize) -> (usize, usize),
+) -> bool {
+    if mips == 0 || olo >= ohi {
+        return false;
+    }
+    let mut any = false;
+    for sub in 0..sub_count {
+        if sub as u32 % mips < drop_mips {
+            continue;
+        }
+        let (sa, sb) = span(sub);
+        if olo < sb && sa < ohi {
+            any = true;
+            if hashes.get(sub).copied().unwrap_or(0) == 0 || failed_subs.contains(&sub) {
+                return false;
+            }
+        }
+    }
+    any
+}
+
+/// Copies any sub-ranges of `[olo, ohi)` not already read in `read_spans` from
+/// title memory into `tiled`, preserving already-read bytes untouched so a
+/// concurrent title write cannot hide behind the recorded page hash.
+fn fill_uncovered_page_bytes(
+    tiled: &mut [u8],
+    memory: usize,
+    olo: usize,
+    ohi: usize,
+    read_spans: &[(usize, usize)],
+) {
+    if olo >= ohi || read_spans.iter().any(|&(ra, rb)| ra <= olo && ohi <= rb) {
+        return;
+    }
+    let mut stack = [(0usize, 0usize); 16];
+    let mut len = 0usize;
+    let mut heap: Vec<(usize, usize)> = Vec::new();
+    for &(ra, rb) in read_spans {
+        let a = ra.max(olo);
+        let b = rb.min(ohi);
+        if a < b {
+            if heap.is_empty() && len < stack.len() {
+                stack[len] = (a, b);
+                len += 1;
+            } else {
+                if heap.is_empty() {
+                    heap.extend_from_slice(&stack[..len]);
+                }
+                heap.push((a, b));
+            }
+        }
+    }
+    let spans: &mut [(usize, usize)] = if heap.is_empty() { &mut stack[..len] } else { &mut heap };
+    spans.sort_unstable_by_key(|&(a, _)| a);
+    let mut cur = olo;
+    for &(a, b) in spans.iter() {
+        if a > cur {
+            crate::host::copy_mapped(tiled[cur..a].as_mut_ptr(), (memory + cur) as *const u8, a - cur, false);
+        }
+        cur = cur.max(b);
+    }
+    if cur < ohi {
+        crate::host::copy_mapped(tiled[cur..ohi].as_mut_ptr(), (memory + cur) as *const u8, ohi - cur, false);
+    }
+}
+
 fn retry_texture_staging() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_RETRY_TEXTURE_STAGING"))
@@ -1772,16 +1851,37 @@ impl MetalTexture {
             }
             st.hashes[sub] = hash;
             st.gpu_subs.insert(sub);
-            // Pages wholly inside it: hashed as they are, so a later write
-            // there shows as a change and nothing else does.
+            // Pages intersecting it: wholly contained pages hash straight from
+            // `bytes`; shared/sub-page pages hash once every active intersecting
+            // subresource has a recorded hash (overlaying `bytes` over `[a, b)`).
             let page = crate::watch::PAGE;
+            let len = layout.size as usize;
             let first_page = memory / page;
-            if hash != 1 {
-                for p in (memory + a).div_ceil(page)..(memory + b) / page {
-                    let pi = p - first_page;
-                    if pi < st.page_hashes.len() {
-                        let (lo, hi) = (p * page - memory - a, (p + 1) * page - memory - a);
-                        st.page_hashes[pi] = hash_bytes(&bytes[lo..hi]);
+            if hash != 1 && !st.page_hashes.is_empty() {
+                let p0 = (memory + a) / page;
+                let p1 = (memory + b).div_ceil(page);
+                let mut page_buf = Vec::new();
+                for p in p0..p1 {
+                    let Some(pi) = p.checked_sub(first_page).filter(|&pi| pi < st.page_hashes.len()) else {
+                        continue;
+                    };
+                    let (olo, ohi) = ((p * page).max(memory) - memory, ((p + 1) * page).min(memory + len) - memory);
+                    if olo >= a && ohi <= b {
+                        st.page_hashes[pi] = hash_bytes(&bytes[olo - a..ohi - a]);
+                    } else if !st.unmapped.contains(&p)
+                        && page_ready_for_hash(olo, ohi, count, mips, self.drop, &st.hashes, &[], |s| {
+                            self.spans.get(s).copied().unwrap_or((0, len))
+                        })
+                    {
+                        page_buf.resize(ohi - olo, 0);
+                        if crate::host::read_into((memory + olo) as *const u8, &mut page_buf) {
+                            let ov_lo = a.max(olo);
+                            let ov_hi = b.min(ohi);
+                            if ov_lo < ov_hi {
+                                page_buf[ov_lo - olo..ov_hi - olo].copy_from_slice(&bytes[ov_lo - a..ov_hi - a]);
+                            }
+                            st.page_hashes[pi] = hash_bytes(&page_buf);
+                        }
                     }
                 }
             }
@@ -1971,6 +2071,7 @@ impl MetalTexture {
         let mut changed_pages: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut plan: Vec<(usize, Band)> = Vec::new();
         let mut first_upload_subs: Vec<usize> = Vec::new();
+        let mut unmapped_first_subs: Vec<usize> = Vec::new();
         let initialize_zeros = zero_unmapped();
         if is_tracked {
             for &(f, e) in copy {
@@ -2071,22 +2172,16 @@ impl MetalTexture {
                 if gpu_sub && (!tried || st.hashes[sub] == 0) {
                     // Whole, before the texture's first upload too: the hash
                     // below says whether the title wrote it since the copy.
+                    if !tried {
+                        first_upload_subs.push(sub);
+                    }
                     plan.push((sub, None));
                     continue;
                 }
                 if !tried || st.hashes[sub] == 0 {
                     if !initialize_zeros && unmapped_all {
                         st.hashes[sub] = 1;
-                        let p0 = (memory + a) / page;
-                        let p1 = (memory + b).div_ceil(page);
-                        for p in p0..p1 {
-                            if p >= first_page && p - first_page < num_pages {
-                                let (olo, ohi) = page_range(p - first_page);
-                                if olo >= a && ohi <= b {
-                                    st.page_hashes[p - first_page] = 1;
-                                }
-                            }
-                        }
+                        unmapped_first_subs.push(sub);
                         continue;
                     }
                     first_upload_subs.push(sub);
@@ -2148,11 +2243,38 @@ impl MetalTexture {
         if self.drop > 0 {
             plan.retain(|&(sub, _)| sub as u32 % mips >= self.drop);
             first_upload_subs.retain(|&sub| sub as u32 % mips >= self.drop);
+            unmapped_first_subs.retain(|&sub| sub as u32 % mips >= self.drop);
         }
         if plan.is_empty() {
-            if is_tracked && tried {
-                for &(pi, _, _, h) in &changed_pages {
-                    st.page_hashes[pi] = h;
+            if is_tracked {
+                if !unmapped_first_subs.is_empty() {
+                    let mut candidate_pages: Vec<usize> = Vec::new();
+                    for sub in unmapped_first_subs {
+                        let (a, b) = span(sub);
+                        let p0 = (memory + a) / page;
+                        let p1 = (memory + b).div_ceil(page);
+                        for p in p0..p1 {
+                            if p >= first_page && p - first_page < num_pages {
+                                candidate_pages.push(p - first_page);
+                            }
+                        }
+                    }
+                    candidate_pages.sort_unstable();
+                    candidate_pages.dedup();
+                    for pi in candidate_pages {
+                        let p = first_page + pi;
+                        let (olo, ohi) = page_range(pi);
+                        if st.unmapped.contains(&p)
+                            && page_ready_for_hash(olo, ohi, sub_count, mips, self.drop, &st.hashes, &[], span)
+                        {
+                            st.page_hashes[pi] = 1;
+                        }
+                    }
+                }
+                if tried {
+                    for &(pi, _, _, h) in &changed_pages {
+                        st.page_hashes[pi] = h;
+                    }
                 }
             }
             self.tried.store(true, Ordering::Relaxed);
@@ -2345,9 +2467,12 @@ impl MetalTexture {
                 }
             }
             if is_tracked {
-                // Record page hashes for newly uploaded full subresources (only pages
-                // wholly contained inside that subresource's span).
-                for sub in first_upload_subs {
+                // Record page hashes for every page intersecting newly uploaded
+                // (or newly marked-unmapped) subresources once all active
+                // subresources on that page have been uploaded without error,
+                // including sub-page coarse mips and mip tails.
+                let mut candidate_pages: Vec<usize> = Vec::new();
+                for sub in first_upload_subs.into_iter().chain(unmapped_first_subs) {
                     if failed_subs.contains(&sub) {
                         continue;
                     }
@@ -2356,17 +2481,24 @@ impl MetalTexture {
                     let p1 = (memory + b).div_ceil(page);
                     for p in p0..p1 {
                         if p >= first_page && p - first_page < num_pages {
-                            let pi = p - first_page;
-                            let (olo, ohi) = page_range(pi);
-                            if olo >= a && ohi <= b {
-                                st.page_hashes[pi] = if st.unmapped.contains(&p) {
-                                    1
-                                } else {
-                                    hash_bytes(&tiled[olo..ohi])
-                                };
-                            }
+                            candidate_pages.push(p - first_page);
                         }
                     }
+                }
+                candidate_pages.sort_unstable();
+                candidate_pages.dedup();
+                for pi in candidate_pages {
+                    let p = first_page + pi;
+                    let (olo, ohi) = page_range(pi);
+                    if !page_ready_for_hash(olo, ohi, sub_count, mips, self.drop, &st.hashes, &failed_subs, span) {
+                        continue;
+                    }
+                    st.page_hashes[pi] = if st.unmapped.contains(&p) {
+                        1
+                    } else {
+                        fill_uncovered_page_bytes(tiled, memory, olo, ohi, &read_spans);
+                        hash_bytes(&tiled[olo..ohi])
+                    };
                 }
                 // Commit changed page hashes unless an overlapping subresource failed.
                 for &(pi, olo, ohi, h) in &changed_pages {
@@ -2913,5 +3045,140 @@ mod tests {
             // SAFETY: ours, no longer used.
             unsafe { VirtualFree(mem.cast(), 0, MEM_RELEASE) };
         }
+    }
+
+    #[test]
+    fn page_ready_for_hash_requires_every_active_intersecting_subresource() {
+        // Three subresources sharing one 64 KiB page: mip 0 [0..16384), mip 1 [16384..20480), mip 2 [20480..22528).
+        let spans = [(0usize, 16384usize), (16384, 20480), (20480, 22528)];
+        let span = |s: usize| spans[s];
+        // All uploaded, none failed -> ready.
+        assert!(page_ready_for_hash(0, 65536, 3, 3, 0, &[10, 20, 30], &[], span));
+        // One intersecting mip still un-uploaded (hash == 0) -> NOT ready.
+        assert!(!page_ready_for_hash(0, 65536, 3, 3, 0, &[0, 20, 30], &[], span));
+        // One intersecting mip failed -> NOT ready.
+        assert!(!page_ready_for_hash(0, 65536, 3, 3, 0, &[10, 20, 30], &[2], span));
+        // Dropped top mip (drop=1) does not block mips 1..2 on the shared page.
+        assert!(page_ready_for_hash(0, 65536, 3, 3, 1, &[0, 20, 30], &[], span));
+        // Page with no intersecting active subresources -> NOT ready.
+        assert!(!page_ready_for_hash(32768, 65536, 3, 3, 0, &[10, 20, 30], &[], span));
+        // Empty page range or zero mips -> NOT ready.
+        assert!(!page_ready_for_hash(0, 0, 3, 3, 0, &[10, 20, 30], &[], span));
+        assert!(!page_ready_for_hash(0, 65536, 3, 0, 0, &[10, 20, 30], &[], span));
+    }
+
+    #[test]
+    fn sub_page_coarse_mips_record_page_hashes_and_audit_detects_mutations() {
+        let name = "sub_page_coarse_mips_record_page_hashes_and_audit_detects_mutations";
+        if super::super::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        let page = crate::watch::PAGE;
+
+        // 1) Multi-mip tiled BC7 texture (256x256, 8 mips): coarse mips are < 64 KiB
+        // and share pages. Initial upload must populate page_hashes for every page,
+        // and stale_pages (used by audit_pages) must catch a sub-page coarse-mip mutation.
+        let bc_res = crate::resource::test_texture(256, 256, 98, 0);
+        let (_, mut bc_desc) = crate::resource::texture_memory(bc_res).expect("BC7 desc");
+        bc_desc.mip_levels = 8;
+        let bc_layout = crate::resource::texture_layout(&bc_desc).expect("BC7 layout").planes[0].layout.clone();
+        let bc_mem = crate::watch::tests::pool((bc_layout.size as usize).div_ceil(page));
+        // SAFETY: own write-watched pool covering `bc_layout.size` bytes.
+        unsafe {
+            let s = std::slice::from_raw_parts_mut(bc_mem as *mut u8, bc_layout.size as usize);
+            for (i, b) in s.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(29) ^ (i >> 4)) | 1) as u8;
+            }
+        }
+        let bc_tex = make(bc_mem, &bc_desc, 0).expect("Metal BC7 texture");
+        assert!(bc_tex.ensure_tracked());
+        let coarse_sub = (0..bc_tex.spans.len())
+            .find(|&s| {
+                let (a, b) = bc_tex.spans[s];
+                b > a && b - a < page
+            })
+            .expect("BC7 8-mip texture must have sub-page coarse mips");
+        let mut stream = Stream::default();
+        let staging = bc_tex.refresh(100, &mut stream);
+        assert!(staging.is_some());
+        drop(staging);
+        let page_count = {
+            let st = bc_tex.state.lock().unwrap();
+            assert!(!st.page_hashes.is_empty());
+            assert!(
+                st.page_hashes.iter().all(|&h| h != 0),
+                "every page including sub-page coarse mips must have a non-zero page hash: {:?}",
+                st.page_hashes
+            );
+            st.page_hashes.len()
+        };
+        let mut scratch = Vec::new();
+        let (stale_clean, compared, _) = bc_tex.stale_pages(&mut scratch).expect("audit after initial upload");
+        assert_eq!(compared, page_count);
+        assert!(stale_clean.is_empty(), "unchanged texture must report no stale pages");
+
+        // Mutate a byte inside the sub-page coarse mip and verify audit detects it.
+        let target_addr = bc_mem + bc_tex.spans[coarse_sub].0;
+        // SAFETY: `target_addr` lies inside our write-watched allocation.
+        unsafe {
+            let p = target_addr as *mut u8;
+            p.write_volatile(p.read_volatile() ^ 0xff);
+        }
+        let (stale_dirty, compared_dirty, _) = bc_tex.stale_pages(&mut scratch).expect("audit after coarse mutation");
+        assert_eq!(compared_dirty, page_count);
+        assert!(
+            stale_dirty.iter().any(|&(lo, hi)| lo <= target_addr && target_addr < hi),
+            "audit must detect mutation inside sub-page coarse mip {coarse_sub} at {target_addr:#x}; got {stale_dirty:?}"
+        );
+        drop(bc_tex);
+        crate::object::release_ref(bc_res);
+        crate::watch::tests::free(bc_mem);
+
+        // 2) Shared page safety: 64x64 RGBA8 with 2 mips (both fit in one 64 KiB page).
+        // When only mip 1 is uploaded (`min_viewed_mip = 1`), page_hashes[0] MUST remain 0
+        // because mip 0 on the same page is not uploaded yet; once mip 0 uploads too,
+        // page_hashes[0] becomes non-zero and audit detects mutations on either mip.
+        let sh_res = crate::resource::test_texture(64, 64, 28, 1);
+        let (_, mut sh_desc) = crate::resource::texture_memory(sh_res).expect("RGBA8 desc");
+        sh_desc.mip_levels = 2;
+        let sh_layout = crate::resource::texture_layout(&sh_desc).expect("RGBA8 layout").planes[0].layout.clone();
+        assert!(sh_layout.size as usize <= page, "both mips must share page 0");
+        let sh_mem = crate::watch::tests::pool(1);
+        // SAFETY: own 1-page write-watched pool.
+        unsafe { std::ptr::write_bytes(sh_mem as *mut u8, 0x3c, sh_layout.size as usize) };
+        let sh_tex = make(sh_mem, &sh_desc, 0).expect("Metal 2-mip RGBA8 texture");
+        assert!(sh_tex.ensure_tracked());
+        sh_tex.min_viewed_mip.store(1, Ordering::Release);
+        let mut stream2 = Stream::default();
+        let st1 = sh_tex.refresh(101, &mut stream2);
+        assert!(st1.is_some());
+        drop(st1);
+        {
+            let st = sh_tex.state.lock().unwrap();
+            assert_eq!(st.hashes[0], 0, "mip 0 not yet uploaded");
+            assert_ne!(st.hashes[1], 0, "mip 1 uploaded");
+            assert_eq!(st.page_hashes[0], 0, "shared page must NOT be hashed while mip 0 is un-uploaded");
+        }
+        sh_tex.min_viewed_mip.store(0, Ordering::Release);
+        sh_tex.needs_mip_upload.store(true, Ordering::Release);
+        let st2 = sh_tex.refresh(102, &mut stream2);
+        assert!(st2.is_some());
+        drop(st2);
+        {
+            let st = sh_tex.state.lock().unwrap();
+            assert_ne!(st.hashes[0], 0);
+            assert_ne!(st.hashes[1], 0);
+            assert_ne!(st.page_hashes[0], 0, "shared page must be hashed once all mips on it are uploaded");
+        }
+        let mip1_addr = sh_mem + sh_tex.spans[1].0;
+        // SAFETY: `mip1_addr` lies inside our write-watched page.
+        unsafe { (mip1_addr as *mut u8).write_volatile(0x99) };
+        let (stale_sh, compared_sh, _) = sh_tex.stale_pages(&mut scratch).expect("audit after shared-page mutation");
+        assert_eq!(compared_sh, 1);
+        assert!(stale_sh.iter().any(|&(lo, hi)| lo <= mip1_addr && mip1_addr < hi));
+        drop(sh_tex);
+        crate::object::release_ref(sh_res);
+        crate::watch::tests::free(sh_mem);
     }
 }

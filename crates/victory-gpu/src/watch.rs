@@ -2030,6 +2030,17 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     }
 }
 
+/// Tracked pages in `[at, at + len)`, nothing marked
+/// (`VICTORY_METAL_UAV_WATCH_LOG` diagnostics, `crate::uav_watch`).
+pub(crate) fn tracked_pages(at: usize, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    let g = guards_read();
+    g.holders.range(first..last).count()
+}
+
 /// Shaders wrote aliased title memory `[at, at + len)` (`crate::alias`):
 /// every tracker holding its pages (textures' staging, heaps, other host
 /// copies), and the pages showing the same memory elsewhere, sees them

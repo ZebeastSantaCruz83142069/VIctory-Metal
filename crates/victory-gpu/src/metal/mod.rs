@@ -469,6 +469,8 @@ impl Metal {
             crate::shader_ab::report();
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
+            crate::ray_skip::log(frames);
+            crate::uav_watch::log(frames);
             let times = std::mem::take(&mut p.times_ms);
             let times = times.iter().map(|t| format!("{t:.1}")).collect::<Vec<_>>().join(" ");
             tracing::info!(

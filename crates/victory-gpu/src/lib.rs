@@ -140,6 +140,9 @@ mod ranges;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod ray_skip;
+// Its rules are plain std, so their tests run everywhere.
+#[cfg(any(windows, test))]
+mod uav_watch;
 #[cfg(any(windows, test))]
 mod recent;
 // Its rules are plain std, so their tests run everywhere.

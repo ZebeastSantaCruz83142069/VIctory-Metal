@@ -113,6 +113,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 // (`crate::ray_skip`; nothing while it is off).
                 #[cfg(windows)]
                 crate::ray_skip::note_program(stage, &full.to_hex()[..16], bytes);
+                // mac: the programs `VICTORY_METAL_UAV_WATCH_ONLY` names
+                // (`crate::uav_watch`; nothing while it is unset).
+                #[cfg(windows)]
+                crate::uav_watch::note_program(&full.to_hex()[..16], bytes);
                 // mac: the program `VICTORY_ALPHA_LIGHT` works after
                 // (`crate::alpha_light`; nothing while it is off).
                 #[cfg(windows)]
@@ -669,13 +673,19 @@ struct Pipeline {
     /// Which ray passes `VICTORY_RAY_SKIP` leaves out it is, by bits
     /// ([`ray_pass_left_out`]): 0 for none (always while it is off, unless
     /// `VICTORY_AB` flips it: then what either side leaves out; and for the
-    /// programs the ambient stand-in works after).
+    /// programs the ambient stand-in works after, except `probe_resolve` on
+    /// Metal when `ambient_raise` overwrites `LIGHT` completely).
     #[cfg(windows)]
-    ray_pass: u8,
+    ray_pass: u32,
     /// mac: whether its program is the one `VICTORY_ALPHA_LIGHT` works
     /// after ([`alpha_light`]; always false while it is off).
     #[cfg(windows)]
     alpha_light: bool,
+    /// mac: whether `VICTORY_METAL_UAV_WATCH` tells the write watch of its
+    /// buffer UAV writes ([`crate::uav_watch`]: every pipeline unless
+    /// `VICTORY_METAL_UAV_WATCH_ONLY` names programs).
+    #[cfg(windows)]
+    uav_watch: bool,
     /// mac (`VICTORY_SHADER_AB`): its twin made from side B's translations
     /// ([`metal_pipeline_side`]); none while the switch is off.
     #[cfg(windows)]
@@ -885,6 +895,13 @@ pub(crate) fn ambient_role(this: This) -> u8 {
 #[cfg(windows)]
 pub(crate) fn alpha_light(this: This) -> bool {
     !this.is_null() && pipeline(this).alpha_light
+}
+
+/// mac: whether `VICTORY_METAL_UAV_WATCH` watches the title pipeline's
+/// buffer UAV writes ([`crate::uav_watch`]).
+#[cfg(windows)]
+pub(crate) fn uav_watched(this: This) -> bool {
+    !this.is_null() && pipeline(this).uav_watch
 }
 
 /// mac: the title pipeline's shader hashes, as logged
@@ -1113,15 +1130,29 @@ fn hand_out(
     }
     #[cfg(windows)]
     let ambient = crate::ambient::role(shaders.iter().map(|s| s.hash.as_str()));
-    // Never a program the stand-in works after (it would not run).
+    // Never a program the stand-in works after (it would not run), except
+    // `VICTORY_RAY_SKIP=probe_resolve` on Metal with `VICTORY_AMBIENT=estimate`
+    // and `VICTORY_AMBIENT_LEFT == 0`, where `list::metal` skips the title
+    // dispatch and still runs `ambient_raise` to overwrite `LIGHT`.
     #[cfg(windows)]
-    let ray_pass = if ambient == 0 {
-        crate::ray_skip::kind(shaders.iter().map(|s| s.hash.as_str()))
-    } else {
-        0
+    let ray_pass = {
+        let kind = crate::ray_skip::kind(shaders.iter().map(|s| s.hash.as_str()));
+        if ambient == 0 {
+            kind
+        } else if ambient == crate::ambient::RESOLVES
+            && crate::metal::on()
+            && crate::ambient_estimate::on()
+            && !crate::ray_skip::ambient_reads_title_light()
+        {
+            kind & crate::ray_skip::PROBE_RESOLVE
+        } else {
+            0
+        }
     };
     #[cfg(windows)]
     let alpha_light = crate::alpha_light::follows(shaders.iter().map(|s| s.hash.as_str()));
+    #[cfg(windows)]
+    let uav_watch = crate::uav_watch::follows(shaders.iter().map(|s| s.hash.as_str()));
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -1137,6 +1168,8 @@ fn hand_out(
         ray_pass,
         #[cfg(windows)]
         alpha_light,
+        #[cfg(windows)]
+        uav_watch,
         #[cfg(windows)]
         host_b,
         shaders,

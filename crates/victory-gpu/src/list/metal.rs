@@ -175,6 +175,10 @@ pub(crate) struct Segment {
     /// Title memory ranges written directly on the GPU (`copy_memory`, `t2b`),
     /// notified to `crate::watch` once the segment finishes.
     gpu_writes: Vec<(usize, usize)>,
+    /// `VICTORY_METAL_UAV_WATCH`: coalesced, page-aligned `[start, end)` title
+    /// memory ranges bound as buffer UAVs, notified to `crate::watch` once the
+    /// segment finishes. Empty while the switch is off.
+    uav_writes: Vec<(usize, usize)>,
     /// `VICTORY_METAL_LATE_COPY_SOURCE`: textures its copies read, brought up
     /// to date from title memory when it is submitted, not when recorded.
     pub(crate) copy_sources: Vec<Arc<MetalTexture>>,
@@ -233,6 +237,9 @@ impl Segment {
         }
         for &(at, len) in &self.gpu_writes {
             crate::watch::notify_written(at, len);
+        }
+        for &(start, end) in &self.uav_writes {
+            crate::watch::notify_written(start, end.saturating_sub(start));
         }
     }
 }
@@ -343,6 +350,86 @@ pub(crate) struct Recording {
     wrap_cache_next: usize,
     root_cache: [Option<(u64, crate::metal::memory::Place)>; 16],
     root_cache_next: usize,
+    /// `VICTORY_METAL_UAV_WATCH=2`: per-recording direct-mapped cache of
+    /// descriptor-slot `[tag, i, generation]` -> `(va, len)` buffer-UAV ranges
+    /// (`None` while `< 2`; cleared on `reset`).
+    uav_view_cache: Option<Box<[(u32, u32, u32, u64, u64); 256]>>,
+}
+
+const UAV_WRITE_CAP: u64 = 256 << 20;
+const MAX_UAV_WRITES: usize = 256;
+
+fn parse_uav_watch(value: Option<&str>) -> u8 {
+    match value.map(str::trim).unwrap_or_default().to_ascii_lowercase().as_str() {
+        "" | "0" | "off" => 0,
+        "1" | "on" => 1,
+        "2" | "all" => 2,
+        _ => 0,
+    }
+}
+
+/// `VICTORY_METAL_UAV_WATCH`: off (0) by default; `1` notifies `crate::watch`
+/// of root buffer UAV writes (`ParamKind::Uav`, `ROOT_UAV_VIEW`); `2` also
+/// notifies descriptor-table buffer UAVs (e.g. `CS_UavMemMove`, `CS_DefragHeap_*`).
+fn uav_watch() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = std::env::var("VICTORY_METAL_UAV_WATCH").ok();
+        let mode = parse_uav_watch(raw.as_deref());
+        if mode != 0 {
+            tracing::info!(
+                mode,
+                "VICTORY_METAL_UAV_WATCH: notifying write-watch on Metal buffer UAV writes ({})",
+                if mode >= 2 { "root + descriptor-table buffer UAVs" } else { "root buffer UAVs" }
+            );
+        }
+        mode
+    })
+}
+
+/// Records `[va, va + len)` into `writes` as a page-aligned, sorted, disjoint
+/// `[start, end)` interval list, coalescing overlapping/adjacent runs and
+/// capping distinct intervals at `max_entries` to prevent runaway growth.
+fn record_uav_write(writes: &mut Vec<(usize, usize)>, va: u64, len: u64, page: usize, max_entries: usize) {
+    if va == 0 || len == 0 || page == 0 || !page.is_power_of_two() || max_entries == 0 {
+        return;
+    }
+    let va = va as usize;
+    let len = len.min(UAV_WRITE_CAP) as usize;
+    let mask = page - 1;
+    let start = va & !mask;
+    let end = match va.checked_add(len) {
+        Some(raw_end) => raw_end.checked_add(mask).map_or(usize::MAX & !mask, |v| v & !mask),
+        None => usize::MAX & !mask,
+    };
+    if start >= end {
+        return;
+    }
+    let pos = writes.partition_point(|&(a, _)| a <= start);
+    if pos > 0 && writes[pos - 1].1 >= end {
+        return;
+    }
+    let mut lo = pos;
+    let mut merged_start = start;
+    let mut merged_end = end;
+    if lo > 0 && writes[lo - 1].1 >= merged_start {
+        lo -= 1;
+        merged_start = writes[lo].0;
+        merged_end = merged_end.max(writes[lo].1);
+    }
+    let mut hi = pos;
+    while hi < writes.len() && writes[hi].0 <= merged_end {
+        merged_end = merged_end.max(writes[hi].1);
+        hi += 1;
+    }
+    if lo < hi {
+        writes[lo] = (merged_start, merged_end);
+        if hi > lo + 1 {
+            writes.drain(lo + 1..hi);
+        }
+    } else if writes.len() < max_entries {
+        writes.insert(lo, (merged_start, merged_end));
+    }
 }
 
 /// Root views by what went wrong (no wrap holds the address, its wrap ends
@@ -711,6 +798,49 @@ impl Recording {
         })
     }
 
+    #[inline]
+    fn note_uav_write(&mut self, va: u64, len: u64) {
+        if crate::uav_watch::log_on() && va != 0 {
+            let pages = crate::watch::tracked_pages(va as usize, len.min(UAV_WRITE_CAP) as usize);
+            if pages > 0 {
+                crate::uav_watch::note_write(crate::pipeline::shader_hashes(self.pipeline as This), pages);
+            }
+        }
+        record_uav_write(&mut self.current.uav_writes, va, len, crate::watch::PAGE, MAX_UAV_WRITES);
+    }
+
+    fn note_uav_table_slot(&mut self, at: u64) {
+        // SAFETY: caller verified `at` lies inside a bound descriptor heap (`twin.needs_mirror` just read it).
+        let [w0, w1, w2] = unsafe { (at as *const [u32; 3]).read_unaligned() };
+        if w0 == 0 {
+            return;
+        }
+        let slot = ((w1.wrapping_mul(0x9e37_79b1) ^ w2) as usize) & 255;
+        let cache = self.uav_view_cache.get_or_insert_with(|| Box::new([(0, 0, 0, 0, 0); 256]));
+        let entry = cache[slot];
+        let (va, len) = if entry.0 == w0 && entry.1 == w1 && entry.2 == w2 {
+            (entry.3, entry.4)
+        } else {
+            let resolved = match crate::descriptor::view(at) {
+                Some(pin)
+                    if matches!(
+                        &*pin,
+                        crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..)
+                    ) =>
+                {
+                    crate::descriptor::host::view_layout(&pin)
+                        .map_or((0, 0), |(va, len, _)| (va, len.min(UAV_WRITE_CAP)))
+                }
+                _ => (0, 0),
+            };
+            cache[slot] = (w0, w1, w2, resolved.0, resolved.1);
+            resolved
+        };
+        if va != 0 && len != 0 {
+            self.note_uav_write(va, len);
+        }
+    }
+
     /// Stage `stage`'s root arguments into `out` and `arg_fixes` (cleared and
     /// reused by the caller to avoid per-draw/dispatch heap allocations).
     fn arguments_into(
@@ -729,6 +859,12 @@ impl Recording {
         let t = &translated.host;
         let binding = &p.layout.stages[stage];
         let roots_i = usize::from(compute);
+        // `VICTORY_METAL_UAV_WATCH_ONLY` narrows it to the pipelines it names.
+        let uav_watch_mode = match uav_watch() {
+            0 => 0,
+            mode if crate::pipeline::uav_watched(self.pipeline as This) => mode,
+            _ => 0,
+        };
         if out.capacity() < 192 {
             out.reserve(192 - out.len());
         }
@@ -807,13 +943,22 @@ impl Recording {
                                     } else if u.dword == victory_shader::emit::ROOT_SRV_VIEW
                                         || u.dword == victory_shader::emit::ROOT_UAV_VIEW
                                     {
+                                        let is_uav = u.dword == victory_shader::emit::ROOT_UAV_VIEW;
                                         if let Some(first) = self.view_twin().and_then(|tw| tw.pair_first()) {
                                             arg_fixes.push(ArgFix::PairIndex {
                                                 byte,
                                                 va: address,
                                                 first,
-                                                uav: u.dword == victory_shader::emit::ROOT_UAV_VIEW,
+                                                uav: is_uav,
                                             });
+                                        }
+                                        if is_uav && uav_watch_mode >= 1 {
+                                            let fallback = cached_place
+                                                .flatten()
+                                                .map_or(1u64 << 20, |p| (p.left as u64).clamp(4, 1 << 20));
+                                            let len = crate::shadow::buffer_holding(address, 1)
+                                                .map_or(fallback, |(start, len)| (start + len - address).clamp(4, UAV_WRITE_CAP));
+                                            self.note_uav_write(address, len);
                                         }
                                     }
                                 }
@@ -842,9 +987,12 @@ impl Recording {
                         _ if strides => self.view_twin().and_then(|t| t.strides()).unwrap_or(0),
                         Some(Some(address)) if address != 0 => {
                             let fallback: u64 = if matches!(param.kind, ParamKind::Cbv) { 1 << 16 } else { 1 << 20 };
-                            let cap: u64 = if matches!(param.kind, ParamKind::Cbv) { 1 << 16 } else { 256 << 20 };
+                            let cap: u64 = if matches!(param.kind, ParamKind::Cbv) { 1 << 16 } else { UAV_WRITE_CAP };
                             let len = crate::shadow::buffer_holding(address, 1)
                                 .map_or(fallback, |(start, len)| (start + len - address).clamp(4, cap));
+                            if matches!(param.kind, ParamKind::Uav) && uav_watch_mode >= 1 {
+                                self.note_uav_write(address, len);
+                            }
                             crate::metal::pages::name_holding(address, len);
                             // Resolved again at submission (below, `fix`).
                             fix = Some((address, len));
@@ -938,7 +1086,11 @@ impl Recording {
                 if at >= start && at < end {
                     let index = ((at - start) / step) as u32;
                     binding = Some((twin, index));
-                    if twin.needs_mirror(index, at) {
+                    let dirty = twin.needs_mirror(index, at);
+                    if uav_watch_mode >= 2 && u.kind == victory_shader::native::ResourceType::Uav {
+                        self.note_uav_table_slot(at);
+                    }
+                    if dirty {
                         if dirty_twin.is_some_and(|dt| !std::ptr::eq(dt, twin)) {
                             let prev = dirty_twin.unwrap();
                             if !dirty_heap.is_empty() {
@@ -1467,23 +1619,26 @@ impl Recording {
             };
             (texture != 0).then_some(texture as This)
         };
-        let s = &mut self.current.stream;
-        let k = &mut self.current.keep;
         if role & crate::ambient_estimate::KEEPS != 0 {
             if let Some(radiance) = image(ResourceType::Uav, crate::ambient_estimate::RADIANCE) {
-                crate::ambient_estimate::metal_keep(s, k, radiance);
+                crate::ambient_estimate::metal_keep(&mut self.current.stream, &mut self.current.keep, radiance);
             }
         } else if role & crate::ambient_estimate::LIGHTS_AIR != 0 {
             if let Some(scattered) = image(ResourceType::Uav, crate::ambient_estimate::AIR) {
-                crate::ambient_estimate::metal_air(s, k, scattered);
+                crate::ambient_estimate::metal_air(&mut self.current.stream, &mut self.current.keep, scattered);
             }
         } else if role & crate::ambient::RESOLVES != 0 {
             if let Some(light) = image(ResourceType::Uav, crate::ambient::LIGHT) {
                 let depth = image(ResourceType::Srv, crate::ambient::DEPTH);
-                crate::ambient_estimate::metal_raise(s, k, light, depth);
+                if let Some(dt) = depth.and_then(crate::metal::texture::texture)
+                    && dt.twin_newer().is_some()
+                {
+                    self.use_depth_twin(&dt, crate::metal::texture::DEPTH, false);
+                }
+                crate::ambient_estimate::metal_raise(&mut self.current.stream, &mut self.current.keep, light, depth);
             }
         } else if let Some(reflections) = image(ResourceType::Uav, crate::ambient::REFLECTIONS) {
-            crate::ambient_estimate::metal_hold(s, k, reflections);
+            crate::ambient_estimate::metal_hold(&mut self.current.stream, &mut self.current.keep, reflections);
         }
     }
 
@@ -1667,7 +1822,17 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
     with_state(this, |r| {
         let arg_buf = std::mem::take(&mut r.arg_buf);
         let stage_args = std::mem::take(&mut r.stage_args);
-        *r = Recording { pipeline: pipeline as usize, arg_buf, stage_args, ..Default::default() };
+        let mut uav_view_cache = r.uav_view_cache.take();
+        if let Some(cache) = &mut uav_view_cache {
+            cache.fill((0, 0, 0, 0, 0));
+        }
+        *r = Recording {
+            pipeline: pipeline as usize,
+            arg_buf,
+            stage_args,
+            uav_view_cache,
+            ..Default::default()
+        };
     });
     drop(old);
     crate::object::S_OK
@@ -1952,18 +2117,37 @@ extern "system" fn dispatch_mesh_x(this: This, x: u32, _flags: u64, _indirect: u
     dispatch_mesh(this, x, 1, 1);
 }
 
-/// Whether a dispatch with title pipeline `pipeline` is held back, as the
-/// D3D12 path holds it (`State::execute_indirect`, `State::dispatch`): the
-/// acceleration-structure builder's in a frame it does not run whole
-/// (`crate::pipeline::held_back`; partial runs leave garbage bounds in title
-/// memory), and ray passes with nothing to trace.
-fn held_back(pipeline: This) -> bool {
-    crate::pipeline::held_back(pipeline) || crate::pipeline::ray_pass_left_out(pipeline, false)
+impl Recording {
+    /// Whether the current compute dispatch is held back (BVH builder) or
+    /// skipped by `VICTORY_RAY_SKIP`. When `probe_resolve` skips
+    /// `CS_ScreenProbes_TemporalResolve*` with `VICTORY_AMBIENT=estimate`
+    /// (and `VICTORY_AMBIENT_LEFT == 0`), still runs `flush_pending_clears`,
+    /// `end_pass`, and `ambient(p)` so `ambient_raise` writes `LIGHT`.
+    fn skip_compute_dispatch(&mut self) -> bool {
+        let pipeline = self.pipeline as This;
+        if crate::pipeline::held_back(pipeline) {
+            return true;
+        }
+        if !crate::pipeline::ray_pass_left_out(pipeline, self.ab) {
+            return false;
+        }
+        if crate::ambient_estimate::on()
+            && crate::pipeline::ambient_role(pipeline) & crate::ambient::RESOLVES != 0
+            && let Some(p) = crate::metal::metal()
+                .and(self.metal_pipeline())
+                .filter(|p| p.compute)
+        {
+            self.flush_pending_clears();
+            self.end_pass();
+            self.ambient(p);
+        }
+        true
+    }
 }
 
 fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
     with(this, |r| {
-        if held_back(r.pipeline as This) {
+        if r.skip_compute_dispatch() {
             return;
         }
         let (mut form, mut groups, mut threads) = (None, asked, [0; 3]);
@@ -2370,7 +2554,7 @@ impl Recording {
             }
         };
         let widest = crate::indirect::widest();
-        if kind == 2 && held_back(self.pipeline as This) {
+        if kind == 2 && self.skip_compute_dispatch() {
             return true;
         }
         if kind == 2 {
@@ -3625,5 +3809,61 @@ mod tests {
             assert_eq!(words[i], if i % 2 == 0 { 0x11223344 } else { 0x55667788 }, "word {i}");
         }
         m.release(buf.handle);
+    }
+
+    #[test]
+    fn uav_watch_switch_parsing_and_interval_coalescing() {
+        assert_eq!(parse_uav_watch(None), 0);
+        assert_eq!(parse_uav_watch(Some("")), 0);
+        assert_eq!(parse_uav_watch(Some("0")), 0);
+        assert_eq!(parse_uav_watch(Some("OFF")), 0);
+        assert_eq!(parse_uav_watch(Some("1")), 1);
+        assert_eq!(parse_uav_watch(Some(" on ")), 1);
+        assert_eq!(parse_uav_watch(Some("2")), 2);
+        assert_eq!(parse_uav_watch(Some("ALL")), 2);
+        assert_eq!(parse_uav_watch(Some("bogus")), 0);
+
+        const P: usize = 64 << 10;
+        let mut w = Vec::new();
+        // Zero VA or zero len ignored.
+        record_uav_write(&mut w, 0, 4096, P, 8);
+        record_uav_write(&mut w, 0x10_0000, 0, P, 8);
+        assert!(w.is_empty());
+
+        // Single sub-page write rounds to [0x10_0000, 0x11_0000).
+        record_uav_write(&mut w, 0x10_1234, 64, P, 8);
+        assert_eq!(w, [(0x10_0000, 0x11_0000)]);
+
+        // Contained repeat is a no-op (fast path).
+        record_uav_write(&mut w, 0x10_8000, 128, P, 8);
+        assert_eq!(w, [(0x10_0000, 0x11_0000)]);
+
+        // Adjacent right coalesces in place.
+        record_uav_write(&mut w, 0x11_0000, 16, P, 8);
+        assert_eq!(w, [(0x10_0000, 0x12_0000)]);
+
+        // Disjoint higher interval inserts sorted.
+        record_uav_write(&mut w, 0x14_0010, 100, P, 8);
+        assert_eq!(w, [(0x10_0000, 0x12_0000), (0x14_0000, 0x15_0000)]);
+
+        // Bridging interval merges all three into one.
+        record_uav_write(&mut w, 0x11_f000, 0x2_2000, P, 8);
+        assert_eq!(w, [(0x10_0000, 0x15_0000)]);
+
+        // Adjacent left coalesces cleanly.
+        record_uav_write(&mut w, 0x0f_0000, 0x100, P, 8);
+        assert_eq!(w, [(0x0f_0000, 0x15_0000)]);
+
+        // Cap bounds distinct intervals while still allowing merges with existing intervals.
+        let mut capped = Vec::new();
+        record_uav_write(&mut capped, 0x10_0000, 64, P, 2);
+        record_uav_write(&mut capped, 0x30_0000, 64, P, 2);
+        record_uav_write(&mut capped, 0x50_0000, 64, P, 2); // dropped by cap
+        assert_eq!(capped, [(0x10_0000, 0x11_0000), (0x30_0000, 0x31_0000)]);
+        record_uav_write(&mut capped, 0x11_0000, 64, P, 2); // merges into existing
+        assert_eq!(capped, [(0x10_0000, 0x12_0000), (0x30_0000, 0x31_0000)]);
+
+        // Near-MAX address does not overflow or panic.
+        record_uav_write(&mut capped, (usize::MAX - 16) as u64, 4096, P, 8);
     }
 }
