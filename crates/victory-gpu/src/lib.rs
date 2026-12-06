@@ -143,6 +143,9 @@ mod ray_skip;
 // Its rules are plain std, so their tests run everywhere.
 #[cfg(any(windows, test))]
 mod uav_watch;
+// mac: `VICTORY_SHADER_NAMES=1`, log only; plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod shader_names;
 #[cfg(any(windows, test))]
 mod recent;
 // Its rules are plain std, so their tests run everywhere.

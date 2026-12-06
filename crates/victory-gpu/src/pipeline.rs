@@ -125,6 +125,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 // while `VICTORY_RENDER_SIZE_LOG` is off).
                 #[cfg(windows)]
                 crate::render_size::note_program(stage, &full.to_hex()[..16], bytes);
+                // mac: every program's name (`crate::shader_names`; nothing
+                // while `VICTORY_SHADER_NAMES` is off).
+                #[cfg(windows)]
+                crate::shader_names::note_program(stage, &full.to_hex()[..16], bytes);
                 Arc::new(Shader::with_hash(stage, bytes, full))
             })
             .clone()
