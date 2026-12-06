@@ -725,6 +725,18 @@ pub(crate) fn shader_clean() -> u32 {
             } else {
                 0
             };
+        // `VICTORY_GUARD_STORES=1`: raw and structured buffer writes through
+        // heap views only inside the view (for pipelines converted without
+        // bounds checks, `VICTORY_METAL_NOBOUNDS_AB`).
+        let passes = passes
+            | if setting(std::env::var("VICTORY_GUARD_STORES").ok().as_deref(), false) {
+                victory_shader::emit::clean::GUARD_STORES
+            } else {
+                0
+            };
+        if passes & victory_shader::emit::clean::GUARD_STORES != 0 {
+            tracing::info!("VICTORY_GUARD_STORES=1: raw and structured buffer writes through heap views only inside the view's size");
+        }
         if passes & victory_shader::emit::clean::GROUP_FENCE != 0 {
             tracing::info!("VICTORY_GROUP_FENCE=1: thread-group barriers fence UAVs for the group where no device-wide coherence is needed");
         }

@@ -283,6 +283,33 @@ No GPU errors or page faults in any of them, and loads took as long. Two related
   the copy. `VICTORY_METAL_COPY_SUBS=1` makes only the copied subresource the GPU's. It records that memory's hash, so a
   later title write there uploads again.
 
+## Compute without the converter's bounds checks, and guarded writes (5-6 December)
+
+`VICTORY_METAL_NOBOUNDS_AB=2` binds a twin of every title compute pipeline that was converted without the converter's
+bounds checks (compatibility flag 1 cleared). `VICTORY_METAL_NOBOUNDS_SKIP` keeps the checks on six programs that
+Metal's shader validation caught reading or writing outside their views. Measured on vmb61 and vmb63 (4K output,
+1024x576 scene, warm, median of 5 s windows):
+
+| Scene | Bounds checks | NOBOUNDS (6 kept) | GPU ms |
+|---|---|---|---|
+| Cell, in-run A/B (vb61-cell-nbab, 6 pairs) | 9.28 | 11.28 (+16.5 %) | 107.3 -> 87.3 |
+| Cell, whole runs | 9.0-12.5 (vmb61 player runs) | 12.72, 13.27, 13.61 | ~95 -> 73-79 |
+| Beach-house save (vb63-beach-ctl / -nb2b, same power) | 8.27 | 9.05 (+9 %) | 120.6 -> 112.4 |
+
+Pictures were right in every run. But one of two held runs on the beach save ended in a title crash: three title
+sites read garbage pointers at once (memory corruption), during the save's streaming burst. A pipeline without
+bounds checks that writes past its heap view writes into the title memory beside the view. That memory is wrapped
+as a few large `MTLBuffer`s, so such a write is inside a valid allocation, and Metal's shader validation cannot flag
+it.
+
+`VICTORY_GUARD_STORES=1` (translator: `emit::clean::GUARD_STORES`, `lower::Mac::guard_stores`, also a
+`VICTORY_SHADER_AB` token) makes raw and structured buffer stores, sub-dword stores and atomics through heap views
+run only where `getDimensions` puts them inside the view (last byte or element below the size, without wrapping).
+That is what the console does with a write past a view's records. Root descriptors have no size on the host, and
+typed views are native texture buffers, so those are left alone. With the switch off, translations are byte for byte
+the same. With it on, every translation is keyed again (a cold first run). The 5 s report counts the guarded writes.
+The intent is NOBOUNDS's fast reads with writes that cannot corrupt title memory.
+
 ## Native f16 with concurrent compute
 
 With `VICTORY_METAL_SERIAL_COMPUTE=0` the facial blendshape network (the MatMul family) runs beside other work and

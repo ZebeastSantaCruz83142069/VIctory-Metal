@@ -587,6 +587,12 @@ pub mod host_slot {
 /// The loop limit without an override: 2^14.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 
+/// How many buffer writes `VICTORY_GUARD_STORES=1` (`clean::GUARD_STORES`)
+/// has guarded by their view's size in this process's translations.
+pub fn guarded_stores() -> u64 {
+    lower::guarded_stores()
+}
+
 /// The iteration count after which a translated loop is left, per lane and
 /// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
 ///
@@ -1089,6 +1095,10 @@ pub mod clean {
     /// program needs no device-wide coherence (`lower::Mac::group_fence`,
     /// `VICTORY_GROUP_FENCE=1`).
     pub const GROUP_FENCE: u32 = 1 << 25;
+    /// Not a pass: raw and structured buffer writes through heap views only
+    /// inside the view's size (`lower::Mac::guard_stores`,
+    /// `VICTORY_GUARD_STORES=1`).
+    pub const GUARD_STORES: u32 = 1 << 26;
 }
 
 /// Metal's limit on a mesh shader's outputs per thread group, in bytes
@@ -1637,6 +1647,7 @@ fn emit_form_with(
             read_blocks: ((options.shader_clean & clean::READ_BLOCKS) >> clean::READ_BLOCKS_SHIFT) as u8,
             legacy_fcmp: options.shader_clean & clean::LEGACY_FCMP != 0,
             group_fence: options.shader_clean & clean::GROUP_FENCE != 0,
+            guard_stores: options.shader_clean & clean::GUARD_STORES != 0,
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {

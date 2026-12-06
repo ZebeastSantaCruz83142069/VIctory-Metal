@@ -51,6 +51,7 @@ fn parse(text: &str) -> Result<Vec<Change>, String> {
         match key.as_str() {
             "LEGACY_FCMP" => out.push(Change::Clean(clean::LEGACY_FCMP, on)),
             "GROUP_FENCE" => out.push(Change::Clean(clean::GROUP_FENCE, on)),
+            "GUARD_STORES" => out.push(Change::Clean(clean::GUARD_STORES, on)),
             "LOOSE_MINMAX" => out.push(Change::Clean(clean::LOOSE_MINMAX, on)),
             "LOOSE_MED3" => out.push(Change::Clean(clean::LOOSE_MINMAX | clean::LOOSE_MED3, on)),
             "SHADER_CLEAN" => out.push(Change::Clean(clean::ALL, on)),

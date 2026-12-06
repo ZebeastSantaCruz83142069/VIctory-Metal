@@ -467,6 +467,11 @@ impl Metal {
             memory::sites::report();
             crate::stream_times::report(frames);
             crate::shader_ab::report();
+            // `VICTORY_GUARD_STORES=1`: that the translations guard writes.
+            let guarded = victory_shader::emit::guarded_stores();
+            if guarded > 0 {
+                tracing::info!(guarded, "VICTORY_GUARD_STORES: buffer writes guarded by their view's size in the translations so far");
+            }
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
             crate::ray_skip::log(frames);

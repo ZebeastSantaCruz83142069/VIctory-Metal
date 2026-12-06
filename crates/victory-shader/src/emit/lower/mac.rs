@@ -320,6 +320,28 @@ pub(crate) struct Mac {
     /// orders only its own group; through the converter each device fence
     /// is a run of eleven AGX memory barriers.
     pub group_fence: bool,
+    /// Raw and structured buffer writes and atomics through a heap view
+    /// run only where they fall inside the view's size (`getDimensions`),
+    /// as the console drops a write past a view's records
+    /// (`emit::clean::GUARD_STORES`, `VICTORY_GUARD_STORES=1`). Redundant
+    /// with the converter's bounds checks; for pipelines converted without
+    /// them (`VICTORY_METAL_NOBOUNDS_AB`), whose writes past a view would
+    /// otherwise land in the title memory beside it. Root views have no
+    /// size on the host and typed views are native texture buffers: left as
+    /// they are.
+    pub guard_stores: bool,
+}
+
+/// Writes [`Mac::guard_stores`] guarded, in every translation so far.
+static GUARDED_STORES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn note_guarded_store() {
+    GUARDED_STORES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How many writes [`Mac::guard_stores`] has guarded in this process.
+pub fn guarded_stores() -> u64 {
+    GUARDED_STORES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 thread_local! {
