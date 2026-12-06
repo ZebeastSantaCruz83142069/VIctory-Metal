@@ -863,9 +863,8 @@ static NSString *const PRESENT_SOURCE = @
     "    return float4(plane.read(at).rgb, 1);\n"
     "}\n"
     "fragment float4 overlay_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
-    "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
-    "    uint2 at = min(uint2(v.uv * float2(size)), size - 1);\n"
-    "    return plane.read(at);\n"
+    "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+    "    return plane.sample(s, v.uv);\n"
     "}\n"
     "struct FpsHud {\n"
     "    float4 rect;\n"
@@ -2007,10 +2006,11 @@ struct graphics_args {
 // Render pipeline variants with the same translated stages share their label.
 static NSString *graphics_pipeline_label(const struct graphics_args *a, int dual)
 {
-    int first_mode = a->kind == 3 ? EMULATED_VERTEX : PLAIN;
-    NSMutableString *label = [NSMutableString stringWithFormat:@"g%llu-%@", (unsigned long long)a->kind,
+    u64 kind = a->kind & 0xffffffffull;
+    int first_mode = kind == 3 ? EMULATED_VERTEX : PLAIN;
+    NSMutableString *label = [NSMutableString stringWithFormat:@"g%llu-%@", (unsigned long long)kind,
                               pipeline_shader_key(a->first, a->first_len, first_mode, 0)];
-    if (a->kind == 3)
+    if (kind == 3)
         [label appendFormat:@"-%@", pipeline_shader_key(a->geometry, a->geometry_len, EMULATED_GEOMETRY, 0)];
     if (a->fragment)
         [label appendFormat:@"-%@", pipeline_shader_key(a->fragment, a->fragment_len, PLAIN, dual)];
@@ -2050,14 +2050,22 @@ static MTLVertexDescriptor *graphics_vertex_descriptor(const struct graphics_arg
 static NTSTATUS make_graphics(void *p)
 {
     struct graphics_args *a = p;
+    // Bits 32-35 of kind: matched on the Rust side against title shader hashes in VICTORY_METAL_NOBOUNDS_GFX_SKIP
+    // (stable across translation switches such as VICTORY_GUARD_STORES=1, mirroring bit 32 of pipeline_args.kind).
+    // Bit 32 keeps bounds checks on all stages; bits 33/34/35 keep them on first/geometry/fragment respectively.
+    int keep_all = (int)((a->kind >> 32) & 1);
+    int keep_first = keep_all || (int)((a->kind >> 33) & 1);
+    int keep_geom = keep_all || (int)((a->kind >> 34) & 1);
+    int keep_frag = keep_all || (int)((a->kind >> 35) & 1);
+    u64 kind = a->kind & 0xffffffffull;
     @autoreleasepool {
         u64 t = now_ns();
         NSString *json = nil;
         long vertex_output = 0;
-        id<MTLFunction> first = a->kind == 3
+        id<MTLFunction> first = kind == 3
             ? convert_as(a->first, a->first_len, EMULATED_VERTEX, &vertex_output, 0, a->err, sizeof(a->err), NULL)
             : convert(a->first, a->first_len, a->err, sizeof(a->err), &json);
-        id<MTLFunction> geometry = first && a->kind == 3
+        id<MTLFunction> geometry = first && kind == 3
             ? convert_as(a->geometry, a->geometry_len, EMULATED_GEOMETRY, &vertex_output, 0, a->err, sizeof(a->err), &json)
             : nil;
         // Dual-source blending: the first target's blending reads the
@@ -2069,10 +2077,10 @@ static NTSTATUS make_graphics(void *p)
             u64 factor = a->blend[0] >> factors_at[i] & 31;
             dual |= factor >= 15 && factor <= 18;
         }
-        id<MTLFunction> fragment = first && (a->kind != 3 || geometry) && a->fragment
+        id<MTLFunction> fragment = first && (kind != 3 || geometry) && a->fragment
             ? convert_as(a->fragment, a->fragment_len, PLAIN, NULL, dual, a->err, sizeof(a->err), NULL) : nil;
         a->convert_us = (now_ns() - t) / 1000;
-        if (!first || (a->kind == 3 && !geometry) || (a->fragment && !fragment)) return 0;
+        if (!first || (kind == 3 && !geometry) || (a->fragment && !fragment)) return 0;
         NSString *label = pipeline_labels ? graphics_pipeline_label(a, dual) : nil;
             t = now_ns();
             NSError *error = nil;
@@ -2093,7 +2101,7 @@ static NTSTATUS make_graphics(void *p)
                     c.writeMask = (MTLColorWriteMask)(b >> 27 & 15);
                 }
             };
-            if (a->kind == 1) {
+            if (kind == 1) {
                 MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
                 if (label) d.label = label;
                 d.vertexFunction = first;
@@ -2126,7 +2134,7 @@ static NTSTATUS make_graphics(void *p)
                 } else {
                     pipeline = [device newRenderPipelineStateWithDescriptor:d error:&error];
                 }
-            } else if (a->kind == 2) {
+            } else if (kind == 2) {
                 three(json, "num_threads", a->threads);
                 MTLMeshRenderPipelineDescriptor *d = [MTLMeshRenderPipelineDescriptor new];
                 if (label) d.label = label;
@@ -2151,13 +2159,13 @@ static NTSTATUS make_graphics(void *p)
                             pthread_rwlock_wrlock(&archive_lock);
                             [binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:nil];
                             pthread_rwlock_unlock(&archive_lock);
-                            mark_archive_dirty(a->kind == 3 ? 3 : 2, a->first, a->first_len, a->fragment, a->fragment_len, t);
+                            mark_archive_dirty(kind == 3 ? 3 : 2, a->first, a->first_len, a->fragment, a->fragment_len, t);
                         }
                     }
                 } else {
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
                 }
-            } else if (a->kind == 3) {
+            } else if (kind == 3) {
                 long payload = number(json, "max_payload_size_in_bytes", 0);
                 long prims = number(json, "max_input_primitives_per_mesh_threadgroup", 0);
                 if (vertex_output <= 0 || payload <= 0 || prims <= 0) {
@@ -2186,7 +2194,7 @@ static NTSTATUS make_graphics(void *p)
                             pthread_rwlock_wrlock(&archive_lock);
                             [binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:nil];
                             pthread_rwlock_unlock(&archive_lock);
-                            mark_archive_dirty(a->kind == 3 ? 3 : 2, a->first, a->first_len, a->fragment, a->fragment_len, t);
+                            mark_archive_dirty(kind == 3 ? 3 : 2, a->first, a->first_len, a->fragment, a->fragment_len, t);
                         }
                     }
                 } else {
@@ -2205,7 +2213,7 @@ static NTSTATUS make_graphics(void *p)
                 a->threads[1] = (u64)prims;
                 a->threads[2] = (u64)number(json, "instance_count", 1);
             } else {
-                SAY(a->err, "graphics kind %llu unknown", a->kind);
+                SAY(a->err, "graphics kind %llu unknown", kind);
                 return 0;
             }
             a->build_us = (now_ns() - t) / 1000;
@@ -2219,36 +2227,59 @@ static NTSTATUS make_graphics(void *p)
             const int nbg_mode = nbg_on();
             const int log_gfx_fnv = nbg_mode || getenv("VICTORY_METAL_GPU_TIMES") != NULL;
             u64 first_fnv = 0, geom_fnv = 0, frag_fnv = 0;
+            char frag_hex[17] = "none";
             if (log_gfx_fnv) {
                 first_fnv = fnv_bytes(a->first, a->first_len, 1469598103934665603ull);
-                if (a->kind == 3) geom_fnv = fnv_bytes(a->geometry, a->geometry_len, 1469598103934665603ull);
-                if (a->fragment) frag_fnv = fnv_bytes(a->fragment, a->fragment_len, 1469598103934665603ull);
-                char frag_hex[17] = "none";
-                if (a->fragment) snprintf(frag_hex, sizeof frag_hex, "%016llx", frag_fnv);
-                if (a->kind == 3)
+                if (kind == 3) geom_fnv = fnv_bytes(a->geometry, a->geometry_len, 1469598103934665603ull);
+                if (a->fragment) {
+                    frag_fnv = fnv_bytes(a->fragment, a->fragment_len, 1469598103934665603ull);
+                    snprintf(frag_hex, sizeof frag_hex, "%016llx", frag_fnv);
+                }
+                if (kind == 3)
                     fprintf(stderr, "victory_metal: graphics pipeline %#llx kind geometry first %016llx (%llu bytes) geometry %016llx (%llu bytes) fragment %s (%llu bytes)\n",
                             a->handle, first_fnv, a->first_len, geom_fnv, a->geometry_len, frag_hex, a->fragment_len);
                 else
                     fprintf(stderr, "victory_metal: graphics pipeline %#llx kind %s first %016llx (%llu bytes) fragment %s (%llu bytes)\n",
-                            a->handle, a->kind == 2 ? "mesh" : "vertex", first_fnv, a->first_len, frag_hex, a->fragment_len);
+                            a->handle, kind == 2 ? "mesh" : "vertex", first_fnv, a->first_len, frag_hex, a->fragment_len);
             }
             if (nbg_mode) {
-                // VICTORY_METAL_NOBOUNDS_GFX_SKIP=<fnv,fnv,...>: keep bounds checks on any stage whose DXIL FNV-1a
-                // hash appears in the list; if no stage drops bounds checks, no twin is built.
+                // VICTORY_METAL_NOBOUNDS_GFX_SKIP=<hash,hash,...>: keep bounds checks on any stage whose title shader
+                // hash (passed in kind bits 32-35) or DXIL FNV-1a hash appears in the list; if no stage drops bounds
+                // checks, no twin is built.
                 const int nbg_mesh_only = (nbg_mode == 3 || nbg_mode == 4);
                 int nb_first = 1;
-                int nb_geom = (a->kind == 3);
+                int nb_geom = (kind == 3);
                 int nb_frag = (a->fragment != 0) && !nbg_mesh_only;
-                const char *skip = getenv("VICTORY_METAL_NOBOUNDS_GFX_SKIP");
-                if (skip && *skip) {
-                    char fx[17];
-                    snprintf(fx, sizeof fx, "%016llx", first_fnv);
-                    if (strcasestr(skip, fx)) {
+                if (keep_all) {
+                    nb_first = 0; nb_geom = 0; nb_frag = 0;
+                    fprintf(stderr, "victory_metal: graphics pipeline %#llx keeps its bounds checks (its title shader is in VICTORY_METAL_NOBOUNDS_GFX_SKIP)\n", a->handle);
+                } else {
+                    if (keep_first) {
                         nb_first = 0;
-                        fprintf(stderr, "victory_metal: graphics pipeline %#llx %s stage (fnv %s) keeps its bounds checks (VICTORY_METAL_NOBOUNDS_GFX_SKIP)\n",
-                                a->handle, a->kind == 2 ? "mesh" : "vertex", fx);
+                        fprintf(stderr, "victory_metal: graphics pipeline %#llx %s stage keeps its bounds checks (its title shader is in VICTORY_METAL_NOBOUNDS_GFX_SKIP)\n",
+                                a->handle, kind == 2 ? "mesh" : "vertex");
                     }
-                    if (a->kind == 3) {
+                    if (kind == 3 && keep_geom) {
+                        nb_geom = 0;
+                        fprintf(stderr, "victory_metal: graphics pipeline %#llx geometry stage keeps its bounds checks (its title shader is in VICTORY_METAL_NOBOUNDS_GFX_SKIP)\n", a->handle);
+                    }
+                    if (a->fragment && nb_frag && keep_frag) {
+                        nb_frag = 0;
+                        fprintf(stderr, "victory_metal: graphics pipeline %#llx fragment stage keeps its bounds checks (its title shader is in VICTORY_METAL_NOBOUNDS_GFX_SKIP)\n", a->handle);
+                    }
+                }
+                const char *skip = getenv("VICTORY_METAL_NOBOUNDS_GFX_SKIP");
+                if (skip && *skip && (nb_first || nb_geom || nb_frag)) {
+                    char fx[17];
+                    if (nb_first) {
+                        snprintf(fx, sizeof fx, "%016llx", first_fnv);
+                        if (strcasestr(skip, fx)) {
+                            nb_first = 0;
+                            fprintf(stderr, "victory_metal: graphics pipeline %#llx %s stage (fnv %s) keeps its bounds checks (VICTORY_METAL_NOBOUNDS_GFX_SKIP)\n",
+                                    a->handle, kind == 2 ? "mesh" : "vertex", fx);
+                        }
+                    }
+                    if (kind == 3 && nb_geom) {
                         snprintf(fx, sizeof fx, "%016llx", geom_fnv);
                         if (strcasestr(skip, fx)) {
                             nb_geom = 0;
@@ -2271,7 +2302,7 @@ static NTSTATUS make_graphics(void *p)
                     NSString *njson = json;
                     id<MTLFunction> nfirst = first;
                     if (nb_first) {
-                        if (a->kind == 3) {
+                        if (kind == 3) {
                             n_vertex_output = 0;
                             nfirst = convert_nobounds_as(a->first, a->first_len, EMULATED_VERTEX, &n_vertex_output, 0, nerr, sizeof nerr, NULL);
                         } else {
@@ -2281,7 +2312,7 @@ static NTSTATUS make_graphics(void *p)
                         }
                     }
                     id<MTLFunction> ngeometry = geometry;
-                    if (nfirst && a->kind == 3) {
+                    if (nfirst && kind == 3) {
                         if (nb_geom) {
                             NSString *gj = nil;
                             ngeometry = convert_nobounds_as(a->geometry, a->geometry_len, EMULATED_GEOMETRY, &n_vertex_output, 0, nerr, sizeof nerr, &gj);
@@ -2293,12 +2324,12 @@ static NTSTATUS make_graphics(void *p)
                         }
                     }
                     id<MTLFunction> nfragment = fragment;
-                    if (nfirst && (a->kind != 3 || ngeometry) && a->fragment && nb_frag)
+                    if (nfirst && (kind != 3 || ngeometry) && a->fragment && nb_frag)
                         nfragment = convert_nobounds_as(a->fragment, a->fragment_len, PLAIN, NULL, dual, nerr, sizeof nerr, NULL);
                     NSError *ne = nil;
                     id<MTLRenderPipelineState> np = nil;
-                    if (nfirst && (a->kind != 3 || ngeometry) && (!a->fragment || nfragment)) {
-                        if (a->kind == 1) {
+                    if (nfirst && (kind != 3 || ngeometry) && (!a->fragment || nfragment)) {
+                        if (kind == 1) {
                             MTLRenderPipelineDescriptor *nd = [MTLRenderPipelineDescriptor new];
                             if (label) nd.label = [label stringByAppendingString:@"-nb"];
                             nd.vertexFunction = nfirst;
@@ -2311,7 +2342,7 @@ static NTSTATUS make_graphics(void *p)
                             nd.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)a->topology;
                             if (a->inputs) nd.vertexDescriptor = graphics_vertex_descriptor(a, njson);
                             np = [device newRenderPipelineStateWithDescriptor:nd error:&ne];
-                        } else if (a->kind == 2) {
+                        } else if (kind == 2) {
                             u64 nthreads[3] = {0, 0, 0};
                             three(njson, "num_threads", nthreads);
                             if (nthreads[0] == a->threads[0] && nthreads[1] == a->threads[1] && nthreads[2] == a->threads[2]) {
@@ -2328,7 +2359,7 @@ static NTSTATUS make_graphics(void *p)
                                 if (threads) nd.maxTotalThreadsPerMeshThreadgroup = threads;
                                 np = [device newRenderPipelineStateWithMeshDescriptor:nd options:MTLPipelineOptionNone reflection:nil error:&ne];
                             }
-                        } else if (a->kind == 3) {
+                        } else if (kind == 3) {
                             long npayload = number(njson, "max_payload_size_in_bytes", 0);
                             long nprims = number(njson, "max_input_primitives_per_mesh_threadgroup", 0);
                             long ninst = number(njson, "instance_count", 1);
@@ -2351,16 +2382,24 @@ static NTSTATUS make_graphics(void *p)
                         }
                     }
                     if (np) {
+                        if (pipeline_labels && np.label) {
+                            if (kind == 3)
+                                fprintf(stderr, "victory_metal: label %s = no-bounds twin of graphics pipeline %#llx (first %016llx geometry %016llx fragment %s)\n",
+                                        np.label.UTF8String, (unsigned long long)a->handle, (unsigned long long)first_fnv, (unsigned long long)geom_fnv, frag_hex);
+                            else
+                                fprintf(stderr, "victory_metal: label %s = no-bounds twin of graphics pipeline %#llx (first %016llx fragment %s)\n",
+                                        np.label.UTF8String, (unsigned long long)a->handle, (unsigned long long)first_fnv, frag_hex);
+                        }
                         objc_setAssociatedObject(pipeline, &nbg_key, np, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                         atomic_fetch_add(&nbg_made, 1);
                     } else if (atomic_fetch_add(&nbg_failed, 1) < 8) {
                         fprintf(stderr, "victory_metal: NOBOUNDS_GFX_AB twin failed for pipeline %#llx (kind %llu): %s\n",
-                                a->handle, a->kind, ne ? (ne.localizedDescription.UTF8String ?: "?") : (nerr[0] ? nerr : "stage/thread mismatch"));
+                                a->handle, kind, ne ? (ne.localizedDescription.UTF8String ?: "?") : (nerr[0] ? nerr : "stage/thread mismatch"));
                     }
                 }
             }
             a->ok = 1;
-            if (a->kind == 2 && getenv("VICTORY_METAL_GPU_TIMES"))  // the mesh stage's IR cache file (harness mtl/agx/meshtool)
+            if (kind == 2 && getenv("VICTORY_METAL_GPU_TIMES"))  // the mesh stage's IR cache file (harness mtl/agx/meshtool)
                 fprintf(stderr, "victory_metal: mesh pipeline %#llx ir %s fragment %s formats %llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu depth %llu stencil %llu samples %llu\n",
                         a->handle, ir_cache_key(a->first, a->first_len, PLAIN, 0).UTF8String,
                         a->fragment ? ir_cache_key(a->fragment, a->fragment_len, PLAIN, dual).UTF8String : "none",
@@ -2492,7 +2531,11 @@ static const char *CLAMP_SOURCE =
     "    uint out_off, kind, stride, records, counted, widest, vertices, _pad;\n"
     "};\n"
     "kernel void clamp_batch(device const ClampJob *jobs [[buffer(0)]], device atomic_uint *budget [[buffer(1)]],\n"
-    "                        device uchar *dest_base [[buffer(2)]], uint tg [[threadgroup_position_in_grid]],\n"
+    "                        device uchar *dest_base [[buffer(2)]],\n"
+    "#ifdef CLAMP_STATS\n"
+    "                        device atomic_uint *stats [[buffer(3)]],\n"
+    "#endif\n"
+    "                        uint tg [[threadgroup_position_in_grid]],\n"
     "                        uint lane [[thread_index_in_threadgroup]]) {\n"
     "    ClampJob r = jobs[tg];\n"
     "    device const uchar *args = (device const uchar *)r.in_gpu;\n"
@@ -2511,14 +2554,27 @@ static const char *CLAMP_SOURCE =
     "        }\n"
     "        costs[lane] = cost;\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "        if (lane == 0 && tile * 64 < walked) {\n"
-    "            uint used = atomic_load_explicit(budget, memory_order_relaxed);\n"
-    "            uint left = (1u << 27) - min(used, 1u << 27);\n"
-    "            uint spent = 0;\n"
-    "            for (uint i = 0; i < 64; i++) {\n"
-    "                if (costs[i] > left) { costs[i] = 0xffffffffu; left = 0; } else { left -= costs[i]; spent += costs[i]; }\n"
+    "        if (lane == 0) {\n"
+    "            if (tile * 64 < walked) {\n"
+    "                uint used = atomic_load_explicit(budget, memory_order_relaxed);\n"
+    "                uint left = (1u << 27) - min(used, 1u << 27);\n"
+    "                uint spent = 0;\n"
+    "                for (uint i = 0; i < 64; i++) {\n"
+    "                    if (costs[i] > left) { costs[i] = 0xffffffffu; left = 0; } else { left -= costs[i]; spent += costs[i]; }\n"
+    "                }\n"
+    "                if (spent) atomic_fetch_add_explicit(budget, spent, memory_order_relaxed);\n"
     "            }\n"
-    "            if (spent) atomic_fetch_add_explicit(budget, spent, memory_order_relaxed);\n"
+    "#ifdef CLAMP_STATS\n"
+    "            if (r.kind < 6u) {\n"
+    "                uint n_tile = min(64u, r.records - tile * 64u);\n"
+    "                uint n_zero = 0u;\n"
+    "                for (uint i = 0u; i < n_tile; i++) {\n"
+    "                    if (costs[i] == 0u || costs[i] == 0xffffffffu) n_zero++;\n"
+    "                }\n"
+    "                atomic_fetch_add_explicit(stats + 2u * r.kind, n_tile, memory_order_relaxed);\n"
+    "                if (n_zero) atomic_fetch_add_explicit(stats + 2u * r.kind + 1u, n_zero, memory_order_relaxed);\n"
+    "            }\n"
+    "#endif\n"
     "        }\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "        if (costs[lane] == 0xffffffffu) {\n"
@@ -3162,13 +3218,32 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
     return pass < 7 ? made[pass] : nil;
 }
 
+static int gt_enabled(void);
+// VICTORY_METAL_GPU_TIMES: GPU-written monotonic {total, zero} record counters per ExecuteIndirect kind (0..5),
+// read on the CPU by delta in gt_account so there is no CPU/GPU write race. Unallocated when GPU_TIMES is off.
+static id<MTLBuffer> ind_stats_buffer(void)
+{
+    if (!gt_enabled()) return nil;
+    static id<MTLBuffer> buf;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        buf = [device newBufferWithLength:64 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        if (buf) memset(buf.contents, 0, buf.length);
+    });
+    return buf;
+}
 static id<MTLComputePipelineState> clamp_batch_pipeline(void)
 {
     static id<MTLComputePipelineState> made;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
-        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:CLAMP_SOURCE] options:nil error:&e];
+        MTLCompileOptions *opts = nil;
+        if (ind_stats_buffer()) {
+            opts = [MTLCompileOptions new];
+            opts.preprocessorMacros = @{ @"CLAMP_STATS": @"1" };
+        }
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:CLAMP_SOURCE] options:opts error:&e];
         id<MTLFunction> f = [l newFunctionWithName:@"clamp_batch"];
         made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
         if (!made) fprintf(stderr, "victory_metal: indirect clamp did not build: %s\n", e.localizedDescription.UTF8String ?: "?");
@@ -3325,7 +3400,7 @@ static int clamp_ahead_op(u64 op, const u64 *cmd)
     }
 }
 // VICTORY_METAL_GPU_TIMES: the draws of the pass whose commands start at `start`, up to its end (bit 0 a mesh draw or
-// mesh ExecuteIndirect, bit 1 a geometry-program draw, bit 2 a vertex draw, direct or indirect).
+// mesh ExecuteIndirect, bit 1 a geometry-program draw, direct or indirect, bit 2 a vertex draw, direct or indirect).
 static uint32_t pass_draw_kinds(const u64 *w, u64 words, u64 start)
 {
     uint32_t f = 0;
@@ -3335,7 +3410,12 @@ static uint32_t pass_draw_kinds(const u64 *w, u64 words, u64 start)
         if (k == K_DRAW_MESH) f |= 1;
         else if (k == K_DRAW_GEOMETRY) f |= 2;
         else if (k == K_DRAW || k == K_DRAW_INDEXED) f |= 4;
-        else if (k == K_INDIRECT && l == 17) f |= w[i + 1] == 3 ? 1u : w[i + 1] < 2 ? 4u : 0u;
+        else if (k == K_INDIRECT && l == 17) {
+            u64 ik = w[i + 1];
+            if (ik == 3) f |= 1u;
+            else if (ik == 4 || ik == 5) f |= 2u;
+            else if (ik < 2) f |= 4u;
+        }
         i += l;
     }
     return f;
@@ -3391,6 +3471,8 @@ static void dispatch_clamp_batch(id<MTLComputeCommandEncoder> compute, id<MTLBuf
     [compute setBuffer:scratch offset:jobs_off atIndex:0];
     [compute setBuffer:scratch offset:0 atIndex:1];
     [compute setBuffer:scratch offset:0 atIndex:2];
+    id<MTLBuffer> stats_buf = ind_stats_buffer();
+    if (stats_buf) [compute setBuffer:stats_buf offset:0 atIndex:3];
     [compute dispatchThreadgroups:MTLSizeMake(n_jobs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 }
 
@@ -3635,7 +3717,11 @@ static int gt_enabled(void)
         const char *gv = getenv("VICTORY_METAL_GPU_TIMES");
         if (gv && [device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
             for (id<MTLCounterSet> cs in device.counterSets)
-                if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) { gt_set = cs; on = atoi(gv) >= 2 && atoi(gv) <= 3 ? atoi(gv) : 1; }
+                if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) {
+                    gt_set = cs;
+                    int v = atoi(gv);
+                    on = v >= 2 && v <= 4 ? v : 1;
+                }
         }
         fprintf(stderr, "victory_metal: GPU timestamps per encoder %s\n", on ? "on" : "off (VICTORY_METAL_GPU_TIMES unset or not supported)");
     }
@@ -3651,8 +3737,9 @@ static struct {
     // Compute encoders summed by their first pipeline. With VICTORY_METAL_GPU_TIMES=2 every dispatch
     // gets an encoder of its own (same order: the fence between encoders), so this is GPU time per
     // pipeline, each dispatch's encoder overhead included. With =3 a compute encoder ends where the
-    // pipeline changes: a run of one pipeline's dispatches keeps its concurrency (VICTORY_METAL_SERIAL_COMPUTE=0)
-    // and each encoder's time is one pipeline's.
+    // direct-dispatch pipeline changes: a run of one pipeline's dispatches keeps its concurrency
+    // (VICTORY_METAL_SERIAL_COMPUTE=0) and each encoder's time is one pipeline's. With =4 it also
+    // splits when a K_INDIRECT compute dispatch changes pipeline, isolating shaders inside indirect chains.
     struct { u64 pipe, enc, calls; double ms; } bp[1024];
     // GPU idle between one encoder's end and the next one's start in the same command buffer, by the pair's kinds
     // (compute, render, blit): every encoder waits for the one before on the fence, so this is what the encoder
@@ -3897,6 +3984,32 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                 if (c && n < (int)sizeof line - 60) n += snprintf(line + n, sizeof line - n, " %s %llu / %llu;", ik[j], c, sl);
             }
             fprintf(stderr, "%s\n", line);
+        }
+        id<MTLBuffer> stats_buf = ind_stats_buffer();
+        if (stats_buf) {
+            static uint32_t prev[12];
+            const _Atomic uint32_t *st = (const _Atomic uint32_t *)stats_buf.contents;
+            if (gt.last_ns) {
+                static const char *ik[6] = {"draw", "indexed", "dispatch", "mesh", "geometry", "geometry indexed"};
+                char zline[600]; int zn = snprintf(zline, sizeof zline, "victory_metal: ExecuteIndirect zero-group records (5 s, zero / total):");
+                int any = 0;
+                for (int j = 0; j < 6; j++) {
+                    uint32_t tot_now = atomic_load_explicit(&st[2 * j], memory_order_relaxed);
+                    uint32_t zero_now = atomic_load_explicit(&st[2 * j + 1], memory_order_relaxed);
+                    uint32_t tot = tot_now - prev[2 * j];
+                    uint32_t zero = zero_now - prev[2 * j + 1];
+                    prev[2 * j] = tot_now;
+                    prev[2 * j + 1] = zero_now;
+                    if (tot && zn < (int)sizeof zline - 80) {
+                        any = 1;
+                        zn += snprintf(zline + zn, sizeof zline - zn, " %s %u / %u (%.1f%%);",
+                                       ik[j], zero, tot, 100.0 * (double)zero / (double)tot);
+                    }
+                }
+                if (any) fprintf(stderr, "%s\n", zline);
+            } else {
+                for (int j = 0; j < 12; j++) prev[j] = atomic_load_explicit(&st[j], memory_order_relaxed);
+            }
         }
         memset(gt.cls_ms, 0, sizeof gt.cls_ms); memset(gt.cls_gap_ms, 0, sizeof gt.cls_gap_ms); memset(gt.cls_n, 0, sizeof gt.cls_n);
         memset(gt.cls_draws, 0, sizeof gt.cls_draws); memset(gt.cls_gap_n, 0, sizeof gt.cls_gap_n);
@@ -4143,6 +4256,7 @@ static NTSTATUS submit(void *p)
                 if (!records) break;
                 u64 off = ~0ull;
                 if (o[0] == 2) {
+                    if (gt_sb && compute && gt_cur && gt_cur->kind == 0 && gt_cur->pipe && gt_cur->pipe != o[8] && gt_enabled() == 4) { END_COMPUTE }
                     COMPUTE
                     if (clamped_at && clamped_at[k]) {
                         off = clamped_at[k];
@@ -4244,6 +4358,7 @@ static NTSTATUS submit(void *p)
                 if (o[0] == 4 || o[0] == 5) {
                     uint32_t vertices = (uint32_t)o[8], prims = (uint32_t)o[9];
                     if (!vertices || !prims) break;
+                    if (gt_cur && gt_cur->kind == 1) gt_cur->calls++;
                     struct draw_info info = {
                         .index_type = (uint16_t)(o[0] == 5 ? o[11] : 0), .topology = 3,
                         .primitives_per_mesh_group = (uint16_t)prims, .object_group_vertices = (uint16_t)vertices,
@@ -4261,6 +4376,7 @@ static NTSTATUS submit(void *p)
                     }
                     break;
                 }
+                if (gt_cur && gt_cur->kind == 1) gt_cur->calls++;
                 for (u64 r = 0; r < records; r++) {
                     u64 rec = off + 20 * r;
                     if (o[0] == 0 || (o[0] == 1 && rect_expanded_next))
@@ -4283,7 +4399,9 @@ static NTSTATUS submit(void *p)
                     if (pair_last == o[0]) gt_pair(o[0], pair_bar);
                     pair_last = o[0]; pair_bar = 0;
                 }
-                if (gt_sb && compute && cur_cpipe && cur_cpipe != o[0] && gt_enabled() == 3) END_COMPUTE
+                if (gt_sb && compute && gt_enabled() >= 3
+                    && ((cur_cpipe && cur_cpipe != o[0])
+                        || (gt_enabled() == 4 && gt_cur && gt_cur->kind == 0 && gt_cur->pipe && gt_cur->pipe != o[0]))) END_COMPUTE
                 want_conc = serial_compute && conc_n && conc_pipe(o[0]);
                 // VICTORY_METAL_CONCURRENT_RUN=<n>: a run of n or more dispatches (with barriers between, which are kept) that
                 // would start a compute encoder goes to a concurrent one; shorter runs stay serial.

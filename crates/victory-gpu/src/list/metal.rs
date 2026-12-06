@@ -333,6 +333,11 @@ pub(crate) struct Recording {
     texback_targets: Vec<crate::texback::MetalTarget>,
     /// Deferred full-target RTV/DSV clears merged into the next matching render pass.
     pending_clears: Vec<PendingClear>,
+    /// `(resource, memory, handle)` of attachments in the currently open pass
+    /// (valid while `self.pass.is_some()`). Used under `DEFER_CLEARS` so an
+    /// unrelated full-target clear does not split an open render pass.
+    pass_targets: [(usize, usize, Handle); 9],
+    pass_target_count: usize,
     /// Render state already emitted in the open pass (reset when a pass opens/ends).
     pass_rpipe: Option<(Handle, Handle)>,
     pass_raster: Option<(u64, u64, u64, [u32; 3], u64)>,
@@ -354,6 +359,10 @@ pub(crate) struct Recording {
     /// descriptor-slot `[tag, i, generation]` -> `(va, len)` buffer-UAV ranges
     /// (`None` while `< 2`; cleared on `reset`).
     uav_view_cache: Option<Box<[(u32, u32, u32, u64, u64); 256]>>,
+    /// Test-only override for `VICTORY_METAL_DEFER_CLEARS` so unit tests can
+    /// exercise both default and deferred modes in parallel without env races.
+    #[cfg(test)]
+    defer_clears_test: Option<bool>,
 }
 
 const UAV_WRITE_CAP: u64 = 256 << 20;
@@ -385,6 +394,82 @@ fn uav_watch() -> u8 {
         }
         mode
     })
+}
+
+fn parse_defer_clears(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim).unwrap_or_default().to_ascii_lowercase().as_str(), "1" | "on" | "true")
+}
+
+/// `VICTORY_METAL_DEFER_CLEARS`: off by default; when `1`, keeps deferred
+/// full-target RTV/DSV clears across unrelated render passes and compute
+/// dispatches (flushing only affected resources on barriers, copies, UAV
+/// clears, waits, syncs, and segment close) and omits the uncleared depth or
+/// stencil plane on partial standalone `ClearDSV` passes.
+fn defer_clears() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("VICTORY_METAL_DEFER_CLEARS").ok();
+        let on = parse_defer_clears(raw.as_deref());
+        if on {
+            tracing::info!(
+                "VICTORY_METAL_DEFER_CLEARS: deferring full-target clears across unrelated passes and compute dispatches"
+            );
+        }
+        on
+    })
+}
+
+/// Whether two texture identities refer to the same underlying resource
+/// (matching non-null title pointer, non-zero backing address, or non-zero
+/// Metal texture handle).
+#[inline]
+fn key_matches(res_a: This, mem_a: usize, handle_a: Handle, res_b: This, mem_b: usize, handle_b: Handle) -> bool {
+    (!res_a.is_null() && res_a == res_b)
+        || (mem_a != 0 && mem_a == mem_b)
+        || (handle_a != 0 && handle_a == handle_b)
+}
+
+/// Whether two `(level, slice..slice+count)` subresource ranges intersect.
+#[inline]
+fn slices_overlap(level_a: u16, slice_a: u16, count_a: u32, level_b: u16, slice_b: u16, count_b: u32) -> bool {
+    if level_a != level_b {
+        return false;
+    }
+    let a0 = u32::from(slice_a);
+    let a1 = a0.saturating_add(count_a);
+    let b0 = u32::from(slice_b);
+    let b1 = b0.saturating_add(count_b);
+    a0 < b1 && b0 < a1
+}
+
+/// Whether pending clear `c` targets the same resource (by title pointer,
+/// backing memory address, or Metal texture handle), regardless of subresource.
+#[inline]
+fn clear_matches_resource(c: &PendingClear, resource: This, memory: usize, handle: Handle) -> bool {
+    key_matches(c.resource, c.tex.memory, c.tex.handle, resource, memory, handle)
+}
+
+/// Whether pending clear `c` targets the same resource and overlaps
+/// `(level, slice..slice+slice_count)`.
+#[inline]
+fn clear_overlaps(
+    c: &PendingClear,
+    resource: This,
+    memory: usize,
+    handle: Handle,
+    level: u16,
+    slice: u16,
+    slice_count: u32,
+) -> bool {
+    clear_matches_resource(c, resource, memory, handle)
+        && slices_overlap(c.a.level, c.a.slice, c.slice_count, level, slice, slice_count)
+}
+
+/// Pure read-only lookup of a title texture's backing memory address (0 for
+/// null/buffer resources); avoids lazily allocating a `MetalTexture`.
+#[inline]
+fn resource_texture_memory(resource: This) -> usize {
+    crate::resource::texture_memory(resource).map_or(0, |(ptr, _)| ptr as usize)
 }
 
 /// Records `[va, va + len)` into `writes` as a page-aligned, sorted, disjoint
@@ -502,6 +587,17 @@ pub(crate) fn segments(this: This) -> Vec<Arc<Segment>> {
 }
 
 impl Recording {
+    #[inline]
+    fn defer_clears_on(&self) -> bool {
+        #[cfg(test)]
+        if let Some(v) = self.defer_clears_test {
+            return v;
+        }
+        // In-run A/B (`VICTORY_AB=VICTORY_METAL_DEFER_CLEARS:<s>`): the list's side, taken at its reset, so one
+        // list records all of its clears in one mode (pending clears never outlive the list's segments).
+        crate::ab::flag_at("VICTORY_METAL_DEFER_CLEARS", self.ab, defer_clears(), |v| parse_defer_clears(Some(v)))
+    }
+
     /// The bound pipeline's Metal pipeline on this list's side.
     fn metal_pipeline<'a>(&self) -> Option<&'a crate::pipeline::metal::MetalPipeline> {
         crate::pipeline::metal_pipeline_side(self.pipeline as This, self.ab)
@@ -580,6 +676,7 @@ impl Recording {
 
     fn end_pass(&mut self) {
         if self.pass.take().is_some() {
+            self.pass_target_count = 0;
             self.current.stream.end_pass();
             self.reset_pass_state();
         }
@@ -609,10 +706,22 @@ impl Recording {
         let layered = c.slice_count > 1 && c.tex.kind != crate::metal::texture::kind::THREE;
         if c.depth {
             let has_stencil = format::has_stencil(c.tex.format);
+            let defer = self.defer_clears_on();
+            // Under `DEFER_CLEARS`, omit the uncleared depth or stencil plane
+            // on partial standalone `ClearDSV` passes to avoid loading and
+            // storing the untouched plane of `Depth32Float_Stencil8`.
+            let (emit_d, emit_s) = if defer {
+                (c.flags & 1 != 0, has_stencil && (c.flags & 2 != 0))
+            } else {
+                (true, has_stencil)
+            };
+            if !emit_d && !emit_s {
+                return;
+            }
             let emit = |stream: &mut crate::metal::Stream, base: Attachment, layers: u32| {
-                let d = Attachment { load: if c.flags & 1 != 0 { 1 } else { 0 }, ..base };
-                let s = Attachment { load: if c.flags & 2 != 0 { 1 } else { 0 }, ..base };
-                stream.pass(&[], Some((d, c.dval)), has_stencil.then_some((s, c.sval)), c.size, 1, layers);
+                let depth = emit_d.then(|| (Attachment { load: if c.flags & 1 != 0 { 1 } else { 0 }, ..base }, c.dval));
+                let stencil = emit_s.then(|| (Attachment { load: if c.flags & 2 != 0 { 1 } else { 0 }, ..base }, c.sval));
+                stream.pass(&[], depth, stencil, c.size, 1, layers);
                 stream.end_pass();
             };
             if layered && first == 0 {
@@ -667,20 +776,77 @@ impl Recording {
         if self.pending_clears.is_empty() {
             return;
         }
-        if !self.pending_clears.iter().any(|c| c.resource == resource) {
+        let memory = if self.defer_clears_on() {
+            resource_texture_memory(resource)
+        } else {
+            0
+        };
+        self.flush_clears_for_key(resource, memory, 0);
+    }
+
+    fn flush_clears_for_key(&mut self, resource: This, memory: usize, handle: Handle) {
+        if self.pending_clears.is_empty() {
+            return;
+        }
+        if !self.pending_clears.iter().any(|c| clear_matches_resource(c, resource, memory, handle)) {
             return;
         }
         self.end_pass();
         let mut keep = Vec::new();
         let pending = std::mem::take(&mut self.pending_clears);
         for c in pending {
-            if c.resource == resource {
+            if clear_matches_resource(&c, resource, memory, handle) {
                 self.emit_clear(c);
             } else {
                 keep.push(c);
             }
         }
         self.pending_clears = keep;
+    }
+
+    /// Flushes any pending clears overlapping `(resource, memory, handle, level, slice..slice+slice_count)`
+    /// in FIFO order, leaving all disjoint pending clears deferred.
+    fn flush_overlapping_clears(
+        &mut self,
+        resource: This,
+        memory: usize,
+        handle: Handle,
+        level: u16,
+        slice: u16,
+        slice_count: u32,
+    ) {
+        if self.pending_clears.is_empty() {
+            return;
+        }
+        if !self
+            .pending_clears
+            .iter()
+            .any(|c| clear_overlaps(c, resource, memory, handle, level, slice, slice_count))
+        {
+            return;
+        }
+        self.end_pass();
+        let mut keep = Vec::new();
+        let pending = std::mem::take(&mut self.pending_clears);
+        for c in pending {
+            if clear_overlaps(&c, resource, memory, handle, level, slice, slice_count) {
+                self.emit_clear(c);
+            } else {
+                keep.push(c);
+            }
+        }
+        self.pending_clears = keep;
+    }
+
+    /// Whether the currently open render pass attaches `resource` (by title
+    /// pointer, backing address, or Metal texture handle).
+    fn open_pass_uses(&self, resource: This, memory: usize, handle: Handle) -> bool {
+        if self.pass.is_none() {
+            return false;
+        }
+        self.pass_targets[..self.pass_target_count]
+            .iter()
+            .any(|&(r, m, h)| key_matches(r as This, m, h, resource, memory, handle))
     }
 
     fn close_with(&mut self, uploads: Vec<Arc<super::Upload>>) {
@@ -741,6 +907,9 @@ impl Recording {
             }
         };
         if let Some(to_depth) = copy {
+            if self.defer_clears_on() {
+                self.flush_clears_for_key(std::ptr::null(), t.memory, t.handle);
+            }
             self.end_pass();
             if t.record_twin_sync(to_depth, &mut self.current.stream) {
                 self.current.keep.push(t.clone());
@@ -753,6 +922,9 @@ impl Recording {
         use crate::metal::texture::{DEPTH, TWIN};
         let pending = std::mem::take(&mut self.pending_twin_uses);
         for (t, uav) in pending {
+            if self.defer_clears_on() && !self.pending_clears.is_empty() {
+                self.flush_clears_for_key(std::ptr::null(), t.memory, t.handle);
+            }
             let side = if uav { TWIN } else { DEPTH };
             self.use_depth_twin(&t, side, uav);
         }
@@ -860,7 +1032,16 @@ impl Recording {
         let binding = &p.layout.stages[stage];
         let roots_i = usize::from(compute);
         // `VICTORY_METAL_UAV_WATCH_ONLY` narrows it to the pipelines it names.
-        let uav_watch_mode = match uav_watch() {
+        // In-run A/B (`VICTORY_AB=VICTORY_METAL_UAV_WATCH[=<mode B>]:<s>`): the list's side (taken at its reset);
+        // side B is off when side A watches (mode 2 when side A is off), or the mode given.
+        let asked = crate::ab::value_at(
+            "VICTORY_METAL_UAV_WATCH",
+            self.ab,
+            uav_watch(),
+            |&m| if m == 0 { 2 } else { 0 },
+            |v| parse_uav_watch(Some(v)),
+        );
+        let uav_watch_mode = match asked {
             0 => 0,
             mode if crate::pipeline::uav_watched(self.pipeline as This) => mode,
             _ => 0,
@@ -1270,7 +1451,7 @@ impl Recording {
             return true;
         }
         self.end_pass();
-        let mut color_meta: Vec<Option<(Attachment, Arc<MetalTexture>, u32, u64)>> = Vec::with_capacity(self.colors.len());
+        let mut color_meta: Vec<Option<(This, Attachment, Arc<MetalTexture>, u32, u64)>> = Vec::with_capacity(self.colors.len());
         let mut size = (0, 0);
         let mut layers = u32::MAX;
         let mut back_colors = Vec::new();
@@ -1287,7 +1468,7 @@ impl Recording {
                     if crate::texback::wanted(res) {
                         back_colors.push(res);
                     }
-                    color_meta.push(Some((a, t, slice_count, view_format)));
+                    color_meta.push(Some((res, a, t, slice_count, view_format)));
                 }
                 None => color_meta.push(None),
             }
@@ -1300,26 +1481,32 @@ impl Recording {
             let (a, t, dims, slice_count, view_format) = attachment(&r, true)?;
             let has_stencil = format::has_stencil(t.format);
             let read_only = words[0] != 0 && (words[3] & 1 != 0) && (!has_stencil || (words[3] & 2 != 0));
-            Some((a, t, dims, slice_count, view_format, has_stencil, !read_only))
+            Some((r.resource, a, t, dims, slice_count, view_format, has_stencil, !read_only))
         });
-        if let Some((_, ref t, _, _, _, _, writes)) = depth {
+        if let Some((_, _, ref t, _, _, _, _, writes)) = depth {
             self.use_depth_twin(t, crate::metal::texture::DEPTH, writes);
         }
-        let mut depth = depth.map(|(a, t, dims, slice_count, view_format, stencil, _)| {
+        let mut depth = depth.map(|(res, a, t, dims, slice_count, view_format, stencil, _)| {
             size = smallest(size, dims);
             let eff_layers = if t.kind == crate::metal::texture::kind::THREE && a.slice > 0 { 1 } else { slice_count };
             layers = layers.min(eff_layers);
-            (a, t, view_format, stencil)
+            (res, a, t, view_format, stencil)
         });
         if layers == u32::MAX || layers == 0 {
             layers = 1;
         }
+        let mut pass_attachments = [(std::ptr::null::<std::ffi::c_void>() as This, 0usize, 0 as Handle, 0u16, 0u16, 0u32); 9];
+        let mut n_pass_attachments = 0usize;
         let mut colors = Vec::with_capacity(color_meta.len());
         for entry in color_meta {
             let (a, clear_color) = match entry {
-                Some((mut a, t, slice_count, view_format)) => {
+                Some((res, mut a, t, slice_count, view_format)) => {
                     let orig_tex = a.texture;
                     let orig_slice = a.slice;
+                    if n_pass_attachments < pass_attachments.len() {
+                        pass_attachments[n_pass_attachments] = (res, t.memory, t.handle, a.level, orig_slice, layers);
+                        n_pass_attachments += 1;
+                    }
                     let mut cval = [0.0; 4];
                     if let Some(pos) = self.pending_clears.iter().position(|c| {
                         !c.depth
@@ -1348,9 +1535,13 @@ impl Recording {
             };
             colors.push((a, clear_color));
         }
-        let depth = depth.take().map(|(mut a, t, view_format, stencil)| {
+        let depth = depth.take().map(|(res, mut a, t, view_format, stencil)| {
             let orig_tex = a.texture;
             let orig_slice = a.slice;
+            if n_pass_attachments < pass_attachments.len() {
+                pass_attachments[n_pass_attachments] = (res, t.memory, t.handle, a.level, orig_slice, layers);
+                n_pass_attachments += 1;
+            }
             let mut d_load = 0u8;
             let mut s_load = 0u8;
             let mut dval = 1.0f32;
@@ -1385,11 +1576,29 @@ impl Recording {
             let s = Attachment { load: s_load, ..a };
             (d, dval, stencil.then_some((s, sval)))
         });
-        // Flush any remaining unmatched pending clears before starting this pass.
+        // Flush remaining pending clears before starting this pass: all of them
+        // by default, or only those overlapping this pass's attachments under
+        // `VICTORY_METAL_DEFER_CLEARS=1`.
         if !self.pending_clears.is_empty() {
-            let rest = std::mem::take(&mut self.pending_clears);
-            for c in rest {
-                self.emit_clear(c);
+            if self.defer_clears_on() {
+                let mut keep = Vec::new();
+                let rest = std::mem::take(&mut self.pending_clears);
+                for c in rest {
+                    let overlaps = pass_attachments[..n_pass_attachments]
+                        .iter()
+                        .any(|&(res, mem, h, lvl, sl, cnt)| clear_overlaps(&c, res, mem, h, lvl, sl, cnt));
+                    if overlaps {
+                        self.emit_clear(c);
+                    } else {
+                        keep.push(c);
+                    }
+                }
+                self.pending_clears = keep;
+            } else {
+                let rest = std::mem::take(&mut self.pending_clears);
+                for c in rest {
+                    self.emit_clear(c);
+                }
             }
         }
         if colors.iter().all(|(a, _)| a.texture == 0) && depth.is_none() {
@@ -1408,6 +1617,10 @@ impl Recording {
             1,
             layers,
         );
+        self.pass_target_count = n_pass_attachments;
+        for (i, &(res, mem, h, _, _, _)) in pass_attachments[..n_pass_attachments].iter().enumerate() {
+            self.pass_targets[i] = (res as usize, mem, h);
+        }
         self.pass = Some(key);
         self.reset_pass_state();
         true
@@ -1621,15 +1834,27 @@ impl Recording {
         };
         if role & crate::ambient_estimate::KEEPS != 0 {
             if let Some(radiance) = image(ResourceType::Uav, crate::ambient_estimate::RADIANCE) {
+                if self.defer_clears_on() {
+                    self.flush_clears_for(radiance);
+                }
                 crate::ambient_estimate::metal_keep(&mut self.current.stream, &mut self.current.keep, radiance);
             }
         } else if role & crate::ambient_estimate::LIGHTS_AIR != 0 {
             if let Some(scattered) = image(ResourceType::Uav, crate::ambient_estimate::AIR) {
+                if self.defer_clears_on() {
+                    self.flush_clears_for(scattered);
+                }
                 crate::ambient_estimate::metal_air(&mut self.current.stream, &mut self.current.keep, scattered);
             }
         } else if role & crate::ambient::RESOLVES != 0 {
             if let Some(light) = image(ResourceType::Uav, crate::ambient::LIGHT) {
                 let depth = image(ResourceType::Srv, crate::ambient::DEPTH);
+                if self.defer_clears_on() {
+                    self.flush_clears_for(light);
+                    if let Some(depth) = depth {
+                        self.flush_clears_for(depth);
+                    }
+                }
                 if let Some(dt) = depth.and_then(crate::metal::texture::texture)
                     && dt.twin_newer().is_some()
                 {
@@ -1638,6 +1863,9 @@ impl Recording {
                 crate::ambient_estimate::metal_raise(&mut self.current.stream, &mut self.current.keep, light, depth);
             }
         } else if let Some(reflections) = image(ResourceType::Uav, crate::ambient::REFLECTIONS) {
+            if self.defer_clears_on() {
+                self.flush_clears_for(reflections);
+            }
             crate::ambient_estimate::metal_hold(&mut self.current.stream, &mut self.current.keep, reflections);
         }
     }
@@ -1670,6 +1898,9 @@ impl Recording {
         let Some(t) = crate::metal::texture::texture(volume) else { return };
         if t.kind != crate::metal::texture::kind::THREE || !format::shader_writable(t.format) {
             return;
+        }
+        if self.defer_clears_on() {
+            self.flush_clears_for_key(volume, t.memory, t.handle);
         }
         let (op_mode, values) = match mode {
             crate::alpha_light_set::Mode::Clear => (7u64, [0u32; 4]),
@@ -2137,7 +2368,9 @@ impl Recording {
                 .and(self.metal_pipeline())
                 .filter(|p| p.compute)
         {
-            self.flush_pending_clears();
+            if !self.defer_clears_on() {
+                self.flush_pending_clears();
+            }
             self.end_pass();
             self.ambient(p);
         }
@@ -2172,7 +2405,9 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         else {
             return;
         };
-        r.flush_pending_clears();
+        if !r.defer_clears_on() {
+            r.flush_pending_clears();
+        }
         r.end_pass();
         r.thread_counts = threads;
         r.pending_twin_uses.clear();
@@ -2340,6 +2575,152 @@ extern "system" fn barrier_groups(this: This, _count: u32, _groups: *const u8) {
     barrier(this, 0, std::ptr::null());
 }
 
+impl Recording {
+    #[allow(clippy::too_many_arguments)]
+    fn defer_rtv_clear(
+        &mut self,
+        resource: This,
+        a: Attachment,
+        tex: Arc<MetalTexture>,
+        size: (u32, u32),
+        slice_count: u32,
+        view_format: u64,
+        colour: [f32; 4],
+    ) {
+        if self.defer_clears_on() {
+            if self.open_pass_uses(resource, tex.memory, tex.handle) {
+                self.end_pass();
+            }
+            let a0 = u32::from(a.slice);
+            let a1 = a0.saturating_add(slice_count);
+            // Any older non-depth clear on the exact same MetalTexture and mip
+            // whose slice range is completely covered by this clear is dead
+            // (even under a different view format); flush any remaining
+            // overlapping clear (including memory aliases) first so GPU
+            // execution order matches API order.
+            self.pending_clears.retain(|c| {
+                if !c.depth
+                    && tex.handle != 0
+                    && c.tex.handle == tex.handle
+                    && c.a.level == a.level
+                {
+                    let c0 = u32::from(c.a.slice);
+                    let c1 = c0.saturating_add(c.slice_count);
+                    if c0 >= a0 && c1 <= a1 {
+                        return false;
+                    }
+                }
+                true
+            });
+            self.flush_overlapping_clears(resource, tex.memory, tex.handle, a.level, a.slice, slice_count);
+        } else {
+            // Defer full-target clear so the next render pass can merge it into MTLLoadActionClear.
+            self.pending_clears.retain(|c| {
+                !(!c.depth && c.a.texture == a.texture && c.a.level == a.level && c.a.slice == a.slice && c.slice_count == slice_count)
+            });
+        }
+        self.pending_clears.push(PendingClear {
+            resource,
+            a,
+            tex,
+            size,
+            slice_count,
+            view_format,
+            depth: false,
+            flags: 0,
+            color: colour,
+            dval: 1.0,
+            sval: 0,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn defer_dsv_clear(
+        &mut self,
+        resource: This,
+        a: Attachment,
+        tex: Arc<MetalTexture>,
+        size: (u32, u32),
+        slice_count: u32,
+        view_format: u64,
+        flags: u32,
+        depth: f32,
+        stencil: u8,
+    ) {
+        if self.defer_clears_on() {
+            let has_stencil = format::has_stencil(tex.format);
+            let eff_flags = flags & if has_stencil { 3 } else { 1 };
+            if eff_flags == 0 {
+                return;
+            }
+            if self.open_pass_uses(resource, tex.memory, tex.handle) {
+                self.end_pass();
+            }
+            self.use_depth_twin(&tex, crate::metal::texture::DEPTH, true);
+            if let Some(prev) = self.pending_clears.iter_mut().find(|c| {
+                c.depth
+                    && tex.handle != 0
+                    && c.tex.handle == tex.handle
+                    && c.a.level == a.level
+                    && c.a.slice == a.slice
+                    && c.slice_count == slice_count
+            }) {
+                prev.flags |= eff_flags;
+                if eff_flags & 1 != 0 {
+                    prev.dval = depth;
+                }
+                if eff_flags & 2 != 0 {
+                    prev.sval = stencil;
+                }
+            } else {
+                self.flush_overlapping_clears(resource, tex.memory, tex.handle, a.level, a.slice, slice_count);
+                self.pending_clears.push(PendingClear {
+                    resource,
+                    a,
+                    tex,
+                    size,
+                    slice_count,
+                    view_format,
+                    depth: true,
+                    flags: eff_flags,
+                    color: [0.0; 4],
+                    dval: depth,
+                    sval: stencil,
+                });
+            }
+        } else {
+            self.use_depth_twin(&tex, crate::metal::texture::DEPTH, true);
+            // Merge with an existing pending clear on the exact same DSV subresource
+            // (e.g. separate depth clear followed by stencil clear).
+            if let Some(prev) = self.pending_clears.iter_mut().find(|c| {
+                c.depth && c.a.texture == a.texture && c.a.level == a.level && c.a.slice == a.slice && c.slice_count == slice_count
+            }) {
+                prev.flags |= flags;
+                if flags & 1 != 0 {
+                    prev.dval = depth;
+                }
+                if flags & 2 != 0 {
+                    prev.sval = stencil;
+                }
+            } else {
+                self.pending_clears.push(PendingClear {
+                    resource,
+                    a,
+                    tex,
+                    size,
+                    slice_count,
+                    view_format,
+                    depth: true,
+                    flags,
+                    color: [0.0; 4],
+                    dval: depth,
+                    sval: stencil,
+                });
+            }
+        }
+    }
+}
+
 extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], count: u32, rects: *const super::Rect) {
     let Some(record) = crate::descriptor::rtv_record(handle) else { return };
     // SAFETY: four floats.
@@ -2347,7 +2728,10 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
     // SAFETY: `count` rects when non-null.
     let rects = if count > 0 && !rects.is_null() { unsafe { std::slice::from_raw_parts(rects, count as usize) } } else { &[] };
     with_state(this, |r| {
-        r.end_pass();
+        let defer = r.defer_clears_on();
+        if !defer {
+            r.end_pass();
+        }
         if let Some((a, t, size, slice_count, view_format)) = attachment(&record, false) {
             let full_clear = rects.is_empty()
                 || (rects.len() == 1
@@ -2357,7 +2741,12 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                     && rects[0].bottom >= size.1 as i32);
             let first = a.slice;
             if !full_clear && format::shader_writable(view_format) && t.usage & 2 != 0 {
-                r.flush_clears_for(record.resource);
+                if defer {
+                    r.flush_clears_for_key(record.resource, t.memory, t.handle);
+                    r.end_pass();
+                } else {
+                    r.flush_clears_for(record.resource);
+                }
                 let kind = if slice_count > 1 && t.kind != crate::metal::texture::kind::THREE {
                     crate::metal::texture::kind::TWO_ARRAY
                 } else if t.kind == crate::metal::texture::kind::THREE {
@@ -2393,23 +2782,7 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                     return;
                 }
             }
-            // Defer full-target clear so the next render pass can merge it into MTLLoadActionClear.
-            r.pending_clears.retain(|c| {
-                !(!c.depth && c.a.texture == a.texture && c.a.level == a.level && c.a.slice == a.slice && c.slice_count == slice_count)
-            });
-            r.pending_clears.push(PendingClear {
-                resource: record.resource,
-                a,
-                tex: t,
-                size,
-                slice_count,
-                view_format,
-                depth: false,
-                flags: 0,
-                color: colour,
-                dval: 1.0,
-                sval: 0,
-            });
+            r.defer_rtv_clear(record.resource, a, t, size, slice_count, view_format, colour);
         }
     });
 }
@@ -2419,7 +2792,9 @@ extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, st
     // SAFETY: `count` rects when non-null.
     let rects = if count > 0 && !rects.is_null() { unsafe { std::slice::from_raw_parts(rects, count as usize) } } else { &[] };
     with_state(this, |r| {
-        r.end_pass();
+        if !r.defer_clears_on() {
+            r.end_pass();
+        }
         if let Some((a, t, size, slice_count, view_format)) = attachment(&record, true) {
             if !rects.is_empty()
                 && !(rects.len() == 1
@@ -2431,34 +2806,7 @@ extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, st
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| tracing::warn!(count = rects.len(), ?size, "metal: partial-rect clear_dsv cleared whole target"));
             }
-            r.use_depth_twin(&t, crate::metal::texture::DEPTH, true);
-            // Merge with an existing pending clear on the exact same DSV subresource
-            // (e.g. separate depth clear followed by stencil clear).
-            if let Some(prev) = r.pending_clears.iter_mut().find(|c| {
-                c.depth && c.a.texture == a.texture && c.a.level == a.level && c.a.slice == a.slice && c.slice_count == slice_count
-            }) {
-                prev.flags |= flags;
-                if flags & 1 != 0 {
-                    prev.dval = depth;
-                }
-                if flags & 2 != 0 {
-                    prev.sval = stencil;
-                }
-            } else {
-                r.pending_clears.push(PendingClear {
-                    resource: record.resource,
-                    a,
-                    tex: t,
-                    size,
-                    slice_count,
-                    view_format,
-                    depth: true,
-                    flags,
-                    color: [0.0; 4],
-                    dval: depth,
-                    sval: stencil,
-                });
-            }
+            r.defer_dsv_clear(record.resource, a, t, size, slice_count, view_format, flags, depth, stencil);
         }
     });
 }
@@ -2561,7 +2909,9 @@ impl Recording {
             let Some(p) = self.metal_pipeline().filter(|p| p.compute) else {
                 return true;
             };
-            self.flush_pending_clears();
+            if !self.defer_clears_on() {
+                self.flush_pending_clears();
+            }
             self.end_pass();
             // Group counts come from the records: user data reads 0, every lane.
             self.thread_counts = [0; 3];
@@ -3064,8 +3414,13 @@ impl Recording {
             // A subresource index shares the footprint's first dword.
             footprint: crate::resource::PlacedFootprint { offset: u64::from(index), format: 0, width: 0, height: 0, depth: 0, row_pitch: 0 },
         };
-        self.flush_clears_for(src);
-        self.flush_clears_for(dst);
+        if self.defer_clears_on() {
+            self.flush_clears_for_key(src, from.memory, from.handle);
+            self.flush_clears_for_key(dst, to.memory, to.handle);
+        } else {
+            self.flush_clears_for(src);
+            self.flush_clears_for(dst);
+        }
         self.end_pass();
         self.current.stream.barrier();
         let mut all = true;
@@ -3314,7 +3669,11 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
             _ => crate::metal::texture::texture(resource),
         };
         let Some(t) = t else { return };
-        r.flush_clears_for(resource);
+        if r.defer_clears_on() {
+            r.flush_clears_for_key(resource, t.memory, t.handle);
+        } else {
+            r.flush_clears_for(resource);
+        }
         r.end_pass();
         crate::metal::texture::note_unordered(&t);
         r.note_texback(resource);
@@ -3452,14 +3811,21 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
     defer_write(this, address, what, 8);
 }
 
+impl Recording {
+    fn record_wait(&mut self, wait: ValueWait, uploads: Vec<Arc<super::Upload>>) {
+        if !self.current.stream.is_empty()
+            || !self.current.after.is_empty()
+            || (self.defer_clears_on() && !self.pending_clears.is_empty())
+        {
+            self.close_with(uploads);
+        }
+        self.current.waits.push(wait);
+    }
+}
+
 fn wait(this: This, wait: ValueWait) {
     let uploads = list_uploads(this);
-    with_state(this, |r| {
-        if !r.current.stream.is_empty() || !r.current.after.is_empty() {
-            r.close_with(uploads);
-        }
-        r.current.waits.push(wait);
-    });
+    with_state(this, |r| r.record_wait(wait, uploads));
 }
 
 extern "system" fn sync(this: This, _flags: u32, _control: u32, _address: u64, _size: u64) {
@@ -3865,5 +4231,321 @@ mod tests {
 
         // Near-MAX address does not overflow or panic.
         record_uav_write(&mut capped, (usize::MAX - 16) as u64, 4096, P, 8);
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct RecordedPass {
+        color0_tex: Handle,
+        color0_slice: u16,
+        color0_load: u8,
+        depth_tex: Handle,
+        depth_load: u8,
+        depth_val: u32,
+        stencil_tex: Handle,
+        stencil_load: u8,
+        stencil_val: u8,
+        layers: u32,
+    }
+
+    fn parse_recorded_passes(words: &[u64]) -> Vec<RecordedPass> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < words.len() {
+            let h = words[i];
+            let kind = h & 0xffff;
+            let len = ((h >> 16) & 0xffff) as usize;
+            assert!(len > 0 && i + len <= words.len(), "malformed stream header at {i}");
+            if kind == crate::metal::stream::Kind::Pass as u64 {
+                assert_eq!(len, 53);
+                let o = &words[i + 1..i + 53];
+                out.push(RecordedPass {
+                    color0_tex: o[0],
+                    color0_slice: (o[1] >> 16) as u16,
+                    color0_load: (o[2] & 0xff) as u8,
+                    depth_tex: o[40],
+                    depth_load: (o[42] & 0xff) as u8,
+                    depth_val: o[43] as u32,
+                    stencil_tex: o[44],
+                    stencil_load: (o[46] & 0xff) as u8,
+                    stencil_val: o[47] as u8,
+                    layers: o[51] as u32,
+                });
+            }
+            i += len;
+        }
+        out
+    }
+
+    fn title_target_texture(width: u32, height: u32, layers: u16, format: u32, flags: u32) -> This {
+        let desc: [u32; 14] = [
+            3,                             // D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            0,                             // padding before u64 alignment
+            0, 0,                          // alignment
+            width, 0,                      // width (u64)
+            height,                        // height
+            u32::from(layers) | (1 << 16), // depth_or_array_size | (mip_levels << 16)
+            format,                        // DXGI_FORMAT
+            1, 0,                          // sample_count, sample_quality
+            1,                             // layout: linear
+            flags,                         // 1: ALLOW_RENDER_TARGET, 2: ALLOW_DEPTH_STENCIL
+            0,                             // trailing pad
+        ];
+        let properties = [1u32, 0, 0, 0, 0];
+        let mut out = std::ptr::null();
+        let iid = crate::object::guid(0x696442be, 0xa72e, 0x4059, [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad]);
+        let made = crate::resource::create_committed(
+            std::ptr::null(),
+            properties.as_ptr().cast(),
+            0,
+            desc.as_ptr().cast(),
+            0,
+            std::ptr::null(),
+            &iid,
+            &mut out,
+        );
+        assert_eq!(made, crate::object::S_OK);
+        out
+    }
+
+    fn make_rtv(resource: This, desc: Option<[u32; 6]>) -> RtvRecord {
+        let mut slot = [0u64; 16];
+        let handle = slot.as_mut_ptr() as u64;
+        let desc_ptr = desc.as_ref().map_or(std::ptr::null(), |d| d.as_ptr().cast());
+        crate::descriptor::create_rtv(std::ptr::null(), resource, desc_ptr, handle);
+        crate::descriptor::rtv_record(handle).expect("rtv record")
+    }
+
+    fn make_dsv(resource: This, desc: Option<[u32; 6]>) -> RtvRecord {
+        let mut slot = [0u64; 16];
+        let handle = slot.as_mut_ptr() as u64;
+        let desc_ptr = desc.as_ref().map_or(std::ptr::null(), |d| d.as_ptr().cast());
+        crate::descriptor::create_dsv(std::ptr::null(), resource, desc_ptr, handle);
+        crate::descriptor::dsv_record(handle).expect("dsv record")
+    }
+
+    #[test]
+    fn defer_clears_switch_parsing_and_overlap_rules() {
+        assert!(!parse_defer_clears(None));
+        assert!(!parse_defer_clears(Some("")));
+        assert!(!parse_defer_clears(Some("0")));
+        assert!(!parse_defer_clears(Some("off")));
+        assert!(!parse_defer_clears(Some("FALSE")));
+        assert!(!parse_defer_clears(Some("bogus")));
+        assert!(parse_defer_clears(Some("1")));
+        assert!(parse_defer_clears(Some(" 1 ")));
+        assert!(parse_defer_clears(Some("on")));
+        assert!(parse_defer_clears(Some("TRUE")));
+
+        let p1 = 0x1000usize as This;
+        let p2 = 0x2000usize as This;
+        let null = std::ptr::null();
+        // Non-null pointer identity matches; null never matches null.
+        assert!(key_matches(p1, 0, 0, p1, 0, 0));
+        assert!(!key_matches(p1, 0, 0, p2, 0, 0));
+        assert!(!key_matches(null, 0, 0, null, 0, 0));
+        // Backing memory alias matches across distinct pointers; zero memory never matches.
+        assert!(key_matches(p1, 0x8000, 10, p2, 0x8000, 20));
+        assert!(!key_matches(p1, 0, 10, p2, 0, 20));
+        // Handle match works even with null pointer and zero memory.
+        assert!(key_matches(p1, 0, 42, null, 0, 42));
+        assert!(!key_matches(p1, 0, 42, null, 0, 43));
+
+        // Subresource slice overlap rules.
+        assert!(slices_overlap(0, 0, 4, 0, 1, 1));
+        assert!(slices_overlap(0, 0, 2, 0, 1, 2));
+        assert!(!slices_overlap(0, 0, 1, 0, 1, 1));
+        assert!(!slices_overlap(0, 0, 4, 1, 0, 4));
+    }
+
+    #[test]
+    fn defer_clears_defers_across_unrelated_passes_and_flushes_selectively() {
+        let name = "defer_clears_defers_across_unrelated_passes_and_flushes_selectively";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        const RGBA8_UNORM: u32 = 28;
+        let a_res = title_target_texture(32, 32, 1, RGBA8_UNORM, 1);
+        let b_res = title_target_texture(32, 32, 1, RGBA8_UNORM, 1);
+        let c_res = title_target_texture(32, 32, 1, RGBA8_UNORM, 1);
+        let arr_res = title_target_texture(32, 32, 4, RGBA8_UNORM, 1);
+        let a_rtv = make_rtv(a_res, None);
+        let b_rtv = make_rtv(b_res, None);
+        let arr_all = make_rtv(arr_res, Some([RGBA8_UNORM, 5, 0, 0, 4, 0]));
+        let arr_s0 = make_rtv(arr_res, Some([RGBA8_UNORM, 5, 0, 0, 1, 0]));
+        let arr_s1 = make_rtv(arr_res, Some([RGBA8_UNORM, 5, 0, 1, 1, 0]));
+        let (a_att, a_tex, a_sz, a_cnt, a_fmt) = attachment(&a_rtv, false).expect("a");
+        let (b_att, b_tex, b_sz, b_cnt, b_fmt) = attachment(&b_rtv, false).expect("b");
+        let (arr_all_att, arr_tex, arr_sz, arr_all_cnt, arr_fmt) = attachment(&arr_all, false).expect("arr all");
+        let (arr_s0_att, _, _, arr_s0_cnt, _) = attachment(&arr_s0, false).expect("arr s0");
+        let (arr_s1_att, _, _, arr_s1_cnt, _) = attachment(&arr_s1, false).expect("arr s1");
+
+        // 1. Default mode flushes A before opening an unrelated pass on B (3 K_PASSes);
+        //    DEFER_CLEARS=1 keeps A deferred across B's pass and merges it into A's pass (2 K_PASSes).
+        for (defer, want_passes) in [(false, 3usize), (true, 2usize)] {
+            let mut r = Recording { defer_clears_test: Some(defer), ..Default::default() };
+            r.defer_rtv_clear(a_res, a_att, a_tex.clone(), a_sz, a_cnt, a_fmt, [1.0, 0.0, 0.0, 1.0]);
+            r.colors = vec![Some(b_rtv)];
+            assert!(r.pass());
+            r.colors = vec![Some(a_rtv)];
+            assert!(r.pass());
+            r.close();
+            let passes = parse_recorded_passes(r.done[0].stream.words());
+            assert_eq!(passes.len(), want_passes, "defer={defer}");
+            if defer {
+                assert_eq!((passes[0].color0_tex, passes[0].color0_load), (b_tex.handle, 0));
+                assert_eq!((passes[1].color0_tex, passes[1].color0_load), (a_tex.handle, 1));
+            } else {
+                assert_eq!((passes[0].color0_tex, passes[0].color0_load), (a_tex.handle, 1));
+                assert_eq!((passes[1].color0_tex, passes[1].color0_load), (b_tex.handle, 0));
+                assert_eq!((passes[2].color0_tex, passes[2].color0_load), (a_tex.handle, 0));
+            }
+        }
+
+        // 2. Under DEFER_CLEARS=1: unrelated clear keeps open pass alive, and disjoint
+        //    array-slice clears stay deferred across passes targeting other slices.
+        {
+            let mut r = Recording { defer_clears_test: Some(true), ..Default::default() };
+            r.colors = vec![Some(a_rtv)];
+            assert!(r.pass());
+            r.defer_rtv_clear(b_res, b_att, b_tex.clone(), b_sz, b_cnt, b_fmt, [0.0, 1.0, 0.0, 1.0]);
+            assert!(r.pass.is_some(), "unrelated clear must not close open pass on A");
+            r.defer_rtv_clear(arr_res, arr_s0_att, arr_tex.clone(), arr_sz, arr_s0_cnt, arr_fmt, [0.1, 0.2, 0.3, 1.0]);
+            r.defer_rtv_clear(arr_res, arr_s1_att, arr_tex.clone(), arr_sz, arr_s1_cnt, arr_fmt, [0.4, 0.5, 0.6, 1.0]);
+            assert_eq!(r.pending_clears.len(), 3);
+            r.colors = vec![Some(arr_s0)];
+            assert!(r.pass());
+            assert_eq!(r.pending_clears.len(), 2, "B and Arr slice 1 stay deferred");
+            r.colors = vec![Some(arr_s1)];
+            assert!(r.pass());
+            assert_eq!(r.pending_clears.len(), 1, "B stays deferred");
+            r.close();
+            let passes = parse_recorded_passes(r.done[0].stream.words());
+            assert_eq!(passes.len(), 4); // A(load), Arr s0(clear), Arr s1(clear), B(flushed on close)
+            assert_eq!((passes[1].color0_tex, passes[1].color0_slice, passes[1].color0_load), (arr_tex.handle, 0, 1));
+            assert_eq!((passes[2].color0_tex, passes[2].color0_slice, passes[2].color0_load), (arr_tex.handle, 1, 1));
+            assert_eq!((passes[3].color0_tex, passes[3].color0_load), (b_tex.handle, 1));
+        }
+
+        // 3. Selective flush on copy_whole, aliased backing memory, overlapping slices, and wait().
+        {
+            let mut r = Recording { defer_clears_test: Some(true), ..Default::default() };
+            r.defer_rtv_clear(a_res, a_att, a_tex.clone(), a_sz, a_cnt, a_fmt, [1.0, 0.0, 0.0, 1.0]);
+            r.defer_rtv_clear(b_res, b_att, b_tex.clone(), b_sz, b_cnt, b_fmt, [0.0, 1.0, 0.0, 1.0]);
+            assert!(r.copy_whole(c_res, a_res));
+            assert_eq!(r.pending_clears.len(), 1, "copy_whole(C, A) flushes A only, keeping B deferred");
+            assert_eq!(r.pending_clears[0].resource, b_res);
+            // Aliased backing-memory flush (distinct/null pointer, matching `memory`).
+            r.flush_clears_for_key(std::ptr::null(), b_tex.memory, 0);
+            assert!(r.pending_clears.is_empty(), "memory-alias flush must flush B");
+
+            // Overlapping subresource clear (0..4 followed by 1..2) flushes 0..4 first in FIFO order.
+            r.defer_rtv_clear(arr_res, arr_all_att, arr_tex.clone(), arr_sz, arr_all_cnt, arr_fmt, [1.0, 0.0, 0.0, 1.0]);
+            r.defer_rtv_clear(arr_res, arr_s1_att, arr_tex.clone(), arr_sz, arr_s1_cnt, arr_fmt, [0.0, 0.0, 1.0, 1.0]);
+            assert_eq!(r.pending_clears.len(), 1);
+            assert_eq!((r.pending_clears[0].a.slice, r.pending_clears[0].slice_count), (1, 1));
+            r.close();
+            let passes = parse_recorded_passes(r.done[0].stream.words());
+            assert_eq!(passes.len(), 4); // A(copy), B(alias), Arr 0..4(overlap), Arr 1..2(close)
+            assert_eq!((passes[2].color0_tex, passes[2].layers, passes[2].color0_load), (arr_tex.handle, 4, 1));
+            assert_eq!((passes[3].color0_tex, passes[3].color0_slice, passes[3].layers), (arr_tex.handle, 1, 1));
+        }
+
+        // 4. ValueWait cuts segment when only pending_clears is non-empty (never delays clear past wait).
+        {
+            let mut r = Recording { defer_clears_test: Some(true), ..Default::default() };
+            r.defer_rtv_clear(a_res, a_att, a_tex.clone(), a_sz, a_cnt, a_fmt, [0.5, 0.5, 0.5, 1.0]);
+            assert!(r.current.stream.is_empty());
+            r.record_wait(
+                ValueWait { address: 0x1000, bytes: 4, comparison: 0, reference: 1, mask: u64::MAX },
+                Vec::new(),
+            );
+            assert_eq!(r.done.len(), 1, "wait() must flush pending clear into pre-wait segment");
+            assert!(r.pending_clears.is_empty());
+            assert_eq!(r.current.waits.len(), 1);
+            let pre_passes = parse_recorded_passes(r.done[0].stream.words());
+            assert_eq!(pre_passes.len(), 1);
+            assert_eq!((pre_passes[0].color0_tex, pre_passes[0].color0_load), (a_tex.handle, 1));
+        }
+    }
+
+    #[test]
+    fn defer_clears_omits_uncleared_depth_or_stencil_plane_on_metal() {
+        let name = "defer_clears_omits_uncleared_depth_or_stencil_plane_on_metal";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        const D32_FLOAT_S8X24_UINT: u32 = 20;
+        let res = title_target_texture(16, 16, 1, D32_FLOAT_S8X24_UINT, 2);
+        let dsv = make_dsv(res, None);
+        let (a, mt, size, slice_count, view_format) = attachment(&dsv, true).expect("depth attachment");
+        assert_eq!(mt.format, format::mtl::DEPTH32_FLOAT_STENCIL8);
+
+        // Stream-word verification: default attaches both planes; DEFER_CLEARS=1 omits the uncleared plane.
+        let emit_one = |defer: bool, flags: u32, dval: f32, sval: u8| {
+            let mut r = Recording { defer_clears_test: Some(defer), ..Default::default() };
+            r.defer_dsv_clear(res, a, mt.clone(), size, slice_count, view_format, flags, dval, sval);
+            r.close();
+            parse_recorded_passes(r.done[0].stream.words())
+        };
+        let def_d = emit_one(false, 1, 0.5, 0);
+        assert_eq!(def_d.len(), 1);
+        assert_eq!((def_d[0].depth_tex, def_d[0].depth_load, def_d[0].stencil_tex, def_d[0].stencil_load), (mt.handle, 1, mt.handle, 0));
+
+        let opt_d = emit_one(true, 1, 0.5, 0);
+        assert_eq!(opt_d.len(), 1);
+        assert_eq!((opt_d[0].depth_tex, opt_d[0].depth_load, opt_d[0].stencil_tex), (mt.handle, 1, 0));
+
+        let opt_s = emit_one(true, 2, 0.5, 0xa5);
+        assert_eq!(opt_s.len(), 1);
+        assert_eq!((opt_s[0].depth_tex, opt_s[0].stencil_tex, opt_s[0].stencil_load, opt_s[0].stencil_val), (0, mt.handle, 1, 0xa5));
+
+        let opt_both = emit_one(true, 3, 0.25, 0x5a);
+        assert_eq!(opt_both.len(), 1);
+        assert_eq!((opt_both[0].depth_tex, opt_both[0].depth_load, opt_both[0].stencil_tex, opt_both[0].stencil_load), (mt.handle, 1, mt.handle, 1));
+
+        let opt_none = emit_one(true, 0, 0.0, 0);
+        assert!(opt_none.is_empty(), "flags=0 clear must emit no render pass");
+
+        // Real Apple Silicon Metal execution: verify depth-only and stencil-only
+        // K_PASSes execute with 0 GPU errors and preserve the omitted plane bit-for-bit.
+        let twin = mt.depth_twin().expect("depth twin");
+        let p0 = &twin.planes[0];
+        let p1 = &twin.planes[1];
+        let out_d = m.new_buffer(65536).expect("readback d");
+        let out_s = m.new_buffer(65536).expect("readback s");
+        let run_clear = |flags: u32, dval: f32, sval: u8| -> (u32, u8) {
+            let mut r = Recording { defer_clears_test: Some(true), ..Default::default() };
+            r.defer_dsv_clear(res, a, mt.clone(), size, slice_count, view_format, flags, dval, sval);
+            r.flush_pending_clears();
+            r.current.stream.barrier();
+            assert!(mt.record_twin_sync(false, &mut r.current.stream));
+            r.current.stream.barrier();
+            r.current.stream.download(p0.handle, 0, 0, [0, 0, 0], [16, 16, 1], out_d.handle, 0, 256, 256 * 16);
+            r.current.stream.download(p1.handle, 0, 0, [0, 0, 0], [16, 16, 1], out_s.handle, 0, 256, 256 * 16);
+            r.close();
+            let serial = m.submit_words(r.done[0].stream.words()).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            assert_eq!(m.errors(), 0, "partial DSV clear GPU error (flags={flags})");
+            // SAFETY: GPU finished; read texel (0, 0) and verify (0, 15) matches.
+            unsafe {
+                let d0 = u32::from_le_bytes(std::slice::from_raw_parts(out_d.cpu as *const u8, 4).try_into().unwrap());
+                let d15 = u32::from_le_bytes(std::slice::from_raw_parts((out_d.cpu + 15 * 256) as *const u8, 4).try_into().unwrap());
+                let s0 = *(out_s.cpu as *const u8);
+                let s15 = *((out_s.cpu + 15 * 256) as *const u8);
+                assert_eq!(d0, d15);
+                assert_eq!(s0, s15);
+                (d0, s0)
+            }
+        };
+        // Step 1: seed both planes -> (0.25, 0x5a).
+        assert_eq!(run_clear(3, 0.25, 0x5a), (0.25f32.to_bits(), 0x5a));
+        // Step 2: depth-only clear (stencil omitted) -> depth becomes 0.75, stencil stays 0x5a.
+        assert_eq!(run_clear(1, 0.75, 0x99), (0.75f32.to_bits(), 0x5a));
+        // Step 3: stencil-only clear (depth omitted) -> depth stays 0.75, stencil becomes 0xa5.
+        assert_eq!(run_clear(2, 0.125, 0xa5), (0.75f32.to_bits(), 0xa5));
+        m.release(out_d.handle);
+        m.release(out_s.handle);
     }
 }

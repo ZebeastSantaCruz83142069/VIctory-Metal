@@ -1,6 +1,6 @@
 //! The title's output size and render scale (`VICTORY_OUTPUT`,
 //! `VICTORY_RENDER_SCALE`, `VICTORY_RENDER_SIZE`, `VICTORY_UPSCALER`,
-//! `VICTORY_UI_SIZE`; each off
+//! `VICTORY_UI_SIZE`, `VICTORY_UI_OVERLAY`; each off
 //! without it): places in the title's code and data changed at load, each
 //! compared byte for byte first and left alone, said so, if it differs
 //! (another build of the title).
@@ -63,6 +63,21 @@
 //!   3840x2160. `VICTORY_UI_SIZE=<w>x<h>` writes that mode entry. Not yet
 //!   traced: which reader of the list sizes the interface (a game run
 //!   decides).
+//! - **UI overlay.** On Series S (`1920x1080` output), the title keeps the
+//!   HUD at `3840x2160` by enabling a 2-plane hardware UI overlay
+//!   (`grcDevice.uiOverlay` at +0xa9438f4 = 1, `ui_w`/`ui_h` at
+//!   +0xa9438ec/+0xa9438f0): +0x5eb2590 allocates a dedicated UI overlay
+//!   swapchain from the same back buffer pool (enlarged to 82 MiB,
+//!   `0x5200000`, on Series S at +0x247ad45), +0x1de4118 copies the overlay
+//!   size instead of the screen size into `UiWidth`/`UiHeight`, and
+//!   `PresentX` (+0x248483b) submits scene + UI as two planes. On Series X
+//!   `uiOverlay` is 0 and the pool is 64 MiB (`0x4000000`).
+//!   `VICTORY_UI_OVERLAY=<w>x<h>` (off when unset, empty, `0`, or `off`)
+//!   enables this 2-plane overlay on Series X by enlarging the swapchain
+//!   pool (+0x247ad4a, plus skipping +0x247af25 `POOL_CHECK` if
+//!   `VICTORY_OUTPUT` has not already skipped it) and writing `ui_w`, `ui_h`,
+//!   and `uiOverlay = 1` at both writers: `grcDevice` init (+0x1e0fb50) and
+//!   settings-apply (+0x26192d2).
 // Ported from avatarmanz/VIctory-7900XTX (crates/victory-loader/src/resolution.rs,
 // commit e151e71 and its follow-up for the back buffer pool check), GPL-3.0-or-later.
 
@@ -115,6 +130,50 @@ pub fn parse_output(spec: &str) -> Option<(u32, u32)> {
     let (w, h) = spec.trim().split_once(['x', 'X'])?;
     let size = (w.trim().parse().ok()?, h.trim().parse().ok()?);
     MODES.contains(&size).then_some(size)
+}
+
+/// Largest width or height accepted by [`parse_ui_overlay`]. Keeps dimensions
+/// within the title's `u16` texture descriptor (+0x501f4ba) and keeps the
+/// swapchain pool size well within `u32`.
+pub const MAX_UI_OVERLAY_DIM: u32 = 8192;
+
+fn is_ui_overlay_off(spec: &str) -> bool {
+    let s = spec.trim();
+    s.is_empty() || s == "0" || s.eq_ignore_ascii_case("off")
+}
+
+/// `<w>x<h>` for `VICTORY_UI_OVERLAY`, each side in `1..=MAX_UI_OVERLAY_DIM`.
+/// Returns `None` for empty/`0`/`off` or invalid strings.
+pub fn parse_ui_overlay(spec: &str) -> Option<(u32, u32)> {
+    if is_ui_overlay_off(spec) {
+        return None;
+    }
+    let (w, h) = spec.trim().split_once(['x', 'X'])?;
+    let (w, h): (u32, u32) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+    ((1..=MAX_UI_OVERLAY_DIM).contains(&w) && (1..=MAX_UI_OVERLAY_DIM).contains(&h))
+        .then_some((w, h))
+}
+
+fn resolve_ui_overlay(spec: Option<&str>) -> Option<(u32, u32)> {
+    let spec = spec?;
+    if is_ui_overlay_off(spec) {
+        return None;
+    }
+    let size = parse_ui_overlay(spec);
+    if size.is_none() {
+        eprintln!(
+            "VIctory: VICTORY_UI_OVERLAY={spec}: expected <w>x<h> (1..={MAX_UI_OVERLAY_DIM}, e.g. 3840x2160), or 0/off"
+        );
+    }
+    size
+}
+
+/// `VICTORY_UI_OVERLAY=<w>x<h>`: enables the title's 2-plane hardware UI
+/// overlay at `<w>x<h>` (e.g. `3840x2160`). Off when unset, empty, `0`, or
+/// `off`; `None` if off or invalid (said why).
+pub fn asked_ui_overlay() -> Option<(u32, u32)> {
+    let spec = std::env::var("VICTORY_UI_OVERLAY").ok();
+    resolve_ui_overlay(spec.as_deref())
 }
 
 /// The largest render size a scale may give: the largest one tested
@@ -378,6 +437,130 @@ pub fn display_mode_code(width: u32, height: u32) -> Vec<u8> {
     c
 }
 
+/// Minimum swapchain backbuffer pool size with a UI overlay: 82 MiB
+/// (`0x5200000`), matching Series S's `+0x247ad45` pool for a 1920x1080
+/// scene swapchain plus a 3840x2160 UI overlay swapchain.
+pub const UI_OVERLAY_MIN_POOL: u32 = 0x5200000;
+
+/// +0x247ad10 at +0x247ad4a: Series X's swapchain backbuffer pool size,
+/// `mov ecx, 0x4000000` (64 MiB). Enlarged when [`asked_ui_overlay`] is set
+/// so the pool fits both the scene and UI overlay backbuffers.
+pub const UI_OVERLAY_POOL: Site = Site {
+    at: 0x247ad4a,
+    what: "swapchain backbuffer pool size (UI overlay)",
+    bytes: &[0xb9, 0x00, 0x00, 0x00, 0x04], // mov ecx, 0x4000000
+};
+
+/// `grcDevice` init (+0x1e0fb30) at +0x1e0fb50..+0x1e0fb75: writer #1 of
+/// `[rsi+0x134]` (`ui_w`), `[rsi+0x138]` (`ui_h`), and `[rsi+0x13c]`
+/// (`uiOverlay`). Both replaced calls (+0x5b943c0/+0x5b94380) only compute
+/// dimensions via +0x7b4e10 with no side effects, and `rax`/`rcx` are dead
+/// at +0x1e0fb75.
+pub const UI_OVERLAY_INIT: Site = Site {
+    at: 0x1e0fb50,
+    what: "grcDevice init UI overlay fields",
+    bytes: &[
+        0xe8, 0x6b, 0x48, 0xd8, 0x03, // call +0x5b943c0
+        0x48, 0x89, 0xf9, // mov rcx, rdi
+        0x89, 0x86, 0x34, 0x01, 0x00, 0x00, // mov [rsi+0x134], eax
+        0xe8, 0x1d, 0x48, 0xd8, 0x03, // call +0x5b94380
+        0x89, 0x86, 0x38, 0x01, 0x00, 0x00, // mov [rsi+0x138], eax
+        0x8a, 0x87, 0xe8, 0x01, 0x00, 0x00, // mov al, [rdi+0x1e8]
+        0x88, 0x86, 0x3c, 0x01, 0x00, 0x00, // mov [rsi+0x13c], al
+    ],
+};
+
+/// Settings-apply (+0x26192a0) at +0x26192d2..+0x2619300: writer #2 of
+/// `[rsi+0x134]` (`ui_w`), `[rsi+0x138]` (`ui_h`), and `[rsi+0x13c]`
+/// (`uiOverlay`) right before `call +0x1de4030` (which takes only `rcx = rsi`).
+pub const UI_OVERLAY_SETTINGS: Site = Site {
+    at: 0x26192d2,
+    what: "settings-apply UI overlay fields",
+    bytes: &[
+        0x44, 0x8a, 0x80, 0xe8, 0x01, 0x00, 0x00, // mov r8b, [rax+0x1e8]
+        0x45, 0x84, 0xc0, // test r8b, r8b
+        0x0f, 0x45, 0x88, 0xec, 0x01, 0x00, 0x00, // cmovne ecx, [rax+0x1ec]
+        0x89, 0x8e, 0x34, 0x01, 0x00, 0x00, // mov [rsi+0x134], ecx
+        0x48, 0x89, 0xf1, // mov rcx, rsi
+        0x0f, 0x45, 0x90, 0xf0, 0x01, 0x00, 0x00, // cmovne edx, [rax+0x1f0]
+        0x89, 0x96, 0x38, 0x01, 0x00, 0x00, // mov [rsi+0x138], edx
+        0x44, 0x88, 0x86, 0x3c, 0x01, 0x00, 0x00, // mov [rsi+0x13c], r8b
+    ],
+};
+
+/// Sites written together, each with its replacement.
+pub type Group = Vec<(&'static Site, Vec<u8>)>;
+
+/// Swapchain backbuffer pool size (in bytes) needed for both the scene
+/// swapchain (`output`) and the UI overlay swapchain (`ui`), each
+/// double-buffered at 4 bytes/pixel rounded up to 1 MiB plus 2 MiB alignment
+/// headroom. Returns at least [`UI_OVERLAY_MIN_POOL`] (`0x5200000`, 82 MiB,
+/// exact for `<= 1920x1080` scene + `<= 3840x2160` UI).
+pub fn ui_overlay_pool_size(output: (u32, u32), ui: (u32, u32)) -> u32 {
+    const MIB: u64 = 1024 * 1024;
+    let ceil_mib = |w: u32, h: u32| -> u64 {
+        let bytes = (u64::from(w) * u64::from(h)).saturating_mul(8);
+        bytes.div_ceil(MIB).saturating_mul(MIB)
+    };
+    let needed = ceil_mib(output.0, output.1)
+        .saturating_add(ceil_mib(ui.0, ui.1))
+        .saturating_add(2 * MIB);
+    u32::try_from(needed.max(u64::from(UI_OVERLAY_MIN_POOL))).unwrap_or(u32::MAX)
+}
+
+/// What goes at [`UI_OVERLAY_POOL`]: `mov ecx, pool_bytes`.
+pub fn ui_overlay_pool_code(pool_bytes: u32) -> Vec<u8> {
+    let mut c = Vec::with_capacity(UI_OVERLAY_POOL.bytes.len());
+    c.push(0xb9);
+    c.extend(pool_bytes.to_le_bytes());
+    c
+}
+
+/// What goes at [`UI_OVERLAY_INIT`]: sets `[rsi+0x134] = width`,
+/// `[rsi+0x138] = height`, `[rsi+0x13c] = 1`, NOP-padded to 37 bytes.
+pub fn ui_overlay_init_code(width: u32, height: u32) -> Vec<u8> {
+    let mut c = Vec::with_capacity(UI_OVERLAY_INIT.bytes.len());
+    c.extend([0xc7, 0x86, 0x34, 0x01, 0x00, 0x00]); // mov dword [rsi+0x134], width
+    c.extend(width.to_le_bytes());
+    c.extend([0xc7, 0x86, 0x38, 0x01, 0x00, 0x00]); // mov dword [rsi+0x138], height
+    c.extend(height.to_le_bytes());
+    c.extend([0xc6, 0x86, 0x3c, 0x01, 0x00, 0x00, 0x01]); // mov byte [rsi+0x13c], 1
+    c.resize(UI_OVERLAY_INIT.bytes.len(), 0x90);
+    c
+}
+
+/// What goes at [`UI_OVERLAY_SETTINGS`]: sets `[rsi+0x134] = width`,
+/// `[rsi+0x138] = height`, `[rsi+0x13c] = 1`, preserves `mov rcx, rsi` for
+/// the following `call +0x1de4030`, NOP-padded to 46 bytes.
+pub fn ui_overlay_settings_code(width: u32, height: u32) -> Vec<u8> {
+    let mut c = Vec::with_capacity(UI_OVERLAY_SETTINGS.bytes.len());
+    c.extend([0xc7, 0x86, 0x34, 0x01, 0x00, 0x00]); // mov dword [rsi+0x134], width
+    c.extend(width.to_le_bytes());
+    c.extend([0xc7, 0x86, 0x38, 0x01, 0x00, 0x00]); // mov dword [rsi+0x138], height
+    c.extend(height.to_le_bytes());
+    c.extend([0xc6, 0x86, 0x3c, 0x01, 0x00, 0x00, 0x01]); // mov byte [rsi+0x13c], 1
+    c.extend([0x48, 0x89, 0xf1]); // mov rcx, rsi
+    c.resize(UI_OVERLAY_SETTINGS.bytes.len(), 0x90);
+    c
+}
+
+/// Builds the atomic patch group for `VICTORY_UI_OVERLAY`, including
+/// [`POOL_CHECK`] only when `VICTORY_OUTPUT` will not already patch it
+/// (i.e. when `output` is `None` or [`SETTINGS_OUTPUT`]).
+pub fn ui_overlay_group(output: Option<(u32, u32)>, ui: (u32, u32)) -> (Group, u32) {
+    let out = output.unwrap_or(SETTINGS_OUTPUT);
+    let pool = ui_overlay_pool_size(out, ui);
+    let mut group = vec![
+        (&UI_OVERLAY_POOL, ui_overlay_pool_code(pool)),
+        (&UI_OVERLAY_INIT, ui_overlay_init_code(ui.0, ui.1)),
+        (&UI_OVERLAY_SETTINGS, ui_overlay_settings_code(ui.0, ui.1)),
+    ];
+    if output.is_none_or(|s| s == SETTINGS_OUTPUT) {
+        group.push((&POOL_CHECK, pool_check_code()));
+    }
+    (group, pool)
+}
+
 /// `rel32` from the end of an instruction at image offset `next` to `to`.
 fn rel(to: usize, next: usize) -> [u8; 4] {
     ((to as i64 - next as i64) as i32).to_le_bytes()
@@ -527,10 +710,6 @@ pub unsafe fn write_together(base: usize, size: usize, parts: &[(&Site, &[u8])])
     Patched::Done
 }
 
-/// Sites written together, each with its replacement.
-#[cfg(windows)]
-type Group = Vec<(&'static Site, Vec<u8>)>;
-
 /// Applies what the switches ask for; a line each in the log and on
 /// standard output.
 ///
@@ -556,6 +735,10 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
             vec![(&DISPLAY_MODE, display_mode_code(w, h))],
             format!("{w}x{h}"),
         ));
+    }
+    if let Some((w, h)) = asked_ui_overlay() {
+        let (group, pool) = ui_overlay_group(output, (w, h));
+        asked.push((group, format!("{w}x{h}, pool {pool:#x}")));
     }
     let scale = asked_render_scale(output);
     {
@@ -798,6 +981,292 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ui_overlay_parses_and_defaults_off() {
+        // Unset, empty, 0, and off (any case) disable the overlay quietly.
+        assert_eq!(resolve_ui_overlay(None), None);
+        for off in ["", "   ", "0", " 0 ", "off", "OFF", "Off", " off "] {
+            assert!(is_ui_overlay_off(off), "expected off for {off:?}");
+            assert_eq!(parse_ui_overlay(off), None, "parse_ui_overlay({off:?})");
+            assert_eq!(
+                resolve_ui_overlay(Some(off)),
+                None,
+                "resolve_ui_overlay({off:?})"
+            );
+        }
+        // Valid WxH specs (including sizes larger than 4K).
+        for (spec, want) in [
+            ("3840x2160", (3840, 2160)),
+            (" 3840X2160 ", (3840, 2160)),
+            ("1920x1080", (1920, 1080)),
+            ("2560x1440", (2560, 1440)),
+            ("1280x720", (1280, 720)),
+            ("5120x2880", (5120, 2880)),
+            ("7680x4320", (7680, 4320)),
+            ("8192x8192", (8192, 8192)),
+        ] {
+            assert!(!is_ui_overlay_off(spec));
+            assert_eq!(parse_ui_overlay(spec), Some(want));
+            assert_eq!(resolve_ui_overlay(Some(spec)), Some(want));
+        }
+        // Malformed or out-of-range specs are refused.
+        for bad in [
+            "0x2160",
+            "3840x0",
+            "0x0",
+            "8193x2160",
+            "3840x8193",
+            "-1920x1080",
+            "3840",
+            "4k",
+            "on",
+            "1",
+            "3840x2160x60",
+        ] {
+            assert!(!is_ui_overlay_off(bad), "unexpected off for {bad:?}");
+            assert_eq!(parse_ui_overlay(bad), None, "expected None for {bad:?}");
+            assert_eq!(resolve_ui_overlay(Some(bad)), None);
+        }
+        // Default-off when VICTORY_UI_OVERLAY is not exported in the test env.
+        if std::env::var_os("VICTORY_UI_OVERLAY").is_none() {
+            assert_eq!(asked_ui_overlay(), None);
+        }
+    }
+
+    #[test]
+    fn ui_overlay_patch_bytes_and_pool_sizing() {
+        // Pool size matches Series S's 82 MiB (0x5200000) for <= 1080p scene + <= 4K UI,
+        // and grows cleanly for larger scene or UI overlay sizes.
+        assert_eq!(
+            ui_overlay_pool_size((1920, 1080), (3840, 2160)),
+            UI_OVERLAY_MIN_POOL
+        );
+        assert_eq!(
+            ui_overlay_pool_size((1280, 720), (3840, 2160)),
+            UI_OVERLAY_MIN_POOL
+        );
+        assert_eq!(
+            ui_overlay_pool_size((1664, 936), (3840, 2160)),
+            UI_OVERLAY_MIN_POOL
+        );
+        assert_eq!(
+            ui_overlay_pool_size((1920, 1080), (1920, 1080)),
+            UI_OVERLAY_MIN_POOL
+        );
+        assert_eq!(
+            ui_overlay_pool_size((2560, 1440), (3840, 2160)),
+            95 * 1024 * 1024
+        );
+        assert_eq!(
+            ui_overlay_pool_size((3840, 2160), (3840, 2160)),
+            130 * 1024 * 1024
+        );
+        assert_eq!(
+            ui_overlay_pool_size((1920, 1080), (5120, 2880)),
+            131 * 1024 * 1024
+        );
+
+        // Site 1: swapchain backbuffer pool size (+0x247ad4a, 5 B).
+        assert_eq!(
+            UI_OVERLAY_POOL.bytes,
+            [0xb9, 0x00, 0x00, 0x00, 0x04].as_slice()
+        );
+        let pool_patch = ui_overlay_pool_code(UI_OVERLAY_MIN_POOL);
+        assert_eq!(pool_patch.len(), UI_OVERLAY_POOL.bytes.len());
+        assert_eq!(pool_patch, [0xb9, 0x00, 0x00, 0x20, 0x05]);
+
+        // Site 2: grcDevice init UI fields (+0x1e0fb50, 37 B).
+        assert_eq!(UI_OVERLAY_INIT.bytes.len(), 37);
+        let init_target = |op_end: usize| {
+            (UI_OVERLAY_INIT.at + op_end) as i64
+                + i64::from(i32::from_le_bytes(
+                    UI_OVERLAY_INIT.bytes[op_end - 4..op_end]
+                        .try_into()
+                        .unwrap(),
+                ))
+        };
+        assert_eq!(init_target(5), 0x5b943c0);
+        assert_eq!(init_target(19), 0x5b94380);
+        let init_patch = ui_overlay_init_code(3840, 2160);
+        assert_eq!(init_patch.len(), UI_OVERLAY_INIT.bytes.len());
+        assert_eq!(init_patch[0..6], [0xc7, 0x86, 0x34, 0x01, 0x00, 0x00]);
+        assert_eq!(init_patch[6..10], 3840u32.to_le_bytes());
+        assert_eq!(init_patch[10..16], [0xc7, 0x86, 0x38, 0x01, 0x00, 0x00]);
+        assert_eq!(init_patch[16..20], 2160u32.to_le_bytes());
+        assert_eq!(init_patch[20..27], [0xc6, 0x86, 0x3c, 0x01, 0x00, 0x00, 0x01]);
+        assert_eq!(init_patch[27..37], [0x90; 10]);
+
+        // Site 3: settings-apply UI fields (+0x26192d2, 46 B).
+        assert_eq!(UI_OVERLAY_SETTINGS.bytes.len(), 46);
+        let settings_patch = ui_overlay_settings_code(3840, 2160);
+        assert_eq!(settings_patch.len(), UI_OVERLAY_SETTINGS.bytes.len());
+        assert_eq!(settings_patch[0..6], [0xc7, 0x86, 0x34, 0x01, 0x00, 0x00]);
+        assert_eq!(settings_patch[6..10], 3840u32.to_le_bytes());
+        assert_eq!(settings_patch[10..16], [0xc7, 0x86, 0x38, 0x01, 0x00, 0x00]);
+        assert_eq!(settings_patch[16..20], 2160u32.to_le_bytes());
+        assert_eq!(
+            settings_patch[20..27],
+            [0xc6, 0x86, 0x3c, 0x01, 0x00, 0x00, 0x01]
+        );
+        assert_eq!(settings_patch[27..30], [0x48, 0x89, 0xf1]);
+        assert_eq!(settings_patch[30..46], [0x90; 16]);
+    }
+
+    #[test]
+    fn ui_overlay_group_pool_check_and_disjoint_sites() {
+        // When VICTORY_OUTPUT != 3840x2160, VICTORY_OUTPUT owns POOL_CHECK, so
+        // ui_overlay_group does not duplicate it (no conflicting write).
+        for out in [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440)] {
+            let (group, _) = ui_overlay_group(Some(out), (3840, 2160));
+            assert_eq!(group.len(), 3);
+            assert!(group.iter().all(|(s, _)| s.at != POOL_CHECK.at));
+            for (site, code) in &group {
+                assert_eq!(code.len(), site.bytes.len());
+            }
+        }
+        // When VICTORY_OUTPUT is unset or 3840x2160, ui_overlay_group includes POOL_CHECK.
+        for out in [None, Some(SETTINGS_OUTPUT)] {
+            let (group, pool) = ui_overlay_group(out, (3840, 2160));
+            assert_eq!(pool, 130 * 1024 * 1024);
+            assert_eq!(group.len(), 4);
+            assert!(group.iter().any(|(s, _)| s.at == POOL_CHECK.at));
+            for (site, code) in &group {
+                assert!(code.len() <= site.bytes.len());
+            }
+        }
+
+        // No two Sites in resolution.rs overlap in RVA space.
+        let mut sites = [
+            &OUTPUT,
+            &POOL_CHECK,
+            &OWN_SCALE,
+            &OWN_SCALE_MAX,
+            &OWN_SCALE_CLAMP,
+            &DIV_ZERO,
+            &DIV_TRAMP,
+            &PICKER,
+            &DISPLAY_MODE,
+            &UI_OVERLAY_POOL,
+            &UI_OVERLAY_INIT,
+            &UI_OVERLAY_SETTINGS,
+        ];
+        sites.sort_by_key(|s| s.at);
+        for pair in sites.windows(2) {
+            assert!(
+                pair[0].at + pair[0].bytes.len() <= pair[1].at,
+                "overlapping sites: {} ({:#x}..{:#x}) and {} ({:#x}..{:#x})",
+                pair[0].what,
+                pair[0].at,
+                pair[0].at + pair[0].bytes.len(),
+                pair[1].what,
+                pair[1].at,
+                pair[1].at + pair[1].bytes.len()
+            );
+        }
+    }
+
+    /// Portable synthetic-buffer test of matching and atomic application for
+    /// all UI overlay sites (runs on both macOS host and Windows targets).
+    #[test]
+    fn ui_overlay_applies_to_synthetic_buffer() {
+        fn apply_buf(buf: &mut [u8], parts: &[(&Site, &[u8])]) -> Patched {
+            for (site, code) in parts {
+                if code.len() > site.bytes.len() {
+                    return Patched::Failed("replacement longer than the bytes compared");
+                }
+                // SAFETY: `buf` is a live slice of `buf.len()` bytes.
+                let found = unsafe { matches(buf.as_ptr() as usize, buf.len(), site) };
+                if found != Patched::Done {
+                    return found;
+                }
+            }
+            for (site, code) in parts {
+                buf[site.at..site.at + code.len()].copy_from_slice(code);
+            }
+            Patched::Done
+        }
+
+        let s_pool = Site {
+            at: 0x040,
+            what: UI_OVERLAY_POOL.what,
+            bytes: UI_OVERLAY_POOL.bytes,
+        };
+        let s_check = Site {
+            at: 0x040 + (POOL_CHECK.at - UI_OVERLAY_POOL.at),
+            what: POOL_CHECK.what,
+            bytes: POOL_CHECK.bytes,
+        };
+        let s_init = Site {
+            at: 0x300,
+            what: UI_OVERLAY_INIT.what,
+            bytes: UI_OVERLAY_INIT.bytes,
+        };
+        let s_settings = Site {
+            at: 0x380,
+            what: UI_OVERLAY_SETTINGS.what,
+            bytes: UI_OVERLAY_SETTINGS.bytes,
+        };
+
+        let c_pool = ui_overlay_pool_code(UI_OVERLAY_MIN_POOL);
+        let c_init = ui_overlay_init_code(3840, 2160);
+        let c_settings = ui_overlay_settings_code(3840, 2160);
+        let c_check = pool_check_code();
+
+        let mut buf = vec![0xaa_u8; 0x400];
+        buf[s_pool.at..s_pool.at + s_pool.bytes.len()].copy_from_slice(s_pool.bytes);
+        buf[s_init.at..s_init.at + s_init.bytes.len()].copy_from_slice(s_init.bytes);
+        buf[s_settings.at..s_settings.at + s_settings.bytes.len()]
+            .copy_from_slice(s_settings.bytes);
+        buf[s_check.at..s_check.at + s_check.bytes.len()].copy_from_slice(s_check.bytes);
+
+        // One mismatched byte at site 3 aborts the whole group cleanly.
+        buf[s_settings.at + 5] ^= 0xff;
+        let parts = [
+            (&s_pool, c_pool.as_slice()),
+            (&s_init, c_init.as_slice()),
+            (&s_settings, c_settings.as_slice()),
+            (&s_check, c_check.as_slice()),
+        ];
+        assert_eq!(apply_buf(&mut buf, &parts), Patched::Differs);
+        assert_eq!(
+            &buf[s_pool.at..s_pool.at + s_pool.bytes.len()],
+            s_pool.bytes
+        );
+        assert_eq!(
+            &buf[s_init.at..s_init.at + s_init.bytes.len()],
+            s_init.bytes
+        );
+        assert_eq!(
+            &buf[s_check.at..s_check.at + s_check.bytes.len()],
+            s_check.bytes
+        );
+
+        // Restore byte: all 4 sites patch atomically and guard bytes stay 0xaa.
+        buf[s_settings.at + 5] ^= 0xff;
+        assert_eq!(apply_buf(&mut buf, &parts), Patched::Done);
+        assert_eq!(&buf[s_pool.at..s_pool.at + c_pool.len()], c_pool.as_slice());
+        assert_eq!(&buf[s_init.at..s_init.at + c_init.len()], c_init.as_slice());
+        assert_eq!(
+            &buf[s_settings.at..s_settings.at + c_settings.len()],
+            c_settings.as_slice()
+        );
+        assert_eq!(
+            &buf[s_check.at..s_check.at + c_check.len()],
+            c_check.as_slice()
+        );
+        assert_eq!(buf[s_pool.at - 1], 0xaa);
+        assert_eq!(buf[s_pool.at + c_pool.len()], 0xaa);
+        assert_eq!(buf[s_init.at - 1], 0xaa);
+        assert_eq!(buf[s_init.at + c_init.len()], 0xaa);
+        assert_eq!(buf[s_settings.at - 1], 0xaa);
+        assert_eq!(buf[s_settings.at + c_settings.len()], 0xaa);
+        // Trailing int3 of POOL_CHECK is untouched because pool_check_code is 8 bytes.
+        assert_eq!(buf[s_check.at + c_check.len()], 0xcc);
+
+        // Re-applying fails with Differs (idempotent safety check).
+        assert_eq!(apply_buf(&mut buf, &parts), Patched::Differs);
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_site_is_written_only_over_its_bytes() {
@@ -978,6 +1447,76 @@ mod tests {
             assert_eq!(
                 std::slice::from_raw_parts(place.add(max_at.at), max.len()),
                 max.as_slice()
+            );
+            // UI overlay sites (with UI_OVERLAY_POOL and POOL_CHECK sharing a
+            // page at the title's exact relative distance): all written together.
+            let pool_gap = POOL_CHECK.at - UI_OVERLAY_POOL.at;
+            let ui_pool_at = Site {
+                at: 0x600,
+                what: UI_OVERLAY_POOL.what,
+                bytes: UI_OVERLAY_POOL.bytes,
+            };
+            let ui_check_at = Site {
+                at: 0x600 + pool_gap,
+                what: POOL_CHECK.what,
+                bytes: POOL_CHECK.bytes,
+            };
+            let ui_init_at = Site {
+                at: 0x900,
+                what: UI_OVERLAY_INIT.what,
+                bytes: UI_OVERLAY_INIT.bytes,
+            };
+            let ui_settings_at = Site {
+                at: 0xa00,
+                what: UI_OVERLAY_SETTINGS.what,
+                bytes: UI_OVERLAY_SETTINGS.bytes,
+            };
+            windows_sys::Win32::System::Memory::VirtualProtect(
+                place.cast(),
+                0x1000,
+                0x40,
+                &mut old,
+            );
+            for s in [&ui_pool_at, &ui_check_at, &ui_init_at, &ui_settings_at] {
+                std::ptr::copy_nonoverlapping(s.bytes.as_ptr(), place.add(s.at), s.bytes.len());
+            }
+            windows_sys::Win32::System::Memory::VirtualProtect(
+                place.cast(),
+                0x1000,
+                PAGE_EXECUTE_READ,
+                &mut old,
+            );
+            let c_pool = ui_overlay_pool_code(UI_OVERLAY_MIN_POOL);
+            let c_init = ui_overlay_init_code(3840, 2160);
+            let c_settings = ui_overlay_settings_code(3840, 2160);
+            assert_eq!(
+                write_together(
+                    place as usize,
+                    0x1000,
+                    &[
+                        (&ui_pool_at, &c_pool),
+                        (&ui_init_at, &c_init),
+                        (&ui_settings_at, &c_settings),
+                        (&ui_check_at, &check),
+                    ]
+                ),
+                Patched::Done
+            );
+            assert_eq!(
+                std::slice::from_raw_parts(place.add(ui_pool_at.at), c_pool.len()),
+                c_pool.as_slice()
+            );
+            assert_eq!(
+                std::slice::from_raw_parts(place.add(ui_init_at.at), c_init.len()),
+                c_init.as_slice()
+            );
+            assert_eq!(
+                std::slice::from_raw_parts(place.add(ui_settings_at.at), c_settings.len()),
+                c_settings.as_slice()
+            );
+            assert_eq!(
+                std::slice::from_raw_parts(place.add(ui_check_at.at), check.len()),
+                check.as_slice()
             );
             VirtualFree(place.cast(), 0, MEM_RELEASE);
         }
