@@ -11,7 +11,9 @@
 //!
 //! `<changes>`: names separated by commas, each turning a translation switch on, or off with a leading `-`:
 //! `LEGACY_FCMP`, `GROUP_FENCE`, `LOOSE_MINMAX`, `LOOSE_MED3`, `SHADER_CLEAN` (every clean-up pass), `FAST_MATH`,
-//! `FAST_FLUSH`, `HALVES_FAST_FIRST`, `NATIVE_F16`, `F16_LEAN`, `READ_BLOCKS=<n>` (`-READ_BLOCKS` for none), and
+//! `FAST_FLUSH`, `HALVES_FAST_FIRST`, `NATIVE_F16`, `F16_LEAN`, `READ_BLOCKS=<n>` (`-READ_BLOCKS` for none),
+//! `BVH_MISS` (`VICTORY_BVH_MISS`: every BVH node test misses, so the title's rays find nothing in structures that
+//! were never built; the pictures of the two sides show what the false hits put on screen), and
 //! `LEAN` for the first seven together (the lean set of the 3 December runs). Both sides' translations are cached under their own keys; the twins are
 //! made beside the pipelines from the start (twice the pipeline work while the world loads). Diagnostics: off when
 //! unset, and then nothing changes but one load of a `OnceLock` per twin lookup.
@@ -33,6 +35,7 @@ enum Change {
     FastFirst(bool),
     NativeF16(bool),
     F16Lean(bool),
+    BvhMiss(bool),
 }
 
 /// The changes `text` names, or why it names none.
@@ -60,6 +63,7 @@ fn parse(text: &str) -> Result<Vec<Change>, String> {
             "HALVES_FAST_FIRST" => out.push(Change::FastFirst(on)),
             "NATIVE_F16" => out.push(Change::NativeF16(on)),
             "F16_LEAN" => out.push(Change::F16Lean(on)),
+            "BVH_MISS" => out.push(Change::BvhMiss(on)),
             "READ_BLOCKS" => {
                 let n = if on {
                     match value.as_deref().map(str::parse::<u32>) {
@@ -104,6 +108,7 @@ fn apply(a: Options, changes: &[Change]) -> Options {
             Change::FastFirst(on) => b.halves_fast_first = on,
             Change::NativeF16(on) => b.native_f16 = on,
             Change::F16Lean(on) => b.f16_lean = on,
+            Change::BvhMiss(on) => b.bvh_miss = on,
         }
     }
     b
@@ -199,6 +204,14 @@ mod tests {
         assert!(b.fast_math && b.fast_flush && b.halves_fast_first && !b.native_f16);
         let a = apply(b, &parse("-LEAN").unwrap());
         assert_eq!((a.shader_clean, a.fast_math, a.fast_flush, a.halves_fast_first), (0, false, false, false));
+    }
+
+    #[test]
+    fn bvh_miss_turns_on_and_off_alone() {
+        let b = apply(Options::default(), &parse("bvh_miss").unwrap());
+        assert!(b.bvh_miss);
+        assert_eq!((b.shader_clean, b.fast_math), (0, false));
+        assert!(!apply(b, &parse("-BVH_MISS").unwrap()).bvh_miss);
     }
 
     #[test]
