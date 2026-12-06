@@ -321,6 +321,8 @@ pub(crate) struct Recording {
     stencil: u32,
     index: Option<(u64, u32, u32)>,
     pass: Option<PassKey>,
+    /// `VICTORY_METAL_PASS_SKIP`: the depth record last asked about, the frame and the answer (per-draw cache).
+    pass_skip_memo: Option<((usize, [u32; 7]), usize, u64, (u32, u32), bool)>,
     /// Thread counts of the dispatch being bound (`DispatchX` counted in threads).
     thread_counts: [u32; 3],
     /// The title's vertex buffers by slot (pipelines with input layouts).
@@ -417,6 +419,87 @@ fn defer_clears() -> bool {
         }
         on
     })
+}
+
+/// One rule of `VICTORY_METAL_PASS_SKIP`: a target of `w` x `h`, drawn in every `every`-th frame only.
+type PassSkipRule = (u32, u32, u32);
+
+/// `VICTORY_METAL_PASS_SKIP=<w>x<h>[/<n>],...` (a diagnostic, off by default; `report` alone counts instead):
+/// the draws to a depth-only target of that size, and the full-target depth clears of it, are left out in every
+/// frame but each `n`-th (`/1`: never left out; no `/n` or `/0`: left out in every frame). The target keeps what it
+/// held, so for a shadow map the shadows lag by up to `n - 1` frames. It measures what those passes cost and what
+/// the picture loses without them; in-run A/B: `VICTORY_AB=VICTORY_METAL_PASS_SKIP=<rules>:<seconds>`.
+fn parse_pass_skip(value: Option<&str>) -> Vec<PassSkipRule> {
+    let mut rules = Vec::new();
+    for part in value.unwrap_or_default().split(',') {
+        let part = part.trim();
+        let (size, every) = part.split_once('/').unwrap_or((part, "0"));
+        let Some((w, h)) = size.trim().split_once(['x', 'X']) else { continue };
+        let (Ok(w), Ok(h), Ok(every)) = (w.trim().parse::<u32>(), h.trim().parse::<u32>(), every.trim().parse::<u32>()) else {
+            continue;
+        };
+        if w > 0 && h > 0 {
+            rules.push((w, h, every));
+        }
+    }
+    rules
+}
+
+/// Whether a depth target of `size` is left out in `frame` under `rules`.
+fn pass_skip_frame(rules: &[PassSkipRule], size: (u32, u32), frame: u64) -> bool {
+    rules.iter().any(|&(w, h, every)| (w, h) == size && (every == 0 || (every > 1 && frame % u64::from(every) != 0)))
+}
+
+/// `VICTORY_METAL_PASS_SKIP`'s rules on side `b` of the in-run A/B (A: the environment's; B: the toggle's value).
+fn pass_skip_rules(b: bool) -> &'static [PassSkipRule] {
+    static RULES: std::sync::OnceLock<[Vec<PassSkipRule>; 2]> = std::sync::OnceLock::new();
+    let rules = RULES.get_or_init(|| {
+        let raw = std::env::var("VICTORY_METAL_PASS_SKIP").ok();
+        let a = parse_pass_skip(raw.as_deref());
+        let b = match crate::ab::at("VICTORY_METAL_PASS_SKIP", true) {
+            Some(Some(v)) => parse_pass_skip(Some(v)),
+            // No value: the opposite of side A (off when A leaves something out, else nothing to flip to).
+            Some(None) => Vec::new(),
+            None => a.clone(),
+        };
+        if !a.is_empty() || !b.is_empty() {
+            tracing::info!(a = ?a, b = ?b, "VICTORY_METAL_PASS_SKIP: depth-only passes left out (rules are (width, height, frames between the ones kept; 0: none kept))");
+        }
+        [a, b]
+    });
+    &rules[usize::from(b)]
+}
+
+/// `VICTORY_METAL_PASS_SKIP=report`: draws per target size seen (`<w>x<h>` and the colour targets bound), logged
+/// every 300 frames, to say which sizes are depth-only passes.
+fn pass_skip_report() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_METAL_PASS_SKIP").is_ok_and(|v| v.trim().eq_ignore_ascii_case("report")))
+}
+
+static PASS_SKIP_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PASS_SKIP_CLEARS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PASS_SKIP_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PASS_SEEN: std::sync::Mutex<Vec<((u32, u32, usize), u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Logs what was left out (and, with `report`, the draws by target size) every 300 frames.
+fn pass_skip_log(frame: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let last = PASS_SKIP_LOGGED.load(Relaxed);
+    if frame < last + 300 || PASS_SKIP_LOGGED.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let (draws, clears) = (PASS_SKIP_DRAWS.swap(0, Relaxed), PASS_SKIP_CLEARS.swap(0, Relaxed));
+    if draws != 0 || clears != 0 {
+        tracing::info!(frame, draws, clears, "VICTORY_METAL_PASS_SKIP: draws and depth clears left out since the last line");
+    }
+    let mut seen = PASS_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.is_empty() {
+        seen.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+        let top: Vec<String> = seen.iter().take(16).map(|&((w, h, c), n)| format!("{w}x{h} c{c}: {n}")).collect();
+        tracing::info!(frame, "VICTORY_METAL_PASS_SKIP report, draws by target (colour targets bound): {}", top.join(", "));
+        seen.clear();
+    }
 }
 
 /// Whether two texture identities refer to the same underlying resource
@@ -1425,6 +1508,46 @@ impl Recording {
         })
     }
 
+    /// `VICTORY_METAL_PASS_SKIP`: whether the draws to the bound targets are left out in this frame (a depth-only
+    /// target of a size a rule names), counted; with `report` the draws are counted by target size.
+    fn pass_skipped(&mut self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let rules = pass_skip_rules(self.ab);
+        let report = pass_skip_report();
+        if rules.is_empty() && !report {
+            return false;
+        }
+        let colors = self.colors.iter().filter(|c| c.is_some()).count();
+        let Some((rec, is_depth)) =
+            self.depth.map(|d| (d, true)).or_else(|| self.colors.iter().copied().flatten().next().map(|c| (c, false)))
+        else {
+            return false;
+        };
+        let frame = crate::frame::current();
+        let key = rec.key();
+        let (size, skip) = match self.pass_skip_memo {
+            Some((k, n, f, size, skip)) if k == key && n == colors && f == frame => (size, skip),
+            _ => {
+                let size = attachment(&rec, is_depth).map_or((0, 0), |(_, _, size, _, _)| size);
+                let skip = is_depth && colors == 0 && pass_skip_frame(rules, size, frame);
+                self.pass_skip_memo = Some((key, colors, frame, size, skip));
+                (size, skip)
+            }
+        };
+        if report {
+            let mut seen = PASS_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            match seen.iter_mut().find(|(k, _)| *k == (size.0, size.1, colors)) {
+                Some((_, n)) => *n += 1,
+                None => seen.push(((size.0, size.1, colors), 1)),
+            }
+        }
+        if skip {
+            PASS_SKIP_DRAWS.fetch_add(1, Relaxed);
+        }
+        pass_skip_log(frame);
+        skip
+    }
+
     /// Opens the render pass the targets need, unless it is open.
     fn pass(&mut self) -> bool {
         let mut no_target_size = (0, 0);
@@ -1636,6 +1759,9 @@ impl Recording {
     /// Metal staging buffers for a triangle-list draw of `rects * 6` vertices from 0.
     fn bind_draw_rects(&mut self, expand: Option<(u32, u32)>) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
         let p = self.metal_pipeline().filter(|p| !p.compute)?;
+        if self.pass_skipped() {
+            return None;
+        }
         self.pending_twin_uses.clear();
         let heaps = self.heap_handles();
         let n_stages = p.stages.len();
@@ -2796,6 +2922,11 @@ extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, st
             r.end_pass();
         }
         if let Some((a, t, size, slice_count, view_format)) = attachment(&record, true) {
+            // VICTORY_METAL_PASS_SKIP: a target whose draws are left out this frame keeps what it holds.
+            if pass_skip_frame(pass_skip_rules(r.ab), size, crate::frame::current()) {
+                PASS_SKIP_CLEARS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
             if !rects.is_empty()
                 && !(rects.len() == 1
                     && rects[0].left <= 0
@@ -3963,6 +4094,26 @@ mod tests {
         assert_eq!(view_level_and_slice(&[0, 0, 0, 3, 3, 3, 3], true), (0, 0), "no description: the whole");
         assert_eq!(smallest((0, 0), (64, 32)), (64, 32));
         assert_eq!(smallest((1280, 720), (640, 1080)), (640, 720));
+    }
+
+    #[test]
+    fn pass_skip_rules_name_sizes_and_the_frames_that_keep_their_draws() {
+        assert!(parse_pass_skip(None).is_empty());
+        assert!(parse_pass_skip(Some("")).is_empty());
+        assert!(parse_pass_skip(Some("report")).is_empty(), "report counts and leaves nothing out");
+        assert!(parse_pass_skip(Some("0x512,512x0,bogus,512/2")).is_empty());
+        let rules = parse_pass_skip(Some(" 2048x8192/2, 512X512 ,1024x1024/4,64x64/1"));
+        assert_eq!(rules, vec![(2048, 8192, 2), (512, 512, 0), (1024, 1024, 4), (64, 64, 1)]);
+        // /2: every second frame is kept; none or /0: every frame is left out; /1: none is.
+        assert!(!pass_skip_frame(&rules, (2048, 8192), 10));
+        assert!(pass_skip_frame(&rules, (2048, 8192), 11));
+        assert!(pass_skip_frame(&rules, (512, 512), 10));
+        assert!(pass_skip_frame(&rules, (512, 512), 11));
+        assert!(!pass_skip_frame(&rules, (1024, 1024), 12));
+        assert!(pass_skip_frame(&rules, (1024, 1024), 13));
+        assert!(!pass_skip_frame(&rules, (64, 64), 13));
+        assert!(!pass_skip_frame(&rules, (1024, 576), 13), "a size no rule names");
+        assert!(!pass_skip_frame(&[], (512, 512), 13));
     }
 
     #[test]
