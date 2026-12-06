@@ -296,7 +296,7 @@ Metal's shader validation caught reading or writing outside their views. Measure
 | Cell, whole runs | 9.0-12.5 (vmb61 player runs) | 12.72, 13.27, 13.61 | ~95 -> 73-79 |
 | Beach-house save (vb63-beach-ctl / -nb2b, same power) | 8.27 | 9.05 (+9 %) | 120.6 -> 112.4 |
 
-Pictures were right in every run. But one of two held runs on the beach save ended in a title crash: three title
+Pictures were right in every run. But one of three held runs on the beach save ended in a title crash: three title
 sites read garbage pointers at once (memory corruption), during the save's streaming burst. A pipeline without
 bounds checks that writes past its heap view writes into the title memory beside the view. That memory is wrapped
 as a few large `MTLBuffer`s, so such a write is inside a valid allocation, and Metal's shader validation cannot flag
@@ -309,6 +309,22 @@ That is what the console does with a write past a view's records. Root descripto
 typed views are native texture buffers, so those are left alone. With the switch off, translations are byte for byte
 the same. With it on, every translation is keyed again (a cold first run). The 5 s report counts the guarded writes.
 The intent is NOBOUNDS's fast reads with writes that cannot corrupt title memory.
+
+`VICTORY_METAL_NOBOUNDS_SKIP` matches each pipeline's DXIL by its FNV-1a hash, and the guard changes the DXIL of
+all six listed programs (each writes through a heap view). With the guard on, the six-hash list matched nothing, so
+the first vmb64 runs dispatched every compute program without the converter's bounds checks. They were still clean:
+warm beach runs at 9.09 and 8.28 fps (GPU 109 and 115 ms) and a warm cell run at 11.54 fps (GPU 86 ms), with no GPU
+errors and no title exceptions. The list now also takes the title's shader hashes, as `VICTORY_METAL_PIPE_NAMES=1`
+logs them, and those stay the same when a translation switch changes the DXIL. The Rust side matches them and passes
+bit 32 of the compute call's `kind`, and the bridge then makes no twin. A list of FNVs alone works as before. The six
+programs by title hash: `0c028454b58543f0`, `17af15c4015cb4b6`, `89d08e561897d4e5`, `55679a0547649d0b`,
+`970c4fbb3b017c0e`, `02384a60fda6f2d0`.
+
+What the guard costs, measured within one run (vb64-beach-gsab: `VICTORY_SHADER_AB=-GUARD_STORES`,
+`VICTORY_AB=none:10`, both sides with NOBOUNDS and the six programs checked): 8.07 fps with the guard, 8.24 without
+(median of 5 and 6 ten-second phases), +2.3 % paired, range -5.0 to +17.7 %. That is about 2 % at most, against
++9 to +16 % for NOBOUNDS. Separate runs that night fell from 9.1 to 8.2 fps on the beach as the battery sat at 7-11 %
+on a 70 W charger, with no thermal warning, so only in-run comparisons count there.
 
 ## Native f16 with concurrent compute
 

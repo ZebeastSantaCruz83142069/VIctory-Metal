@@ -797,6 +797,54 @@ fn shader_clean_passes(on: Option<&str>, passes: Option<&str>) -> u32 {
     mask.map_or(all, |m: u32| m & all)
 }
 
+/// Whether a compute pipeline made from shaders `hashes` keeps its bounds
+/// checks under `VICTORY_METAL_NOBOUNDS_AB`: `VICTORY_METAL_NOBOUNDS_SKIP`
+/// names one of them. The bridge also matches that list against each
+/// pipeline's DXIL FNV-1a, but a translation switch changes the DXIL
+/// (`VICTORY_GUARD_STORES` does for every program that writes through a heap
+/// view), so an FNV list goes stale with it; the title's own shader hashes
+/// (as `VICTORY_METAL_PIPE_NAMES=1` logs them) do not.
+pub(crate) fn nobounds_keeps<'a>(hashes: impl Iterator<Item = &'a str>) -> bool {
+    static SKIP: OnceLock<Vec<String>> = OnceLock::new();
+    let skip = SKIP.get_or_init(|| skip_names(std::env::var("VICTORY_METAL_NOBOUNDS_SKIP").ok().as_deref()));
+    let keep = skip_matches(skip, hashes);
+    if let Some(hash) = keep {
+        tracing::info!(shader = hash, "VICTORY_METAL_NOBOUNDS_SKIP: a compute pipeline keeps its bounds checks (its title shader is listed)");
+    }
+    keep.is_some()
+}
+
+/// The names a skip list holds, lower case.
+fn skip_names(text: Option<&str>) -> Vec<String> {
+    text.unwrap_or("")
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// The first of `hashes` that `skip` names.
+fn skip_matches<'a>(skip: &[String], mut hashes: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    if skip.is_empty() {
+        return None;
+    }
+    hashes.find(|h| skip.iter().any(|s| s.eq_ignore_ascii_case(h)))
+}
+
+#[cfg(test)]
+mod nobounds_skip_tests {
+    use super::{skip_matches, skip_names};
+
+    #[test]
+    fn title_hashes_in_the_skip_list_keep_their_checks() {
+        let skip = skip_names(Some("64872ad41b1e3eb4, 0C028454B58543F0,,"));
+        assert_eq!(skip, ["64872ad41b1e3eb4", "0c028454b58543f0"]);
+        assert_eq!(skip_matches(&skip, ["1111111111111111", "0c028454b58543f0"].into_iter()), Some("0c028454b58543f0"));
+        assert_eq!(skip_matches(&skip, ["17af15c4015cb4b6"].into_iter()), None);
+        assert_eq!(skip_matches(&skip_names(None), ["0c028454b58543f0"].into_iter()), None);
+    }
+}
+
 #[cfg(test)]
 mod shader_clean_tests {
     use super::shader_clean_passes;

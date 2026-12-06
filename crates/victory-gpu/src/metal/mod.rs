@@ -213,8 +213,15 @@ impl Metal {
     /// A compute pipeline from a DXIL container that carries its root
     /// signature.
     pub(crate) fn compute_pipeline(&self, dxil: &[u8]) -> Result<ComputePipeline, String> {
+        self.title_compute_pipeline(dxil, false)
+    }
+
+    /// [`Self::compute_pipeline`] for a title pipeline: with `keep_checks`
+    /// (`VICTORY_METAL_NOBOUNDS_SKIP` names one of its title shaders) it gets
+    /// no twin without bounds checks.
+    pub(crate) fn title_compute_pipeline(&self, dxil: &[u8], keep_checks: bool) -> Result<ComputePipeline, String> {
         let mut a = PipelineArgs {
-            kind: 0,
+            kind: if keep_checks { bridge::KEEP_BOUNDS_CHECKS } else { 0 },
             dxil: dxil.as_ptr() as u64,
             len: dxil.len() as u64,
             ok: 0,

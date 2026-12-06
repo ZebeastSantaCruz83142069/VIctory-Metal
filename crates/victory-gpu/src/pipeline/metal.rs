@@ -314,7 +314,8 @@ impl MetalPipeline {
                 }
             };
             let compute_samplers = vec![stage_samplers(Visibility::All)];
-            return match m.compute_pipeline(&c) {
+            let keep_checks = crate::mac_switches::nobounds_keeps(shaders.iter().map(|s| s.hash.as_str()));
+            return match m.title_compute_pipeline(&c, keep_checks) {
                 Ok(p) => Some(count_made(0, shaders, MetalPipeline {
                     compute: true,
                     mesh: false,

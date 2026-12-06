@@ -1858,8 +1858,12 @@ static void log_pipeline_label(NSString *label, u64 handle)
 static NTSTATUS make_pipeline(void *p)
 {
     struct pipeline_args *a = p;
-    if (a->kind != 0) {
-        SAY(a->err, "pipeline kind %llu: use the graphics entry", a->kind);
+    // Bit 32 of kind: VICTORY_METAL_NOBOUNDS_SKIP names one of this pipeline's title shaders (matched on the Rust
+    // side, where the title's hashes are known; they stay the same when a translation switch changes the DXIL).
+    int keep_title = (int)((a->kind >> 32) & 1);
+    u64 kind = a->kind & 0xffffffffull;
+    if (kind != 0) {
+        SAY(a->err, "pipeline kind %llu: use the graphics entry", kind);
         return 0;
     }
     @autoreleasepool {
@@ -1910,7 +1914,11 @@ static NTSTATUS make_pipeline(void *p)
         // pipelines get no twin and keep their bounds checks, for programs Metal's shader validation saw read or write
         // outside their views (CS_Prop_BatchCull, CS_Tree_BatchCull, CS_DefragHeap_ComputeRelocations, ...).
         int nb_keep_checks = 0;
-        if (nb_on()) {
+        if (nb_on() && keep_title) {
+            nb_keep_checks = 1;
+            fprintf(stderr, "victory_metal: pipeline %#llx keeps its bounds checks (its title shader is in VICTORY_METAL_NOBOUNDS_SKIP)\n", a->handle);
+        }
+        if (nb_on() && !nb_keep_checks) {
             const char *skip = getenv("VICTORY_METAL_NOBOUNDS_SKIP");
             if (skip && *skip) {
                 u64 fh = 1469598103934665603ull;

@@ -146,9 +146,14 @@ pub(crate) struct ReleaseArgs {
     pub(crate) handle: u64,
 }
 
+/// [`PipelineArgs::kind`] bit: `VICTORY_METAL_NOBOUNDS_SKIP` names one of the
+/// pipeline's title shaders, so with `VICTORY_METAL_NOBOUNDS_AB` it gets no
+/// twin without bounds checks.
+pub(crate) const KEEP_BOUNDS_CHECKS: u64 = 1 << 32;
+
 #[repr(C)]
 pub(crate) struct PipelineArgs {
-    /// 0: compute.
+    /// 0: compute, with [`KEEP_BOUNDS_CHECKS`] or not.
     pub(crate) kind: u64,
     pub(crate) dxil: u64,
     pub(crate) len: u64,
