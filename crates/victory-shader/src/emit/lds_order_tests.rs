@@ -54,6 +54,8 @@ const ORDER: Mac = Mac {
     read_blocks: 0,
     legacy_fcmp: false,
     group_fence: false,
+    guard_stores: false,
+    mesh_cv: false,
 };
 
 /// `v_mov_b32 v<dst>, <k>`.

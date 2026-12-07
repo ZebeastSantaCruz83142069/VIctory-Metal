@@ -130,9 +130,15 @@ pub(crate) const DISTSHADOW: u32 = 1 << 8;
 pub(crate) const FINALGATHER: u32 = 1 << 9;
 /// `CS_Primary_*` primary GI surface-cache passes (opt-in).
 pub(crate) const PRIMARY: u32 = 1 << 10;
+/// `CS_RTDistantShadowTrace*` and `CS_LaserLightShadowRaytracing` (opt-in;
+/// excludes `CS_CollisionRaytraced`, which can stall cell loading).
+pub(crate) const RTDISTSHADOW: u32 = 1 << 11;
+/// `CS_ShadeAlpha` and `CS_VarianceFilterAlpha` (opt-in; for use when
+/// `VICTORY_ALPHA_LIGHT=0` immediately zeroes the alpha-light volume).
+pub(crate) const ALPHA_SHADE: u32 = 1 << 12;
 
 /// Number of distinct parts tracked by this module.
-const NUM_PARTS: usize = 11;
+const NUM_PARTS: usize = 13;
 /// The parts, in the order the counts below keep them.
 const PARTS: [u32; NUM_PARTS] = [
     RESOLVE,
@@ -146,6 +152,8 @@ const PARTS: [u32; NUM_PARTS] = [
     DISTSHADOW,
     FINALGATHER,
     PRIMARY,
+    RTDISTSHADOW,
+    ALPHA_SHADE,
 ];
 /// Token names matching [`PARTS`], used in periodic extra-part log output.
 const PART_TOKENS: [&str; NUM_PARTS] = [
@@ -160,6 +168,8 @@ const PART_TOKENS: [&str; NUM_PARTS] = [
     "distshadow",
     "finalgather",
     "primary",
+    "rtdistshadow",
+    "alpha_shade",
 ];
 
 /// The parts left out when `VICTORY_RAY_SKIP` is unset or empty: the screen
@@ -202,6 +212,10 @@ const NAMES: &[(u32, &[u8])] = &[
     (DISTSHADOW, b"CS_RTDistantShadowTrace"),
     (DISTSHADOW, b"CS_LaserLightShadowRaytracing"),
     (DISTSHADOW, b"CS_CollisionRaytraced"),
+    (RTDISTSHADOW, b"CS_RTDistantShadowTrace"),
+    (RTDISTSHADOW, b"CS_LaserLightShadowRaytracing"),
+    (ALPHA_SHADE, b"CS_ShadeAlpha"),
+    (ALPHA_SHADE, b"CS_VarianceFilterAlpha"),
     (FINALGATHER, b"CS_FinalGather"),
     // Trailing underscore matches `CS_SpatialFilter_Std` and `CS_SpatialFilter_<hash>`
     // without ever matching `CS_SpatialFilterAlpha`.
@@ -229,6 +243,8 @@ fn parts(value: Option<&str>) -> (u32, bool) {
             "raybins" => RAYBINS,
             "vbuffer" => VBUFFER,
             "distshadow" => DISTSHADOW,
+            "rtdistshadow" => RTDISTSHADOW,
+            "alpha_shade" => ALPHA_SHADE,
             "finalgather" => FINALGATHER,
             "primary" => PRIMARY,
             _ => return (0, false),
@@ -324,6 +340,8 @@ fn what(parts: u32) -> Option<String> {
             RAYBINS => "CS_SortRayTiles/ClearRayBins/GenerateShaderBinOffsets/RayBudgeting/RayMiss (RT ray/shader binning)",
             VBUFFER => "CS_RaytraceVBuffer (non-SSR RT V-buffer trace)",
             DISTSHADOW => "CS_RTDistantShadowTrace/LaserLightShadowRaytracing/CollisionRaytraced (RT distant/laser/collision traces)",
+            RTDISTSHADOW => "CS_RTDistantShadowTrace/LaserLightShadowRaytracing (RT distant/laser shadow traces, keeping CollisionRaytraced)",
+            ALPHA_SHADE => "CS_ShadeAlpha/CS_VarianceFilterAlpha (dead-BVH alpha light volume shading)",
             FINALGATHER => "CS_FinalGather and CS_SpatialFilter_* (GI final gather and std spatial filter)",
             PRIMARY => "CS_Primary_* (primary GI surface-cache passes)",
             _ => "other ray passes",
@@ -437,6 +455,8 @@ fn name(part: u32) -> &'static str {
         RAYBINS => "RT ray/shader binning",
         VBUFFER => "CS_RaytraceVBuffer",
         DISTSHADOW => "CS_RTDistantShadowTrace/LaserLightShadowRaytracing/CollisionRaytraced",
+        RTDISTSHADOW => "CS_RTDistantShadowTrace/LaserLightShadowRaytracing",
+        ALPHA_SHADE => "CS_ShadeAlpha or CS_VarianceFilterAlpha",
         FINALGATHER => "CS_FinalGather or CS_SpatialFilter_*",
         PRIMARY => "CS_Primary_*",
         _ => "other ray pass",
@@ -664,9 +684,11 @@ mod tests {
         assert_eq!(kind_of(&container("CS_RayBudgeting_Cull_RayBinning_7e56ad0f")), RAYBINS);
         assert_eq!(kind_of(&container("CS_RayMiss_de6b91a6")), RAYBINS);
         assert_eq!(kind_of(&container("CS_RaytraceVBuffer")), VBUFFER);
-        assert_eq!(kind_of(&container("CS_RTDistantShadowTrace32_Tiled")), DISTSHADOW);
-        assert_eq!(kind_of(&container("CS_LaserLightShadowRaytracing_c3ab3042")), DISTSHADOW);
+        assert_eq!(kind_of(&container("CS_RTDistantShadowTrace32_Tiled")), DISTSHADOW | RTDISTSHADOW);
+        assert_eq!(kind_of(&container("CS_LaserLightShadowRaytracing_c3ab3042")), DISTSHADOW | RTDISTSHADOW);
         assert_eq!(kind_of(&container("CS_CollisionRaytraced_2776e795")), DISTSHADOW);
+        assert_eq!(kind_of(&container("CS_ShadeAlpha_68a7b5b7")), ALPHA_SHADE);
+        assert_eq!(kind_of(&container("CS_VarianceFilterAlpha_b92710bc")), ALPHA_SHADE);
         assert_eq!(kind_of(&container("CS_FinalGather_0_1_1_0_a1d0fa7d")), FINALGATHER);
         assert_eq!(kind_of(&container("CS_SpatialFilter_Std_be0b86ce")), FINALGATHER);
         assert_eq!(kind_of(&container("CS_SpatialFilter_be0b86ce")), FINALGATHER);

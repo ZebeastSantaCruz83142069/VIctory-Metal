@@ -33,8 +33,9 @@ pub(crate) enum Kind {
     Scissors = 10,
     BlendColor = 11,
     StencilRef = 12,
-    /// stage (0 vertex, 1 fragment, 2 mesh, 3 object), arguments
-    /// address, bytes, resource heap, sampler heap.
+    /// stage (0 vertex, 1 fragment, 2 mesh, 3 object, 4 the next mesh
+    /// twin's compute program: bound to no stage, [`Kind::MeshCv`]),
+    /// arguments address, bytes, resource heap, sampler heap.
     Args = 13,
     /// primitive, vertex start, vertex count, instances, base instance.
     Draw = 14,
@@ -66,6 +67,12 @@ pub(crate) enum Kind {
     /// `VICTORY_METAL_QUEUE_CHAINS`: the commands after it are a title queue's (chain index, D3D12 list type,
     /// flags); written by `metal::queue` between segments, never recorded into a list.
     Chain = 27,
+    /// `VICTORY_METAL_MESH_CV`: the mesh ExecuteIndirect right after it may
+    /// run as its pipeline's twin ([`Stream::mesh_cv`]): compute pipeline,
+    /// vertex + pixel pipeline, threads per group, bytes per group, vertices
+    /// per group, byte of the output address in the compute arguments (the
+    /// stage 4 [`Kind::Args`] before it).
+    MeshCv = 28,
 }
 
 /// What an indirect execution runs per record ([`Stream::indirect`]).
@@ -75,6 +82,10 @@ pub(crate) enum Indirect<'a> {
     Dispatch { pipeline: Handle, threads: [u64; 3], heaps: (Handle, Handle), arguments: &'a [u8] },
     Mesh { threads: [u64; 3] },
     Geometry { sizes: GeometrySizes, indices: Option<GeometryIndices> },
+    /// Non-indexed `RECTANGLE_LIST` drawn through a native 6-vertex-per-rect
+    /// vertex shader (`VICTORY_METAL_RECT_VS=1`): clamp converts `count` (3/rect)
+    /// to `(count / 3) * 6` and `start` to `(start / 3) * 6`, drawn as triangles.
+    RectDraw,
 }
 
 /// A render pass attachment: texture, mip level, array slice, load (0 load,
@@ -107,6 +118,9 @@ pub(crate) enum RenderStage {
     Mesh = 2,
     /// A geometry pipeline's vertex program (the converter's emulation).
     Object = 3,
+    /// `VICTORY_METAL_MESH_CV`: a mesh pipeline twin's compute program
+    /// ([`Kind::MeshCv`]); the bridge binds them in its own encoder.
+    CvCompute = 4,
 }
 
 /// A geometry pipeline's draw sizes (`Metal::render_pipeline`): vertices per
@@ -284,6 +298,7 @@ impl Stream {
                 None => (4, [sizes[0], sizes[1], sizes[2], 0, 0, 0, 0, 0]),
                 Some(i) => (5, [sizes[0], sizes[1], sizes[2], if i.wide { 2 } else { 1 }, i.address, 0, 0, 0]),
             },
+            Indirect::RectDraw => (6, [3, 0, 0, 0, 0, 0, 0, 0]),
         };
         let (count, count_at) = count.unwrap_or((0, 0));
         let words = [
@@ -426,6 +441,39 @@ impl Stream {
         let at = self.keep(arguments);
         self.patches.push((self.words.len() + 2, at));
         self.push(Kind::Args, &[stage as u64, 0, arguments.len() as u64, heaps.0, heaps.1]);
+    }
+
+    /// `VICTORY_METAL_MESH_CV`: the next mesh ExecuteIndirect or direct mesh
+    /// draw may run as the twin `compute` + `render` ([`Kind::MeshCv`]); its
+    /// compute arguments are the stage 4 [`Kind::Args`] before this.
+    /// When `igroup_bytes != 0`, draws indexed (`drawIndexedPrimitives`) with
+    /// `vgroup_bytes` per group of vertices and `igroup_bytes` per group of
+    /// 32-bit indices; otherwise draws non-indexed using `block`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mesh_cv(
+        &mut self,
+        compute: Handle,
+        render: Handle,
+        threads: u32,
+        block: u32,
+        group_vertices: u32,
+        out_at: u32,
+        vgroup_bytes: u32,
+        igroup_bytes: u32,
+    ) {
+        let indexed_pack = u64::from(vgroup_bytes) | (u64::from(igroup_bytes) << 32);
+        self.push(
+            Kind::MeshCv,
+            &[compute, render, u64::from(threads), u64::from(block), u64::from(group_vertices), u64::from(out_at), indexed_pack],
+        );
+    }
+
+    /// `VICTORY_METAL_MESH_CV`: a [`Kind::MeshCv`] of compute pipeline 0: the
+    /// next mesh draw's pipeline has no twin made yet (or a refused one), so
+    /// the bridge draws no twins from the frame after this one's until a frame
+    /// without one has passed (`crate::pipeline::metal::CvDraw::Hold`).
+    pub(crate) fn mesh_cv_hold(&mut self) {
+        self.push(Kind::MeshCv, &[0; 7]);
     }
 
     /// Non-indexed draw: `MTLPrimitiveType`, first vertex, vertices,

@@ -412,7 +412,7 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
             }
             let ty = inst.ty;
             let r = match &inst.op {
-                Op::Bin(op, ..) => {
+                Op::Bin(op, ..) | Op::BinFast(op, ..) => {
                     let (x, y) = (args[0], args[1]);
                     match bits(ty) {
                         Some(w) => {

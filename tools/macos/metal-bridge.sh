@@ -305,7 +305,7 @@ static void mark_archive_dirty(int kind, u64 dxil, u64 len, u64 dxil2, u64 len2,
 // Serials are taken and committed under this lock, so they rise in the
 // queue's order.
 static pthread_mutex_t submit_lock = PTHREAD_MUTEX_INITIALIZER;
-static u64 last_serial;
+static _Atomic u64 last_serial;
 // VICTORY_METAL_RETIRE_HEAPS (prune_heap_pool_locked): heaps to free after the next residency commit, under
 // residency_lock; reap_heaps moves them there.
 static NSMutableArray *heap_free_after_commit;
@@ -313,7 +313,7 @@ static void reap_heaps(void);
 // PE memory: the last serial the GPU finished, and how many command buffers
 // ended in an error.
 static _Atomic u64 *completion_word;
-// VICTORY_METAL_DONE_ORDER (default off): what counts as done. On one queue a command buffer committed later
+// VICTORY_METAL_DONE_ORDER (default 5): what counts as done. On one queue a command buffer committed later
 // (compute or blit only) can finish on the GPU and signal the shared event while an earlier one (a long render
 // pass) still runs - harness agents/claude/tools/faultlab.m mode order: 5 of 5 later ones ended 30-60 ms before
 // it, the event already at the last serial - while completed handlers still come in commit order. So
@@ -329,13 +329,10 @@ static _Atomic u64 *completion_word;
 // has signalled" needs no handler delay and no chain (a wait for serial - 1 before each signal ordered them but kept
 // later command buffers from starting: faultlab order2, 1 of 5 overlapped instead of 5 of 5). wait_serial waits on
 // the ring events up to the serial, then moves the completion word.
-// All print a line every 10 s while pools are checked.
-static int done_order_mode(void)
-{
-    static int m = -1;
-    if (m < 0) { const char *e = getenv("VICTORY_METAL_DONE_ORDER"); m = e ? atoi(e) : 0; if (m < 0 || m > 5 || m == 4) m = 0; }
-    return m;
-}
+// Explicit test settings print a line every 10 s while pools are checked.
+// Set once during bridge initialization, before any command buffer is submitted.
+static int done_order_mode = 5;
+static bool done_order_diagnostics;
 static _Atomic u64 hd_ring[4096];  // completed serials at serial & 4095 (at most 256 command buffers in flight)
 static _Atomic u64 hd_contig;      // every serial up to here has run its completed handler
 static _Atomic u64 do_checks, do_ahead, do_ahead_max, do_slots_early;
@@ -352,7 +349,7 @@ static __strong id<MTLSharedEvent> ring_ev[256];  // DONE_ORDER=5: serial s sign
 static _Atomic u64 gpu_contig_v;                    // every serial up to here has signalled its ring event
 static u64 gpu_contig(void)
 {
-    u64 c0 = atomic_load(&gpu_contig_v), c = c0, last = __atomic_load_n(&last_serial, __ATOMIC_ACQUIRE);
+    u64 c0 = atomic_load(&gpu_contig_v), c = c0, last = atomic_load(&last_serial);
     while (c < last) {
         id<MTLSharedEvent> e = ring_ev[(c + 1) & 255];
         if (!e || e.signaledValue < c + 1) break;
@@ -365,7 +362,7 @@ static u64 gpu_contig(void)
 // The last serial counted done: in-order completion under DONE_ORDER=1, 3 or 5, else the signalled value.
 static u64 done_upto(void)
 {
-    int m = done_order_mode();
+    int m = done_order_mode;
     return m == 1 || m == 3 ? atomic_load(&hd_contig) : m == 5 ? gpu_contig() : event.signaledValue;
 }
 static void done_order_report(void)
@@ -375,9 +372,9 @@ static void done_order_report(void)
     if (now - last < 10000000000ull || !atomic_compare_exchange_strong(&last_ns, &last, now)) return;
     fprintf(stderr, "victory_metal: done order (VICTORY_METAL_DONE_ORDER=%d): at %llu of %llu pool checks the signalled value "
             "was ahead of in-order completion (by up to %llu serials); pool slots it counted done while their command buffer "
-            "still ran: %llu (%s)\n", done_order_mode(), (unsigned long long)atomic_load(&do_ahead),
+            "still ran: %llu (%s)\n", done_order_mode, (unsigned long long)atomic_load(&do_ahead),
             (unsigned long long)atomic_load(&do_checks), (unsigned long long)atomic_load(&do_ahead_max),
-            (unsigned long long)atomic_load(&do_slots_early), done_order_mode() == 2 ? "reused" : "held back");
+            (unsigned long long)atomic_load(&do_slots_early), done_order_mode == 2 ? "reused" : "held back");
 }
 // VICTORY_METAL_CPU_TIMES=1: GPU busy time and the idle gaps between one command buffer's end and the next one's start.
 static os_unfair_lock gap_lock = OS_UNFAIR_LOCK_INIT;
@@ -1079,6 +1076,25 @@ static NTSTATUS init(void *p)
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
             event = [device newSharedEvent];
             fence = [device newFence];
+            const char *order = getenv("VICTORY_METAL_DONE_ORDER");
+            if (order && *order) {
+                char *end;
+                long requested = strtol(order, &end, 10);
+                if (!*end && requested >= 0 && requested <= 5 && requested != 4) {
+                    done_order_mode = (int)requested;
+                    done_order_diagnostics = requested != 0;
+                }
+            }
+            if (done_order_mode == 5) {
+                for (int i = 0; i < 256; i++) {
+                    ring_ev[i] = [device newSharedEvent];
+                    if (ring_ev[i]) continue;
+                    while (i > 0) ring_ev[--i] = nil;
+                    done_order_mode = 1;
+                    fprintf(stderr, "victory_metal: completion events unavailable; using in-order completed handlers\n");
+                    break;
+                }
+            }
             MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
             rd.label = @"victory";
             rd.initialCapacity = 4096;
@@ -1477,8 +1493,68 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
 // the time in this call, `waited_ns` the part of it spent waiting for a
 // drawable. Every `refit` frames the drawable size follows the window.
 struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns; };
+// VICTORY_METAL_MESH_CV: whether the twins draw, decided per frame here, where frames are seen in submission order
+// (submit and present run in order on the title's submit worker). Rust records every made twin (K_MESH_CV) and, for a
+// mesh draw whose pipeline has none made yet, a K_MESH_CV of pipeline 0 (a hold). A frame draws twins only if no hold
+// was encoded in the VICTORY_METAL_MESH_CV_HOLD_FRAMES (default 8) frames before it; it is latched at the present that
+// starts it, so every command buffer of a frame draws alike. Deciding at recording time (vmb85-87) switched in the
+// middle of frames the title had begun recording before the present: one pass drew an object as the twin and the next
+// as mesh, and their positions differ in the last bits (differently compiled code), so the equal depth test failed:
+// dark mottled frames and black patches on Jason (vbq84-cv1-c, vbq87-cv2, 7 Dec). 8 frames covers passes drawn every
+// 2nd or 4th frame (VICTORY_METAL_PASS_SKIP=shadows/2).
+static _Atomic u64 cv_gate_frame = 1, cv_hold_frame, cv_held_frames, cv_holds;
+static _Atomic int cv_gate_live;
+static u64 cv_hold_frames(void)
+{
+    static u64 k;
+    if (!k) {
+        const char *e = getenv("VICTORY_METAL_MESH_CV_HOLD_FRAMES");
+        u64 v = e ? strtoull(e, NULL, 10) : 0;
+        k = v ? v : 8;
+    }
+    return k;
+}
+static void cv_gate_present(void)
+{
+    u64 f = atomic_fetch_add(&cv_gate_frame, 1) + 1;
+    int live = atomic_load(&cv_hold_frame) + cv_hold_frames() < f;
+    if (!live) atomic_fetch_add(&cv_held_frames, 1);
+    atomic_store(&cv_gate_live, live);
+}
+static void cv_note_hold(void)
+{
+    atomic_store(&cv_hold_frame, atomic_load(&cv_gate_frame));
+    atomic_fetch_add(&cv_holds, 1);
+}
+
+// The ambient estimate's slow mean and floor (VICTORY_AMBIENT=estimate), read from the shared cells buffer at each
+// present and reported every 5 s as the least and most of the window: dips of the light around show here. A read of
+// a buffer the GPU writes, for the log only.
+static void ambient_report_present(void)
+{
+    static u64 at, n;
+    static float lo = 1e30f, hi = 0.0f, floor_l;
+    if (!ambient_cells) return;
+    const float *c = (const float *)ambient_cells.contents;
+    float m = 0.2126f * c[2304 * 4] + 0.7152f * c[2304 * 4 + 1] + 0.0722f * c[2304 * 4 + 2];
+    const float *f = c + (2 * 2304 + 1) * 4;
+    floor_l = 0.2126f * f[0] + 0.7152f * f[1] + 0.0722f * f[2];
+    if (m < lo) lo = m;
+    if (m > hi) hi = m;
+    n++;
+    u64 t = now_ns();
+    if (!at) at = t;
+    if (t - at >= 5000000000ull) {
+        fprintf(stderr, "victory_metal: ambient (5 s, %llu frames): light around %.4f..%.4f (now %.4f), floor %.4f\n",
+                (unsigned long long)n, lo, hi, m, floor_l);
+        at = t; n = 0; lo = 1e30f; hi = 0.0f;
+    }
+}
+
 static NTSTATUS present(void *p)
 {
+    cv_gate_present();
+    ambient_report_present();
     if (tl_on()) { os_unfair_lock_lock(&tl_lock); double nowt = tl_now();
         if (tl_phead && nowt - tl_pres[(tl_phead - 1) % 32] > 0.045 && nowt - tl_slow_at > 6.0 && nowt - tl_last_dump > 2.0) { tl_slow = 1; tl_slow_at = nowt; }
         tl_pres[tl_phead++ % 32] = nowt; os_unfair_lock_unlock(&tl_lock); }
@@ -2171,6 +2247,44 @@ static u64 nb_twin(u64 handle)
     }
     return 0;
 }
+// VICTORY_METAL_NOBOUNDS_SINGLE=1 (off by default): with VICTORY_METAL_NOBOUNDS_AB=2, convert and compile
+// non-skipped compute pipelines once directly without bounds checks instead of building an unused checked copy.
+static int nb_single_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("VICTORY_METAL_NOBOUNDS_SINGLE");
+        on = e && strcmp(e, "0") != 0 && strcmp(e, "off") != 0;
+        if (on) fprintf(stderr, "victory_metal: VICTORY_METAL_NOBOUNDS_SINGLE=1: compute pipelines under NOBOUNDS_AB=2 compile once without bounds checks\n");
+    }
+    return on;
+}
+// VICTORY_METAL_NOBOUNDS_GFX_SINGLE=1 (off by default): with VICTORY_METAL_NOBOUNDS_GFX_AB=2 or mesh2,
+// convert and compile non-skipped graphics stages once directly without bounds checks instead of building
+// an unused checked copy plus a duplicate twin.
+static int nbg_single_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("VICTORY_METAL_NOBOUNDS_GFX_SINGLE");
+        on = e && strcmp(e, "0") != 0 && strcmp(e, "off") != 0;
+        if (on) fprintf(stderr, "victory_metal: VICTORY_METAL_NOBOUNDS_GFX_SINGLE=1: graphics pipelines under NOBOUNDS_GFX_AB=2/mesh2 compile once without bounds checks\n");
+    }
+    return on;
+}
+// VICTORY_METAL_TG_HINTS=1 (off by default): populate maxTotalThreadsPerThreadgroup and
+// threadGroupSizeIsMultipleOfThreadExecutionWidth on compute pipeline descriptors from MSC reflection tg_size.
+static int tg_hints_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("VICTORY_METAL_TG_HINTS");
+        on = e && strcmp(e, "0") != 0 && strcmp(e, "off") != 0;
+        if (on) fprintf(stderr, "victory_metal: VICTORY_METAL_TG_HINTS=1: compute pipeline descriptors set threadgroup size hints\n");
+    }
+    return on;
+}
+
 // The pipeline to bind for title compute pipeline `handle` now: its twin in an "on" phase (or always, with =2), else
 // itself.
 static inline u64 nb_pick(u64 handle)
@@ -2287,13 +2401,37 @@ static NTSTATUS make_pipeline(void *p)
         return 0;
     }
     @autoreleasepool {
+        // Determine bounds-check skip before conversion so VICTORY_METAL_NOBOUNDS_SINGLE=1 can build once.
+        int nb_keep_checks = 0;
+        u64 dxil_fnv = 0;
+        int have_fnv = 0;
+        if (nb_on() && keep_title) {
+            nb_keep_checks = 1;
+        }
+        if (nb_on() && !nb_keep_checks) {
+            const char *skip = getenv("VICTORY_METAL_NOBOUNDS_SKIP");
+            if (skip && *skip) {
+                u64 fh = 1469598103934665603ull;
+                for (u64 i = 0; i < a->len; i++) fh = (fh ^ ((const unsigned char *)(uintptr_t)a->dxil)[i]) * 1099511628211ull;
+                dxil_fnv = fh; have_fnv = 1;
+                char fx[17];
+                snprintf(fx, sizeof fx, "%016llx", fh);
+                if (strcasestr(skip, fx)) nb_keep_checks = 1;
+            }
+        }
+        int single_nb = nb_single_on() && nb_on() == 2 && !nb_keep_checks;
         u64 t = now_ns();
         NSString *json = nil;
+        if (single_nb) compat_tls = compat_flags() & ~(uint64_t)1;
         id<MTLFunction> function = convert(a->dxil, a->len, a->err, sizeof(a->err), &json);
+        if (single_nb) compat_tls = 0;
         a->convert_us = (now_ns() - t) / 1000;
         if (!function) return 0;
         three(json, "tg_size", &a->threads_x);
+        u64 tg_total = a->threads_x * (a->threads_y ? a->threads_y : 1) * (a->threads_z ? a->threads_z : 1);
+        int apply_tg = tg_hints_on() && tg_total > 0 && tg_total <= 1024;
         NSString *label = pipeline_labels ? [@"c-" stringByAppendingString:pipeline_shader_key(a->dxil, a->len, PLAIN, 0)] : nil;
+        if (label && single_nb) label = [label stringByAppendingString:@"-nb"];
         t = now_ns();
         NSError *error = nil;
         id<MTLComputePipelineState> pipeline = nil;
@@ -2301,6 +2439,10 @@ static NTSTATUS make_pipeline(void *p)
             MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
             cd.computeFunction = function;
             if (label) cd.label = label;
+            if (apply_tg) {
+                cd.maxTotalThreadsPerThreadgroup = (NSUInteger)tg_total;
+                if ((tg_total % 32) == 0) cd.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+            }
             cd.binaryArchives = @[binary_archive];
             pthread_rwlock_rdlock(&archive_lock);
             pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
@@ -2315,10 +2457,14 @@ static NTSTATUS make_pipeline(void *p)
                     mark_archive_dirty(0, a->dxil, a->len, 0, 0, t);
                 }
             }
-        } else if (label) {
+        } else if (label || apply_tg) {
             MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
             cd.computeFunction = function;
-            cd.label = label;
+            if (label) cd.label = label;
+            if (apply_tg) {
+                cd.maxTotalThreadsPerThreadgroup = (NSUInteger)tg_total;
+                if ((tg_total % 32) == 0) cd.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+            }
             pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&error];
         } else {
             pipeline = [device newComputePipelineStateWithFunction:function error:&error];
@@ -2330,28 +2476,14 @@ static NTSTATUS make_pipeline(void *p)
         }
         a->handle = hand_out(pipeline);
         if (pipeline_labels) log_pipeline_label(pipeline.label, a->handle);
-        // VICTORY_METAL_NOBOUNDS_SKIP=<fnv,fnv,...> (the DXIL FNV-1a hashes VICTORY_METAL_GPU_TIMES=1 logs): these
-        // pipelines get no twin and keep their bounds checks, for programs Metal's shader validation saw read or write
-        // outside their views (CS_Prop_BatchCull, CS_Tree_BatchCull, CS_DefragHeap_ComputeRelocations, ...).
-        int nb_keep_checks = 0;
         if (nb_on() && keep_title) {
-            nb_keep_checks = 1;
             fprintf(stderr, "victory_metal: pipeline %#llx keeps its bounds checks (its title shader is in VICTORY_METAL_NOBOUNDS_SKIP)\n", a->handle);
+        } else if (nb_on() && nb_keep_checks && have_fnv) {
+            fprintf(stderr, "victory_metal: pipeline %#llx (fnv %016llx) keeps its bounds checks (VICTORY_METAL_NOBOUNDS_SKIP)\n", a->handle, (unsigned long long)dxil_fnv);
         }
-        if (nb_on() && !nb_keep_checks) {
-            const char *skip = getenv("VICTORY_METAL_NOBOUNDS_SKIP");
-            if (skip && *skip) {
-                u64 fh = 1469598103934665603ull;
-                for (u64 i = 0; i < a->len; i++) fh = (fh ^ ((const unsigned char *)(uintptr_t)a->dxil)[i]) * 1099511628211ull;
-                char fx[17];
-                snprintf(fx, sizeof fx, "%016llx", fh);
-                if (strcasestr(skip, fx)) {
-                    nb_keep_checks = 1;
-                    fprintf(stderr, "victory_metal: pipeline %#llx (fnv %s) keeps its bounds checks (VICTORY_METAL_NOBOUNDS_SKIP)\n", a->handle, fx);
-                }
-            }
-        }
-        if (nb_on() && !nb_keep_checks) {
+        if (single_nb) {
+            atomic_fetch_add(&nb_made, 1);
+        } else if (nb_on() && !nb_keep_checks) {
             // The twin: the same DXIL converted with the bounds-check flag cleared.
             char nerr[256] = {0};
             compat_tls = compat_flags() & ~(uint64_t)1;
@@ -2359,16 +2491,20 @@ static NTSTATUS make_pipeline(void *p)
             compat_tls = 0;
             NSError *ne = nil;
             id<MTLComputePipelineState> np = nil;
-            if (nf && label) {
+            if (nf && (label || apply_tg)) {
                 // VICTORY_METAL_LABELS=1: the twin is named "<label>-nb" and logged with its DXIL FNV, so a shader
                 // validation report against it gives the hash VICTORY_METAL_NOBOUNDS_SKIP takes.
                 MTLComputePipelineDescriptor *nd = [MTLComputePipelineDescriptor new];
                 nd.computeFunction = nf;
-                nd.label = [label stringByAppendingString:@"-nb"];
+                if (label) nd.label = [label stringByAppendingString:@"-nb"];
+                if (apply_tg) {
+                    nd.maxTotalThreadsPerThreadgroup = (NSUInteger)tg_total;
+                    if ((tg_total % 32) == 0) nd.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+                }
                 np = [device newComputePipelineStateWithDescriptor:nd options:MTLPipelineOptionNone reflection:nil error:&ne];
-                if (np) {
-                    u64 fh = 1469598103934665603ull;
-                    for (u64 i = 0; i < a->len; i++) fh = (fh ^ ((const unsigned char *)(uintptr_t)a->dxil)[i]) * 1099511628211ull;
+                if (np && label) {
+                    u64 fh = have_fnv ? dxil_fnv : 1469598103934665603ull;
+                    if (!have_fnv) for (u64 i = 0; i < a->len; i++) fh = (fh ^ ((const unsigned char *)(uintptr_t)a->dxil)[i]) * 1099511628211ull;
                     fprintf(stderr, "victory_metal: label %s = no-bounds twin of pipeline %#llx (fnv %016llx)\n",
                             nd.label.UTF8String, (unsigned long long)a->handle, (unsigned long long)fh);
                 }
@@ -2380,11 +2516,15 @@ static NTSTATUS make_pipeline(void *p)
         }
         const char *conc_list = getenv("VICTORY_METAL_CONCURRENT_PIPES");
         if (conc_list || getenv("VICTORY_METAL_GPU_TIMES")) {
-            u64 h = 1469598103934665603ull;
-            for (u64 i = 0; i < a->len; i++) h = (h ^ ((const unsigned char *)(uintptr_t)a->dxil)[i]) * 1099511628211ull;
-            if (getenv("VICTORY_METAL_GPU_TIMES"))  // with the IR cache file, to run the converted copy alone (harness realdil)
+            u64 h = have_fnv ? dxil_fnv : 1469598103934665603ull;
+            if (!have_fnv) for (u64 i = 0; i < a->len; i++) h = (h ^ ((const unsigned char *)(uintptr_t)a->dxil)[i]) * 1099511628211ull;
+            if (getenv("VICTORY_METAL_GPU_TIMES")) {  // with the IR cache file, to run the converted copy alone (harness realdil)
+                if (single_nb) compat_tls = compat_flags() & ~(uint64_t)1;
+                NSString *irk = ir_cache_key(a->dxil, a->len, PLAIN, 0);
+                if (single_nb) compat_tls = 0;
                 fprintf(stderr, "victory_metal: compute pipeline %#llx dxil %llu bytes fnv %016llx ir %s\n", a->handle, a->len, h,
-                        ir_cache_key(a->dxil, a->len, PLAIN, 0).UTF8String);
+                        irk.UTF8String);
+            }
             char hex[17];
             snprintf(hex, sizeof hex, "%016llx", h);
             if (conc_list && strcasestr(conc_list, hex) && conc_n < 64) {
@@ -2480,15 +2620,43 @@ static NTSTATUS make_graphics(void *p)
     int keep_frag = keep_all || (int)((a->kind >> 35) & 1);
     u64 kind = a->kind & 0xffffffffull;
     @autoreleasepool {
-        u64 t = now_ns();
-        NSString *json = nil;
-        long vertex_output = 0;
-        id<MTLFunction> first = kind == 3
-            ? convert_as(a->first, a->first_len, EMULATED_VERTEX, &vertex_output, 0, a->err, sizeof(a->err), NULL)
-            : convert(a->first, a->first_len, a->err, sizeof(a->err), &json);
-        id<MTLFunction> geometry = first && kind == 3
-            ? convert_as(a->geometry, a->geometry_len, EMULATED_GEOMETRY, &vertex_output, 0, a->err, sizeof(a->err), &json)
-            : nil;
+        const int nbg_mode = nbg_on();
+        const int log_gfx_fnv = nbg_mode || getenv("VICTORY_METAL_GPU_TIMES") != NULL;
+        u64 first_fnv = 0, geom_fnv = 0, frag_fnv = 0;
+        char frag_hex[17] = "none";
+        if (log_gfx_fnv) {
+            first_fnv = fnv_bytes(a->first, a->first_len, 1469598103934665603ull);
+            if (kind == 3) geom_fnv = fnv_bytes(a->geometry, a->geometry_len, 1469598103934665603ull);
+            if (a->fragment) {
+                frag_fnv = fnv_bytes(a->fragment, a->fragment_len, 1469598103934665603ull);
+                snprintf(frag_hex, sizeof frag_hex, "%016llx", frag_fnv);
+            }
+        }
+        int nb_first = 0, nb_geom = 0, nb_frag = 0;
+        int skip_fnv_first = 0, skip_fnv_geom = 0, skip_fnv_frag = 0;
+        if (nbg_mode) {
+            const int nbg_mesh_only = (nbg_mode == 3 || nbg_mode == 4);
+            nb_first = !keep_first;
+            nb_geom = (kind == 3) && !keep_geom;
+            nb_frag = (a->fragment != 0) && !nbg_mesh_only && !keep_frag;
+            const char *skip = getenv("VICTORY_METAL_NOBOUNDS_GFX_SKIP");
+            if (skip && *skip && (nb_first || nb_geom || nb_frag)) {
+                char fx[17];
+                if (nb_first) {
+                    snprintf(fx, sizeof fx, "%016llx", first_fnv);
+                    if (strcasestr(skip, fx)) { nb_first = 0; skip_fnv_first = 1; }
+                }
+                if (kind == 3 && nb_geom) {
+                    snprintf(fx, sizeof fx, "%016llx", geom_fnv);
+                    if (strcasestr(skip, fx)) { nb_geom = 0; skip_fnv_geom = 1; }
+                }
+                if (a->fragment && nb_frag) {
+                    snprintf(fx, sizeof fx, "%016llx", frag_fnv);
+                    if (strcasestr(skip, fx)) { nb_frag = 0; skip_fnv_frag = 1; }
+                }
+            }
+        }
+        int single_nbg = nbg_single_on() && (nbg_mode == 2 || nbg_mode == 4) && (nb_first || nb_geom || nb_frag);
         // Dual-source blending: the first target's blending reads the
         // second source (MTLBlendFactorSource1Color to
         // OneMinusSource1Alpha, 15 to 18).
@@ -2498,11 +2666,48 @@ static NTSTATUS make_graphics(void *p)
             u64 factor = a->blend[0] >> factors_at[i] & 31;
             dual |= factor >= 15 && factor <= 18;
         }
-        id<MTLFunction> fragment = first && (kind != 3 || geometry) && a->fragment
-            ? convert_as(a->fragment, a->fragment_len, PLAIN, NULL, dual, a->err, sizeof(a->err), NULL) : nil;
+        u64 t = now_ns();
+        NSString *json = nil;
+        long vertex_output = 0;
+        id<MTLFunction> first = nil;
+        if (single_nbg && nb_first) {
+            first = kind == 3
+                ? convert_nobounds_as(a->first, a->first_len, EMULATED_VERTEX, &vertex_output, 0, a->err, sizeof(a->err), NULL)
+                : convert_nobounds_as(a->first, a->first_len, PLAIN, NULL, 0, a->err, sizeof(a->err), &json);
+            if (!first) {
+                single_nbg = 0; vertex_output = 0; json = nil; a->err[0] = 0;
+            }
+        }
+        if (!first) {
+            first = kind == 3
+                ? convert_as(a->first, a->first_len, EMULATED_VERTEX, &vertex_output, 0, a->err, sizeof(a->err), NULL)
+                : convert(a->first, a->first_len, a->err, sizeof(a->err), &json);
+        }
+        id<MTLFunction> geometry = nil;
+        if (first && kind == 3) {
+            if (single_nbg && nb_geom) {
+                geometry = convert_nobounds_as(a->geometry, a->geometry_len, EMULATED_GEOMETRY, &vertex_output, 0, a->err, sizeof(a->err), &json);
+                if (!geometry) { single_nbg = 0; json = nil; a->err[0] = 0; }
+            }
+            if (!geometry) {
+                geometry = convert_as(a->geometry, a->geometry_len, EMULATED_GEOMETRY, &vertex_output, 0, a->err, sizeof(a->err), &json);
+            }
+        }
+        id<MTLFunction> fragment = nil;
+        if (first && (kind != 3 || geometry) && a->fragment) {
+            if (single_nbg && nb_frag) {
+                fragment = convert_nobounds_as(a->fragment, a->fragment_len, PLAIN, NULL, dual, a->err, sizeof(a->err), NULL);
+                if (!fragment) { single_nbg = 0; a->err[0] = 0; }
+            }
+            if (!fragment) {
+                fragment = convert_as(a->fragment, a->fragment_len, PLAIN, NULL, dual, a->err, sizeof(a->err), NULL);
+            }
+        }
         a->convert_us = (now_ns() - t) / 1000;
         if (!first || (kind == 3 && !geometry) || (a->fragment && !fragment)) return 0;
         NSString *label = pipeline_labels ? graphics_pipeline_label(a, dual) : nil;
+        if (label && single_nbg) label = [label stringByAppendingString:@"-nb"];
+        const int allow_archive = !single_nbg && archive_takes(fragment);
             t = now_ns();
             NSError *error = nil;
             id<MTLRenderPipelineState> pipeline = nil;
@@ -2537,7 +2742,7 @@ static NTSTATUS make_graphics(void *p)
                 // stage-in attributes from 11, the title's slot s at buffer
                 // 6 + s, strides given with each draw's buffers.
                 if (a->inputs) d.vertexDescriptor = graphics_vertex_descriptor(a, json);
-                if (archive_takes(fragment)) {
+                if (allow_archive) {
                     d.binaryArchives = @[binary_archive];
                     pthread_rwlock_rdlock(&archive_lock);
                     pipeline = [device newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
@@ -2568,7 +2773,7 @@ static NTSTATUS make_graphics(void *p)
                 d.alphaToCoverageEnabled = a->alpha_to_coverage != 0;
                 u64 threads = a->threads[0] * (a->threads[1] ? a->threads[1] : 1) * (a->threads[2] ? a->threads[2] : 1);
                 if (threads) d.maxTotalThreadsPerMeshThreadgroup = threads;
-                if (archive_takes(fragment)) {
+                if (allow_archive) {
                     d.binaryArchives = @[binary_archive];
                     pthread_rwlock_rdlock(&archive_lock);
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
@@ -2603,7 +2808,7 @@ static NTSTATUS make_graphics(void *p)
                 d.stencilAttachmentPixelFormat = (MTLPixelFormat)a->stencil;
                 d.rasterSampleCount = a->samples ? a->samples : 1;
                 d.alphaToCoverageEnabled = a->alpha_to_coverage != 0;
-                if (archive_takes(fragment)) {
+                if (allow_archive) {
                     d.binaryArchives = @[binary_archive];
                     pthread_rwlock_rdlock(&archive_lock);
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
@@ -2645,17 +2850,7 @@ static NTSTATUS make_graphics(void *p)
             a->handle = hand_out(pipeline);
             if (pipeline_labels) log_pipeline_label(pipeline.label, a->handle);
             pt_note_pipeline(pipeline, a->colors, a->blend, fragment != nil);
-            const int nbg_mode = nbg_on();
-            const int log_gfx_fnv = nbg_mode || getenv("VICTORY_METAL_GPU_TIMES") != NULL;
-            u64 first_fnv = 0, geom_fnv = 0, frag_fnv = 0;
-            char frag_hex[17] = "none";
             if (log_gfx_fnv) {
-                first_fnv = fnv_bytes(a->first, a->first_len, 1469598103934665603ull);
-                if (kind == 3) geom_fnv = fnv_bytes(a->geometry, a->geometry_len, 1469598103934665603ull);
-                if (a->fragment) {
-                    frag_fnv = fnv_bytes(a->fragment, a->fragment_len, 1469598103934665603ull);
-                    snprintf(frag_hex, sizeof frag_hex, "%016llx", frag_fnv);
-                }
                 if (kind == 3)
                     fprintf(stderr, "victory_metal: graphics pipeline %#llx kind geometry first %016llx (%llu bytes) geometry %016llx (%llu bytes) fragment %s (%llu bytes)\n",
                             a->handle, first_fnv, a->first_len, geom_fnv, a->geometry_len, frag_hex, a->fragment_len);
@@ -2664,60 +2859,29 @@ static NTSTATUS make_graphics(void *p)
                             a->handle, kind == 2 ? "mesh" : "vertex", first_fnv, a->first_len, frag_hex, a->fragment_len);
             }
             if (nbg_mode) {
-                // VICTORY_METAL_NOBOUNDS_GFX_SKIP=<hash,hash,...>: keep bounds checks on any stage whose title shader
-                // hash (passed in kind bits 32-35) or DXIL FNV-1a hash appears in the list; if no stage drops bounds
-                // checks, no twin is built.
-                const int nbg_mesh_only = (nbg_mode == 3 || nbg_mode == 4);
-                int nb_first = 1;
-                int nb_geom = (kind == 3);
-                int nb_frag = (a->fragment != 0) && !nbg_mesh_only;
                 if (keep_all) {
-                    nb_first = 0; nb_geom = 0; nb_frag = 0;
                     fprintf(stderr, "victory_metal: graphics pipeline %#llx keeps its bounds checks (its title shader is in VICTORY_METAL_NOBOUNDS_GFX_SKIP)\n", a->handle);
                 } else {
-                    if (keep_first) {
-                        nb_first = 0;
+                    if (keep_first)
                         fprintf(stderr, "victory_metal: graphics pipeline %#llx %s stage keeps its bounds checks (its title shader is in VICTORY_METAL_NOBOUNDS_GFX_SKIP)\n",
                                 a->handle, kind == 2 ? "mesh" : "vertex");
-                    }
-                    if (kind == 3 && keep_geom) {
-                        nb_geom = 0;
+                    if (kind == 3 && keep_geom)
                         fprintf(stderr, "victory_metal: graphics pipeline %#llx geometry stage keeps its bounds checks (its title shader is in VICTORY_METAL_NOBOUNDS_GFX_SKIP)\n", a->handle);
-                    }
-                    if (a->fragment && nb_frag && keep_frag) {
-                        nb_frag = 0;
+                    if (a->fragment && !(nbg_mode == 3 || nbg_mode == 4) && keep_frag)
                         fprintf(stderr, "victory_metal: graphics pipeline %#llx fragment stage keeps its bounds checks (its title shader is in VICTORY_METAL_NOBOUNDS_GFX_SKIP)\n", a->handle);
-                    }
                 }
-                const char *skip = getenv("VICTORY_METAL_NOBOUNDS_GFX_SKIP");
-                if (skip && *skip && (nb_first || nb_geom || nb_frag)) {
-                    char fx[17];
-                    if (nb_first) {
-                        snprintf(fx, sizeof fx, "%016llx", first_fnv);
-                        if (strcasestr(skip, fx)) {
-                            nb_first = 0;
-                            fprintf(stderr, "victory_metal: graphics pipeline %#llx %s stage (fnv %s) keeps its bounds checks (VICTORY_METAL_NOBOUNDS_GFX_SKIP)\n",
-                                    a->handle, kind == 2 ? "mesh" : "vertex", fx);
-                        }
-                    }
-                    if (kind == 3 && nb_geom) {
-                        snprintf(fx, sizeof fx, "%016llx", geom_fnv);
-                        if (strcasestr(skip, fx)) {
-                            nb_geom = 0;
-                            fprintf(stderr, "victory_metal: graphics pipeline %#llx geometry stage (fnv %s) keeps its bounds checks (VICTORY_METAL_NOBOUNDS_GFX_SKIP)\n",
-                                    a->handle, fx);
-                        }
-                    }
-                    if (a->fragment && nb_frag) {
-                        snprintf(fx, sizeof fx, "%016llx", frag_fnv);
-                        if (strcasestr(skip, fx)) {
-                            nb_frag = 0;
-                            fprintf(stderr, "victory_metal: graphics pipeline %#llx fragment stage (fnv %s) keeps its bounds checks (VICTORY_METAL_NOBOUNDS_GFX_SKIP)\n",
-                                    a->handle, fx);
-                        }
-                    }
-                }
-                if (nb_first || nb_geom || nb_frag) {
+                if (skip_fnv_first)
+                    fprintf(stderr, "victory_metal: graphics pipeline %#llx %s stage (fnv %016llx) keeps its bounds checks (VICTORY_METAL_NOBOUNDS_GFX_SKIP)\n",
+                            a->handle, kind == 2 ? "mesh" : "vertex", first_fnv);
+                if (skip_fnv_geom)
+                    fprintf(stderr, "victory_metal: graphics pipeline %#llx geometry stage (fnv %016llx) keeps its bounds checks (VICTORY_METAL_NOBOUNDS_GFX_SKIP)\n",
+                            a->handle, geom_fnv);
+                if (skip_fnv_frag)
+                    fprintf(stderr, "victory_metal: graphics pipeline %#llx fragment stage (fnv %016llx) keeps its bounds checks (VICTORY_METAL_NOBOUNDS_GFX_SKIP)\n",
+                            a->handle, frag_fnv);
+                if (single_nbg) {
+                    atomic_fetch_add(&nbg_made, 1);
+                } else if (nb_first || nb_geom || nb_frag) {
                     char nerr[256] = {0};
                     long n_vertex_output = vertex_output;
                     NSString *njson = json;
@@ -2910,6 +3074,9 @@ enum {
     K_CLEAR_UAV = 25, // mode (0 buf, 1..9 tex), handle, p2, p3, p4, v0|v1, v2|v3
     K_EXPAND_RECTS_INDIRECT = 26, // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
     K_CHAIN = 27,    // VICTORY_METAL_QUEUE_CHAINS: the title queue of what follows: chain index, D3D12 list type, flags
+    K_MESH_CV = 28,  // VICTORY_METAL_MESH_CV: the mesh K_INDIRECT after it may run as its pipeline's twin: compute
+                     // pipeline, vertex + pixel pipeline, threads per group, bytes per group, vertices per group, byte of
+                     // the output address in the compute arguments (the K_ARGS of stage 4 before it)
 };
 
 // VICTORY_METAL_MESH_MERGE=report (diagnostics, off by default): what the title's mesh ExecuteIndirects look like in the
@@ -3041,12 +3208,19 @@ static const char *CLAMP_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
     "static uint clamped(device const uint *a, device uint *d, uint kind, uint widest, uint vertices) {\n"
-    "    if (kind <= 1 || kind >= 4) {\n"
+    "    if (kind == 6u) {\n"
+    "        uint rects = min(a[0], 1u << 24) / 3u;\n"
+    "        uint count = rects * 6u;\n"
+    "        uint instances = min(a[1], (1u << 26) / max(count, 1u));\n"
+    "        d[0] = count; d[1] = instances; d[2] = (a[2] / 3u) * 6u; d[3] = a[3]; d[4] = 0;\n"
+    "        return count * instances;\n"
+    "    }\n"
+    "    if (kind <= 1 || kind == 4 || kind == 5) {\n"
     "        uint indexed = (kind == 1 || kind == 5) ? 1u : 0u;\n"
     "        uint count = min(a[0], 1u << 24);\n"
     "        uint instances = min(a[1], (1u << 26) / max(count, 1u));\n"
     "        d[0] = count; d[1] = instances; d[2] = a[2]; d[3] = a[3]; d[4] = indexed ? a[4] : 0;\n"
-    "        if (kind >= 4) {\n"
+    "        if (kind == 4 || kind == 5) {\n"
     "            uint gx = (count && instances && vertices) ? (count + vertices - 1u) / vertices : 0u;\n"
     "            d[5] = gx; d[6] = gx ? instances : 0u; d[7] = gx ? 1u : 0u;\n"
     "        }\n"
@@ -3067,6 +3241,34 @@ static const char *CLAMP_SOURCE =
     "    ulong count_gpu;\n"
     "    uint out_off, kind, stride, records, counted, widest, vertices, _pad;\n"
     "};\n"
+    "kernel void clamp_single(device const ClampJob *jobs [[buffer(0)]], device atomic_uint *budget [[buffer(1)]],\n"
+    "                         device uchar *dest_base [[buffer(2)]],\n"
+    "#ifdef CLAMP_STATS\n"
+    "                         device atomic_uint *stats [[buffer(3)]],\n"
+    "#endif\n"
+    "                         uint id [[thread_position_in_grid]]) {\n"
+    "    ClampJob r = jobs[id];\n"
+    "    device uint *d = (device uint *)(dest_base + r.out_off);\n"
+    "    uint cost = 0u;\n"
+    "    bool is_geom = (r.kind == 4u || r.kind == 5u);\n"
+    "    if (!r.counted || *(device const uint *)r.count_gpu) {\n"
+    "        cost = clamped((device const uint *)r.in_gpu, d, r.kind, r.widest, r.vertices);\n"
+    "        if (cost) {\n"
+    "            uint used = atomic_load_explicit(budget, memory_order_relaxed);\n"
+    "            if (cost <= (1u << 27) - min(used, 1u << 27)) atomic_fetch_add_explicit(budget, cost, memory_order_relaxed);\n"
+    "            else { cost = 0; d[0] = 0; if (is_geom) { d[5] = 0; d[6] = 0; d[7] = 0; } }\n"
+    "        }\n"
+    "    } else {\n"
+    "        for (uint i = 0; i < (is_geom ? 8u : 5u); ++i) d[i] = 0;\n"
+    "    }\n"
+    "#ifdef CLAMP_STATS\n"
+    "    uint sk = (r.kind == 6u) ? 0u : r.kind;\n"
+    "    if (sk < 6u) {\n"
+    "        atomic_fetch_add_explicit(stats + 2u * sk, 1u, memory_order_relaxed);\n"
+    "        if (!cost) atomic_fetch_add_explicit(stats + 2u * sk + 1u, 1u, memory_order_relaxed);\n"
+    "    }\n"
+    "#endif\n"
+    "}\n"
     "kernel void clamp_batch(device const ClampJob *jobs [[buffer(0)]], device atomic_uint *budget [[buffer(1)]],\n"
     "                        device uchar *dest_base [[buffer(2)]],\n"
     "#ifdef CLAMP_STATS\n"
@@ -3080,7 +3282,8 @@ static const char *CLAMP_SOURCE =
     "    device uint *dest = (device uint *)(dest_base + r.out_off);\n"
     "    threadgroup uint costs[64];\n"
     "    uint walked = r.counted ? min(r.records, count[0]) : r.records;\n"
-    "    uint words = r.kind >= 4 ? 8u : 5u;\n"
+    "    bool is_geom = (r.kind == 4u || r.kind == 5u);\n"
+    "    uint words = is_geom ? 8u : 5u;\n"
     "    for (uint tile = 0; tile < (r.records + 63) / 64; tile++) {\n"
     "        uint record = tile * 64 + lane;\n"
     "        device uint *d = dest + record * words;\n"
@@ -3102,21 +3305,22 @@ static const char *CLAMP_SOURCE =
     "                if (spent) atomic_fetch_add_explicit(budget, spent, memory_order_relaxed);\n"
     "            }\n"
     "#ifdef CLAMP_STATS\n"
-    "            if (r.kind < 6u) {\n"
+    "            uint sk = (r.kind == 6u) ? 0u : r.kind;\n"
+    "            if (sk < 6u) {\n"
     "                uint n_tile = min(64u, r.records - tile * 64u);\n"
     "                uint n_zero = 0u;\n"
     "                for (uint i = 0u; i < n_tile; i++) {\n"
     "                    if (costs[i] == 0u || costs[i] == 0xffffffffu) n_zero++;\n"
     "                }\n"
-    "                atomic_fetch_add_explicit(stats + 2u * r.kind, n_tile, memory_order_relaxed);\n"
-    "                if (n_zero) atomic_fetch_add_explicit(stats + 2u * r.kind + 1u, n_zero, memory_order_relaxed);\n"
+    "                atomic_fetch_add_explicit(stats + 2u * sk, n_tile, memory_order_relaxed);\n"
+    "                if (n_zero) atomic_fetch_add_explicit(stats + 2u * sk + 1u, n_zero, memory_order_relaxed);\n"
     "            }\n"
     "#endif\n"
     "        }\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "        if (costs[lane] == 0xffffffffu) {\n"
     "            d[0] = 0;\n"
-    "            if (r.kind >= 4) { d[5] = 0; d[6] = 0; d[7] = 0; }\n"
+    "            if (is_geom) { d[5] = 0; d[6] = 0; d[7] = 0; }\n"
     "        }\n"
     "    }\n"
     "}\n";
@@ -3473,8 +3677,15 @@ static const char *AMBIENT_SOURCE =
     "    float3 mean = sum / float(CELLS);\n"
     "    float a = max(luma(mean), 1e-5f), b = max(luma(was.xyz), 1e-5f);\n"
     "    bool jumped = s.jump > 0.0f && max(a / b, b / a) > s.jump;\n"
+    "    float k = s.follow;\n"
+    // VICTORY_AMBIENT_FALL=<ms> (FALL_MS; off by default): the slow mean never jumps down and falls by its own
+    // time constant, so turning toward a shaded wall (nothing bright on screen) does not take the light around
+    // with it at once (the black shade on camera turns, 7 Dec); rises keep SETTLE's follow and jump.
+    "#ifdef FALL_MS\n"
+    "    if (a < b) { jumped = false; k = 1.0f - exp(-s.dt * 1000.0f / FALL_MS); }\n"
+    "#endif\n"
     "    float age = 0.001f;\n"
-    "    if (was.w > 0.0f && !jumped) { age = was.w + s.dt; mean = mix(was.xyz, mean, s.follow); }\n"
+    "    if (was.w > 0.0f && !jumped) { age = was.w + s.dt; mean = mix(was.xyz, mean, k); }\n"
     "    cells[CELLS] = float4(mean, age);\n"
     "    float3 least_light = float3(s.floor_r, s.floor_g, s.floor_b);\n"
     "    if (s.sky_gain > 0.0f && s.sky_width > 0 && s.sky_height > 0) {\n"
@@ -3751,6 +3962,15 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
                 fprintf(stderr, "victory_metal: VICTORY_AMBIENT_HOLD_CHROMA=%d: %s\n", hc, hc_desc[hc]);
             }
         }
+        const char *fall = getenv("VICTORY_AMBIENT_FALL");
+        if (fall && *fall) {
+            float v = strtof(fall, NULL);
+            if (v > 0.0f && v < 600000.0f) {
+                if (!ambient_macros) ambient_macros = [NSMutableDictionary new];
+                ambient_macros[@"FALL_MS"] = [NSString stringWithFormat:@"%.3ff", v];
+                fprintf(stderr, "victory_metal: VICTORY_AMBIENT_FALL: the light around falls by %.0f ms, never at once\n", v);
+            }
+        }
         // VICTORY_AMBIENT_FLOOR_SHAPE=<up>,<side>,<down>,<ao power> (off by default; values left out: 1.25, 1, 0.6, 2):
         // the floor is the least light a texel gets (VICTORY_AMBIENT_FLOOR) and wins wherever the on-screen estimate
         // is weaker, which indoors is most of a room: then every surface gets the same light whichever way it faces,
@@ -3808,9 +4028,9 @@ static id<MTLBuffer> ind_stats_buffer(void)
     });
     return buf;
 }
-static id<MTLComputePipelineState> clamp_batch_pipeline(void)
+static id<MTLComputePipelineState> clamp_batch_pipeline(bool single)
 {
-    static id<MTLComputePipelineState> made;
+    static id<MTLComputePipelineState> batch_pipeline, single_pipeline;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
@@ -3821,10 +4041,16 @@ static id<MTLComputePipelineState> clamp_batch_pipeline(void)
         }
         id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:CLAMP_SOURCE] options:opts error:&e];
         id<MTLFunction> f = [l newFunctionWithName:@"clamp_batch"];
-        made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
-        if (!made) fprintf(stderr, "victory_metal: indirect clamp did not build: %s\n", e.localizedDescription.UTF8String ?: "?");
+        batch_pipeline = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+        if (!batch_pipeline) fprintf(stderr, "victory_metal: indirect clamp did not build: %s\n", e.localizedDescription.UTF8String ?: "?");
+        const char *enabled = getenv("VICTORY_METAL_CLAMP_SINGLE");
+        if (enabled && atoi(enabled)) {
+            f = [l newFunctionWithName:@"clamp_single"];
+            single_pipeline = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+            if (!single_pipeline) fprintf(stderr, "victory_metal: single-record clamp did not build: %s\n", e.localizedDescription.UTF8String ?: "?");
+        }
     });
-    return made;
+    return single ? single_pipeline : batch_pipeline;
 }
 
 struct clamp_job {
@@ -3833,6 +4059,223 @@ struct clamp_job {
     uint32_t out_off, kind, stride, records, counted, widest, vertices, _pad;
 };
 _Static_assert(sizeof(struct clamp_job) == 48, "clamp_job must match MSL ClampJob (48 bytes)");
+
+// VICTORY_METAL_MESH_CV (set for the Rust side too; off by default). On this M1 Max an indirect mesh draw costs ~4 us
+// whatever it draws (meshbench6/7) and the title issues thousands a frame, one record each. A mesh pipeline then also
+// has a twin (crates/victory-gpu pipeline/metal.rs MeshCv): its mesh program as a compute program that writes its
+// vertices, index triples and per-primitive values to a buffer, and a vertex program that draws them back as plain
+// triangles with the pipeline's own pixel program. Rust puts a K_ARGS of stage 4 (the compute program's arguments) and
+// a K_MESH_CV before each one-record mesh K_INDIRECT. Before a pass starts, those of its mesh K_INDIRECTs that come
+// before any barrier in it get a region of a pool (one per command buffer, reused by in-order completion): cv_prep
+// reads each clamped record's group counts, takes 16 + groups * block bytes, writes the region's header (gx gy gz 0),
+// the dispatch's and the draw's indirect arguments (groups * vertices per group) and the region's address into the
+// compute arguments (at the byte K_MESH_CV gives) and the vertex program's (8 bytes); then the compute programs run.
+// In the pass each such record is one drawPrimitives:indirect with the twin's pipeline; the title's pipeline comes back
+// before the next other draw. A record that does not fit the pool draws nothing (counted: "overflowed"); one that does
+// not fit takes no space (checked first; one that overshoots gives its units back: a compare-and-swap loop livelocked
+// this GPU in the lab, cvbridgecheck b3, 7 Dec), so it does not starve the records after it. The pool's counter buffer holds
+// [0] units of 256 bytes taken, [1] records that did not fit, [2] the most groups in a record, [3] records with groups,
+// [4] their groups (each at most 65535), [5] the KB they asked for; the CPU folds them in when the pool is reused.
+// VICTORY_METAL_MESH_CV_POOL=<MB> sizes each pool (default 256).
+struct cv_job {
+    u64 rec_gpu, cargs_gpu, vslot_gpu;
+    uint32_t block, group_vertices, out_at, disp_off, draw_off, vgroup_bytes, igroup_bytes, _pad[3];
+};
+_Static_assert(sizeof(struct cv_job) == 64, "cv_job must match MSL CvJob (64 bytes)");
+struct cv_pool_info { u64 gpu, bytes; uint32_t n, _pad[3]; };
+_Static_assert(sizeof(struct cv_pool_info) == 32, "cv_pool_info must match MSL CvPool (32 bytes)");
+// What the pass encodes per job: the twin's compute pipeline, heaps, arguments' place in the TLAB, threads, and the
+// job's 64 bytes of scratch (dispatch arguments, draw arguments at +16 [20 B], the vertex program's argument at +40).
+struct cv_enc { u64 pipe, h0, h1, toff, threads, area; };
+static const char *CV_SOURCE =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct CvJob { ulong rec_gpu; ulong cargs_gpu; ulong vslot_gpu; uint block, group_vertices, out_at, disp_off, draw_off, vgroup_bytes, igroup_bytes, p0, p1, p2; };\n"
+    "struct CvPool { ulong gpu; ulong bytes; uint n, q0, q1, q2; };\n"
+    "kernel void cv_prep(device const CvJob *jobs [[buffer(0)]], device atomic_uint *ctr [[buffer(1)]],\n"
+    "                    device uchar *scratch [[buffer(2)]], constant CvPool &pool [[buffer(3)]],\n"
+    "                    uint id [[thread_position_in_grid]]) {\n"
+    "    if (id >= pool.n) return;\n"
+    "    CvJob j = jobs[id];\n"
+    "    device const uint *rec = (device const uint *)j.rec_gpu;\n"
+    "    uint gx = rec[0], gy = rec[1], gz = rec[2];\n"
+    "    ulong g64 = ulong(gx) * ulong(gy) * ulong(gz);\n"
+    "    uint g = uint(min(g64, 0xfffffffful));\n"
+    "    bool indexed = j.igroup_bytes != 0u;\n"
+    "    ulong vbytes = indexed ? ((32ul + g64 * ulong(j.vgroup_bytes) + 15ul) & ~15ul) : 0ul;\n"
+    "    ulong bytes = indexed ? (vbytes + g64 * ulong(j.igroup_bytes)) : (16ul + g64 * ulong(j.block));\n"
+    "    uint units = uint(min((bytes + 255ul) / 256ul, 0xfffffffful));\n"
+    "    uint cap = uint(pool.bytes / 256ul), at = 0u;\n"
+    "    bool fits = false;\n"
+    "    if (g != 0u) {\n"
+    "        uint cur = atomic_load_explicit(ctr, memory_order_relaxed);\n"
+    "        if (units <= cap && cur <= cap - units) {\n"
+    "            at = atomic_fetch_add_explicit(ctr, units, memory_order_relaxed);\n"
+    "            fits = at <= cap - units;\n"
+    "            if (!fits) atomic_fetch_sub_explicit(ctr, units, memory_order_relaxed);\n"
+    "        }\n"
+    "        if (!fits) at = 0u;\n"
+    "        if (!fits) atomic_fetch_add_explicit(ctr + 1, 1u, memory_order_relaxed);\n"
+    "        atomic_fetch_max_explicit(ctr + 2, g, memory_order_relaxed);\n"
+    "        atomic_fetch_add_explicit(ctr + 3, 1u, memory_order_relaxed);\n"
+    "        atomic_fetch_add_explicit(ctr + 4, min(g, 65535u), memory_order_relaxed);\n"
+    "        atomic_fetch_add_explicit(ctr + 5, uint(min((bytes + 1023ul) / 1024ul, 0xfffffffful)), memory_order_relaxed);\n"
+    "    }\n"
+    "    ulong region_off = ulong(at) * 256ul;\n"
+    "    ulong region = pool.gpu + region_off;\n"
+    "    if (fits) {\n"
+    "        device uint *hdr = (device uint *)region;\n"
+    "        hdr[0] = gx; hdr[1] = gy; hdr[2] = gz; hdr[3] = indexed ? uint(vbytes) : 0u;\n"
+    "    }\n"
+    "    device uint *disp = (device uint *)(scratch + j.disp_off);\n"
+    "    device uint *draw = (device uint *)(scratch + j.draw_off);\n"
+    "    disp[0] = fits ? gx : 0u; disp[1] = fits ? gy : 0u; disp[2] = fits ? gz : 0u;\n"
+    "    if (indexed) {\n"
+    "        draw[0] = fits ? g * j.group_vertices : 0u;\n"
+    "        draw[1] = 1u;\n"
+    "        draw[2] = fits ? uint((region_off + vbytes) / 4ul) : 0u;\n"
+    "        draw[3] = 0u; draw[4] = 0u;\n"
+    "    } else {\n"
+    "        draw[0] = fits ? g * j.group_vertices : 0u; draw[1] = 1u; draw[2] = 0u; draw[3] = 0u;\n"
+    "    }\n"
+    "    *(device ulong *)j.vslot_gpu = region;\n"
+    "    *(device ulong *)(j.cargs_gpu + ulong(j.out_at)) = region;\n"
+    "}\n";
+static id<MTLComputePipelineState> cv_prep_pipeline(void)
+{
+    static id<MTLComputePipelineState> made;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSError *e = nil;
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:CV_SOURCE] options:nil error:&e];
+        id<MTLFunction> f = [l newFunctionWithName:@"cv_prep"];
+        made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+        if (!made) fprintf(stderr, "victory_metal: mesh cv prep did not build: %s\n", e.localizedDescription.UTF8String ?: "?");
+    });
+    return made;
+}
+static u64 cv_pool_bytes(void)
+{
+    static u64 bytes;
+    if (!bytes) {
+        const char *e = getenv("VICTORY_METAL_MESH_CV_POOL");
+        u64 mb = e ? strtoull(e, NULL, 10) : 0;
+        bytes = (mb ? mb : 256) << 20;
+    }
+    return bytes;
+}
+#define CV_POOLS 24
+static __strong id<MTLBuffer> cv_pool[CV_POOLS], cv_ctr[CV_POOLS];
+static u64 cv_pool_serial[CV_POOLS];
+static _Atomic u64 cv_drawn, cv_drawn_idx, cv_left, cv_jobs, cv_passes, cv_overflow, cv_high, cv_no_pool, cv_pools;
+static _Atomic u64 cv_gmax, cv_gjobs, cv_gsum, cv_want_kb, cv_want_high, cv_cbs, cv_grown, cv_pool_target;
+static void make_resident(id<MTLAllocation> allocation);
+// A pool for the command buffer being encoded (stamped with its serial at commit); -1 only on allocation/timeout failure.
+static int cv_pool_get(u64 done_serial)
+{
+    u64 base_bytes = cv_pool_bytes(), max_bytes = 4 * base_bytes;
+    u64 target = atomic_load(&cv_pool_target);
+    if (target < base_bytes) { target = base_bytes; atomic_store(&cv_pool_target, target); }
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < CV_POOLS; i++) {
+            if (cv_pool[i] && cv_pool_serial[i] <= done_serial) {
+                uint32_t *c = (uint32_t *)cv_ctr[i].contents;
+                u64 used = (u64)c[0] * 256;
+                if (used > atomic_load(&cv_high)) atomic_store(&cv_high, used);
+                if (c[1]) {
+                    atomic_fetch_add(&cv_overflow, c[1]);
+                    cv_note_hold();
+                }
+                if (c[2] > atomic_load(&cv_gmax)) atomic_store(&cv_gmax, c[2]);
+                if (c[5] > atomic_load(&cv_want_high)) atomic_store(&cv_want_high, c[5]);
+                if (c[3]) {
+                    atomic_fetch_add(&cv_gjobs, c[3]);
+                    atomic_fetch_add(&cv_gsum, c[4]);
+                    atomic_fetch_add(&cv_want_kb, c[5]);
+                    atomic_fetch_add(&cv_cbs, 1);
+                }
+                // Raise the global pool target when any pool overflows or exceeds 75% (or asked > 75%),
+                // so every subsequent pool upgrades immediately instead of each overflowing once.
+                u64 len = cv_pool[i].length;
+                u64 want_bytes = (u64)c[5] * 1024ull;
+                if (c[1] || used > len - len / 4 || want_bytes > len - len / 4) {
+                    u64 need = len * 2;
+                    while (need < want_bytes + want_bytes / 2 && need < max_bytes) need *= 2;
+                    if (need > max_bytes) need = max_bytes;
+                    u64 cur_t = atomic_load(&cv_pool_target);
+                    while (need > cur_t && !atomic_compare_exchange_weak(&cv_pool_target, &cur_t, need)) {}
+                    target = atomic_load(&cv_pool_target);
+                }
+                if (len < target) {
+                    id<MTLBuffer> bigger = [device newBufferWithLength:target options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
+                    if (bigger) {
+                        bigger.label = @"victory mesh cv pool";
+                        make_resident(bigger);
+                        os_unfair_lock_lock(&residency_lock);
+                        [residency removeAllocation:cv_pool[i]];
+                        residency_dirty = 1;
+                        os_unfair_lock_unlock(&residency_lock);
+                        cv_pool[i] = bigger;
+                        atomic_fetch_add(&cv_grown, 1);
+                    }
+                }
+                memset(c, 0, 6 * sizeof *c);
+                cv_pool_serial[i] = ~0ull;
+                return i;
+            }
+        }
+        if (pass == 0) {
+            for (int i = 0; i < CV_POOLS; i++) {
+                if (cv_pool[i]) continue;
+                cv_pool[i] = [device newBufferWithLength:target options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
+                cv_ctr[i] = [device newBufferWithLength:256 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+                if (!cv_pool[i] || !cv_ctr[i]) { cv_pool[i] = nil; cv_ctr[i] = nil; break; }
+                cv_pool[i].label = @"victory mesh cv pool";
+                memset(cv_ctr[i].contents, 0, 256);
+                make_resident(cv_pool[i]);
+                make_resident(cv_ctr[i]);
+                atomic_fetch_add(&cv_pools, 1);
+                cv_pool_serial[i] = ~0ull;
+                return i;
+            }
+            // All pools in flight: wait briefly for the oldest committed pool instead of falling back mid-frame.
+            u64 min_s = ~0ull;
+            for (int i = 0; i < CV_POOLS; i++)
+                if (cv_pool[i] && cv_pool_serial[i] < min_s) min_s = cv_pool_serial[i];
+            if (min_s < ~0ull) {
+                for (int w = 0; w < 2000 && (done_serial = done_upto()) < min_s; w++) usleep(100);
+                if (done_serial >= min_s) continue;
+            }
+            break;
+        }
+    }
+    atomic_fetch_add(&cv_no_pool, 1);
+    cv_note_hold();
+    return -1;
+}
+// Every 10 s while twins draw: what they did.
+static void cv_report(void)
+{
+    static u64 last;
+    u64 t = now_ns();
+    if (!last) { last = t; return; }
+    if (t - last < 10000000000ull) return;
+    last = t;
+    u64 d = atomic_exchange(&cv_drawn, 0), l = atomic_exchange(&cv_left, 0), j = atomic_exchange(&cv_jobs, 0);
+    u64 di = atomic_exchange(&cv_drawn_idx, 0);
+    u64 p = atomic_exchange(&cv_passes, 0), o = atomic_exchange(&cv_overflow, 0), n = atomic_exchange(&cv_no_pool, 0);
+    u64 hf = atomic_exchange(&cv_held_frames, 0), hd = atomic_exchange(&cv_holds, 0);
+    if (!d && !l && !j && !hd) return;
+    u64 gj = atomic_exchange(&cv_gjobs, 0), gs = atomic_exchange(&cv_gsum, 0), wk = atomic_exchange(&cv_want_kb, 0);
+    u64 cbs = atomic_exchange(&cv_cbs, 0), gm = atomic_exchange(&cv_gmax, 0), wh = atomic_exchange(&cv_want_high, 0);
+    fprintf(stderr, "victory_metal: mesh cv (10 s): %llu twin draws (%llu indexed; %llu jobs in %llu passes), %llu mesh draws left as mesh "
+            "(barrier, args or records), overflowed %llu, no pool %llu; pools %llu of %llu MB, high-water %.1f MB; "
+            "records with groups %llu: mean %.1f groups, most %llu; asked %.1f MB per command buffer (%llu), most %.1f MB; "
+            "pools grown %llu; gate: %llu holds, %llu frames held, live %d\n",
+            d, di, j, p, l, o, n, (u64)atomic_load(&cv_pools), cv_pool_bytes() >> 20, atomic_load(&cv_high) / 1048576.0,
+            gj, gj ? (double)gs / gj : 0.0, gm, cbs ? wk / 1024.0 / cbs : 0.0, cbs, wh / 1024.0,
+            (u64)atomic_load(&cv_grown), hd, hf, atomic_load(&cv_gate_live));
+}
 
 // Dispatches `n_jobs` clamp_job entries written at `scratch + jobs_off`.
 // VICTORY_METAL_RELAX_FENCE=1. Every encoder waits for the one before on `fence`, which keeps all work in order. D3D12
@@ -3961,13 +4404,29 @@ static int clamp_ahead_on(void)
     if (on < 0) { const char *e = getenv("VICTORY_METAL_CLAMP_AHEAD"); on = e && strcmp(e, "0") != 0; }
     return on && ab_keep();
 }
+// VICTORY_METAL_CV_AHEAD=1 (needs VICTORY_METAL_CLAMP_AHEAD=1; VICTORY_METAL_MESH_CV).
+static _Atomic u64 cv_ahead_skips;
+static int cv_ahead_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("VICTORY_METAL_CV_AHEAD"); on = e && strcmp(e, "0") != 0; }
+    return on && clamp_ahead_on();
+}
+// VICTORY_METAL_MESH_CV_LEAN=1: skip redundant native mesh PSO binds, stage-2 mesh arg TLAB copies,
+// and full setVertexBuffer binds on consecutive twin draws in live twin frames.
+static int cv_lean_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("VICTORY_METAL_MESH_CV_LEAN"); on = e && strcmp(e, "0") != 0; }
+    return on;
+}
 // Commands that may lie in a pass, or between passes, that the clamp before an earlier pass covers.
 static int clamp_ahead_op(u64 op, const u64 *cmd)
 {
     switch (op) {
     case K_RENDER_PIPELINE: case K_RASTER: case K_VIEWPORTS: case K_SCISSORS: case K_BLEND_COLOR: case K_STENCIL_REF:
     case K_ARGS: case K_DRAW: case K_DRAW_INDEXED: case K_DRAW_MESH: case K_DRAW_GEOMETRY: case K_VERTEX_BUFFERS:
-    case K_EXPAND_RECTS_INDIRECT:
+    case K_EXPAND_RECTS_INDIRECT: case K_MESH_CV:
         return 1;
     case K_INDIRECT:
         return cmd[1] != 2;  // a draw, not a dispatch
@@ -3990,11 +4449,57 @@ static uint32_t pass_draw_kinds(const u64 *w, u64 words, u64 start)
             u64 ik = w[i + 1];
             if (ik == 3) f |= 1u;
             else if (ik == 4 || ik == 5) f |= 2u;
-            else if (ik < 2) f |= 4u;
+            else if (ik < 2 || ik == 6) f |= 4u;
         }
         i += l;
     }
     return f;
+}
+// VICTORY_METAL_SKIP_EMPTY_PASS=1 (off by default): skip truly empty render passes
+// (no clears, no DontCare->Store, no draws, no barriers/copies/writes) without
+// opening an MTLRenderCommandEncoder or breaking open compute/blit encoders.
+static int skip_empty_pass_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("VICTORY_METAL_SKIP_EMPTY_PASS");
+        on = e && e[0] && strcmp(e, "0") && strcmp(e, "off") && strcmp(e, "false");
+        if (on) fprintf(stderr, "victory_metal: VICTORY_METAL_SKIP_EMPTY_PASS=1: truly empty render passes (no clears, no draws, no barriers) are skipped\n");
+    }
+    return on;
+}
+static _Atomic u64 empty_passes_skipped = 0;
+// If the K_PASS at `o` (commands starting at `start`) has no clears, no DontCare->Store,
+// and only render-pass-local state commands up to K_END_PASS, returns the index of its
+// K_END_PASS word; otherwise returns 0.
+static u64 empty_pass_end(const u64 *o, const u64 *w, u64 words, u64 start)
+{
+    for (int q = 0; q < 8; q++) {
+        if (!o[5 * q]) continue;
+        u64 load = (o[5 * q + 2] & 0xff) % 3, store = (o[5 * q + 2] >> 8) & 0xff;
+        if (load == 1 || (load == 2 && store == 0)) return 0;
+    }
+    if (o[40]) {
+        u64 load = (o[42] & 0xff) % 3, store = (o[42] >> 8) & 0xff;
+        if (load == 1 || (load == 2 && store == 0)) return 0;
+    }
+    if (o[44]) {
+        u64 load = (o[46] & 0xff) % 3, store = (o[46] >> 8) & 0xff;
+        if (load == 1 || (load == 2 && store == 0)) return 0;
+    }
+    for (u64 i = start; i < words;) {
+        u64 h = w[i], l = (h >> 16) & 0xffff, k = h & 0xffff;
+        if (l == 0) return 0;
+        if (k == K_END_PASS) return i;
+        if (k == K_RENDER_PIPELINE || k == K_RASTER || k == K_VIEWPORTS || k == K_SCISSORS
+            || k == K_BLEND_COLOR || k == K_STENCIL_REF || k == K_VERTEX_BUFFERS
+            || (k == K_ARGS && l == 6 && w[i + 1] != 4)) {
+            i += l;
+            continue;
+        }
+        return 0;
+    }
+    return 0;
 }
 // VICTORY_METAL_GPU_TIMES: ExecuteIndirect commands and the record slots encoded for them, by kind (0 draw, 1 indexed draw,
 // 2 dispatch, 3 mesh, 4-5 geometry): one Metal draw or dispatch is encoded per slot (the title's most records), the
@@ -4005,15 +4510,18 @@ static _Atomic u64 ind_cmds[6], ind_slots[6];
 static u64 clamp_ahead_end(const u64 *w, u64 words, u64 start, u64 *own_end)
 {
     u64 i = start;
+    int inner_bar = 0;
     *own_end = start;
     while (i < words) {
         u64 h = w[i], l = (h >> 16) & 0xffff;
         if (l == 0) return i;
         if ((h & 0xffff) == K_END_PASS || (h & 0xffff) == K_PASS) break;
+        if ((h & 0xffff) == K_BARRIER) inner_bar = 1;
         i += l;
     }
     u64 end = i;
     *own_end = i;
+    if (inner_bar) return end;
     while (i < words) {
         u64 j = i;
         // Between passes: the pass end, then state only.
@@ -4041,15 +4549,27 @@ static u64 clamp_ahead_end(const u64 *w, u64 words, u64 start, u64 *own_end)
 
 static void dispatch_clamp_batch(id<MTLComputeCommandEncoder> compute, id<MTLBuffer> scratch, u64 jobs_off, u64 n_jobs)
 {
-    id<MTLComputePipelineState> p = clamp_batch_pipeline();
-    if (!p || !scratch || !n_jobs) return;
+    if (!scratch || !n_jobs) return;
+    // Most game batches contain one indirect record per job. Pack these across SIMD lanes
+    // instead of issuing a 64-thread group with two barriers for each individual record.
+    id<MTLComputePipelineState> p = clamp_batch_pipeline(true);
+    bool single = p != nil;
+    if (single) {
+        const struct clamp_job *jobs = (const struct clamp_job *)((const uint8_t *)scratch.contents + jobs_off);
+        for (u64 i = 0; i < n_jobs; ++i) {
+            if (jobs[i].records != 1) { single = false; break; }
+        }
+    }
+    if (!single) p = clamp_batch_pipeline(false);
+    if (!p) return;
     [compute setComputePipelineState:p];
     [compute setBuffer:scratch offset:jobs_off atIndex:0];
     [compute setBuffer:scratch offset:0 atIndex:1];
     [compute setBuffer:scratch offset:0 atIndex:2];
     id<MTLBuffer> stats_buf = ind_stats_buffer();
     if (stats_buf) [compute setBuffer:stats_buf offset:0 atIndex:3];
-    [compute dispatchThreadgroups:MTLSizeMake(n_jobs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    if (single) [compute dispatchThreads:MTLSizeMake(n_jobs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    else [compute dispatchThreadgroups:MTLSizeMake(n_jobs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 }
 
 // What the converter's emulated stages read at buffer 5 (object and mesh).
@@ -4455,18 +4975,27 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
             fprintf(stderr, "%s\n", line);
         }
         if (gt.last_ns) {
-            // The 12 pipelines with the most compute time.
-            char line[1400]; int n = snprintf(line, sizeof line, "victory_metal: compute by pipeline (5 s):");
-            for (int r = 0; r < 12; r++) {
-                int best = -1;
-                for (int j = 0; j < 1024; j++)
-                    if (gt.bp[j].pipe && gt.bp[j].ms >= 0 && (best < 0 || gt.bp[j].ms > gt.bp[best].ms)) best = j;
-                if (best < 0 || n > (int)sizeof line - 80) break;
-                n += snprintf(line + n, sizeof line - n, " %#llx %.0f ms %llu enc %llu disp;", gt.bp[best].pipe, gt.bp[best].ms,
-                              gt.bp[best].enc, gt.bp[best].calls);
-                gt.bp[best].ms = -1;
+            u64 sk = atomic_exchange(&empty_passes_skipped, 0);
+            if (sk) fprintf(stderr, "victory_metal: empty render passes skipped (5 s): %llu\n", sk);
+        }
+        if (gt.last_ns) {
+            // Up to 64 pipelines with the most compute time (12 per line for vm-gputimes.py).
+            for (int chunk = 0; chunk < 64; chunk += 12) {
+                char line[1400]; int n = snprintf(line, sizeof line, "victory_metal: compute by pipeline (5 s):");
+                int any = 0;
+                for (int r = 0; r < 12 && chunk + r < 64; r++) {
+                    int best = -1;
+                    for (int j = 0; j < 1024; j++)
+                        if (gt.bp[j].pipe && gt.bp[j].ms >= 0 && (best < 0 || gt.bp[j].ms > gt.bp[best].ms)) best = j;
+                    if (best < 0 || gt.bp[best].ms < 0.5 || n > (int)sizeof line - 80) break;
+                    n += snprintf(line + n, sizeof line - n, " %#llx %.0f ms %llu enc %llu disp;", gt.bp[best].pipe, gt.bp[best].ms,
+                                  gt.bp[best].enc, gt.bp[best].calls);
+                    gt.bp[best].ms = -1;
+                    any = 1;
+                }
+                if (!any) break;
+                fprintf(stderr, "%s\n", line);
             }
-            fprintf(stderr, "%s\n", line);
         }
         if (gt.last_ns) {
             // The 10 pipelines with the most back-to-back pairs.
@@ -4480,6 +5009,10 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                 gt_pairs[best].with_bar = gt_pairs[best].without = 0;
             }
             fprintf(stderr, "%s\n", line);
+        }
+        if (gt.last_ns) {
+            u64 sk = atomic_exchange(&empty_passes_skipped, 0);
+            if (sk) fprintf(stderr, "victory_metal: empty render passes skipped (5 s): %llu\n", sk);
         }
         memset(gt_pairs, 0, sizeof gt_pairs);
         if (gt.last_ns) {
@@ -4506,8 +5039,8 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
             rf_relaxed_rr = rf_rr_bar = rf_rr_shared = 0;
             rf_pass_bar = rf_relaxed_rc = rf_rc_ended = 0;
             if (clamp_ahead_on() && n < (int)sizeof line - 80)
-                n += snprintf(line + n, sizeof line - n, " clamp ahead: %llu clamps took later passes, %llu passes needed none;",
-                              atomic_exchange(&clamp_ahead_scans, 0), atomic_exchange(&clamp_ahead_skips, 0));
+                n += snprintf(line + n, sizeof line - n, " clamp ahead: %llu clamps took later passes, %llu passes needed none, %llu ran their twins ahead;",
+                              atomic_exchange(&clamp_ahead_scans, 0), atomic_exchange(&clamp_ahead_skips, 0), atomic_exchange(&cv_ahead_skips, 0));
             if (indirect_barrier_on() && n < (int)sizeof line - 80)
                 n += snprintf(line + n, sizeof line - n, " indirect barrier: %llu dispatch clamps kept their encoder;",
                               atomic_exchange(&indirect_barriers, 0));
@@ -4515,6 +5048,10 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                 n += snprintf(line + n, sizeof line - n, " c>r with no title barrier %llu x %.1f us = %.0f ms;", gt.gap_nobar_n,
                               gt.gap_nobar_ms * 1000.0 / (double)gt.gap_nobar_n, gt.gap_nobar_ms);
             fprintf(stderr, "%s\n", line);
+        }
+        if (gt.last_ns) {
+            u64 sk = atomic_exchange(&empty_passes_skipped, 0);
+            if (sk) fprintf(stderr, "victory_metal: empty render passes skipped (5 s): %llu\n", sk);
         }
         if (gt.last_ns) {
             static const char *cn[4] = {"no draws", "vertex", "mesh", "geometry"};
@@ -4525,6 +5062,10 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                               gt.cls_gap_n[0][c], gt.cls_gap_n[0][c] ? gt.cls_gap_ms[0][c] * 1000.0 / (double)gt.cls_gap_n[0][c] : 0.0,
                               gt.cls_gap_n[1][c], gt.cls_gap_n[1][c] ? gt.cls_gap_ms[1][c] * 1000.0 / (double)gt.cls_gap_n[1][c] : 0.0);
             fprintf(stderr, "%s\n", line);
+        }
+        if (gt.last_ns) {
+            u64 sk = atomic_exchange(&empty_passes_skipped, 0);
+            if (sk) fprintf(stderr, "victory_metal: empty render passes skipped (5 s): %llu\n", sk);
         }
         if (gt.last_ns) {
             char line[1400]; int n = snprintf(line, sizeof line, "victory_metal: mesh-stage time by mesh pipeline (5 s, the gap before each mesh pass split by draws):");
@@ -4539,6 +5080,10 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
             }
             fprintf(stderr, "%s\n", line);
         }
+        if (gt.last_ns) {
+            u64 sk = atomic_exchange(&empty_passes_skipped, 0);
+            if (sk) fprintf(stderr, "victory_metal: empty render passes skipped (5 s): %llu\n", sk);
+        }
         memset(gt.mpt, 0, sizeof gt.mpt);
         if (gt.last_ns) {
             char line[900]; int n = snprintf(line, sizeof line, "victory_metal: GPU time by title queue (5 s, encoder time):");
@@ -4552,6 +5097,10 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
             }
             fprintf(stderr, "%s\n", line);
         }
+        if (gt.last_ns) {
+            u64 sk = atomic_exchange(&empty_passes_skipped, 0);
+            if (sk) fprintf(stderr, "victory_metal: empty render passes skipped (5 s): %llu\n", sk);
+        }
         memset(gt.qt_ms, 0, sizeof gt.qt_ms); memset(gt.qt_n, 0, sizeof gt.qt_n);
         if (gt.last_ns) {
             char line[400]; int n = snprintf(line, sizeof line, "victory_metal: ExecuteIndirect (5 s, commands / record slots encoded):");
@@ -4561,6 +5110,10 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                 if (c && n < (int)sizeof line - 60) n += snprintf(line + n, sizeof line - n, " %s %llu / %llu;", ik[j], c, sl);
             }
             fprintf(stderr, "%s\n", line);
+        }
+        if (gt.last_ns) {
+            u64 sk = atomic_exchange(&empty_passes_skipped, 0);
+            if (sk) fprintf(stderr, "victory_metal: empty render passes skipped (5 s): %llu\n", sk);
         }
         id<MTLBuffer> stats_buf = ind_stats_buffer();
         if (stats_buf) {
@@ -4648,7 +5201,13 @@ static NTSTATUS submit(void *p)
         int start_bar = 1;                     // the newest encoder's start: a title barrier since the one before began
 #define GT_ENC_START() do { if (gt_sb) { if (enc_seen) atomic_fetch_add(enc_bar ? &gt_enc_after_bar : &gt_enc_no_bar, 1); start_bar = !enc_seen || enc_bar; enc_seen = 1; enc_bar = 0; } } while (0)
         int cur_ctlab = 0, cur_rtlab[4] = {0, 0, 0, 0};
-        u64 cur_rpipe = 0, cur_rdstate = ~0ull, cur_rh[4][2] = {{0}};
+        u64 cur_rpipe = 0, cur_rpipe_bound = 0, cur_rdstate = ~0ull, cur_rh[4][2] = {{0}};
+        int cur_rvbuf_scratch = 0;
+        const u64 *pending_mesh_args = NULL;
+        const int cv_lean = cv_lean_on();
+        u64 cv_bound = 0; int cv_used_in_pass = 0;  // VICTORY_METAL_MESH_CV: the twin pipeline set (0: none); its pool is in use
+        u64 cv_next = 0;                         // the K_MESH_CV just seen: the twin's vertex + pixel pipeline
+        int cv_next_indexed = 0;                 // whether cv_next draws indexed triangles
         u64 cur_raster[7] = {0}, cur_blend[2] = {0}, cur_sref[2] = {0};
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
         int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0;
@@ -4671,7 +5230,28 @@ static NTSTATUS submit(void *p)
         }
         u64 pass_w = 0, pass_h = 0;
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
-#define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; } while (0)
+#define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rpipe_bound = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_rvbuf_scratch = 0; pending_mesh_args = NULL; cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cv_bound = 0; cv_used_in_pass = 0; } while (0)
+// VICTORY_METAL_MESH_CV: the title's pipeline (and any deferred mesh args under MESH_CV_LEAN) back after a twin's draws.
+#define CV_RESTORE { \
+    if (render && cur_rpipe && (cv_bound || (cv_lean && cur_rpipe_bound != cur_rpipe))) { \
+        if (nbg_on()) [render setRenderPipelineState:nbg_pick(cur_rpipe)]; else [render setRenderPipelineState:OBJ(cur_rpipe)]; \
+        cur_rpipe_bound = cur_rpipe; cv_bound = 0; \
+        if (enc_status) [render insertDebugSignpost:[NSString stringWithFormat:@"pipe %#llx", cur_rpipe]]; \
+    } \
+    if (pending_mesh_args && render) { \
+        const u64 *mo = pending_mesh_args; pending_mesh_args = NULL; \
+        const void *mbytes = (const void *)(uintptr_t)mo[1]; \
+        int muse_tlab = (tlab_ptr && mo[2] && tlab_used + mo[2] <= tlab_cap); \
+        u64 mtoff = 0; \
+        if (muse_tlab) { mtoff = tlab_used; memcpy(tlab_ptr + mtoff, mbytes, mo[2]); tlab_used += (mo[2] + 15) & ~15ull; } \
+        if (mo[3] && cur_rh[2][0] != mo[3]) { [render setMeshBuffer:OBJ(mo[3]) offset:0 atIndex:0]; cur_rh[2][0] = mo[3]; } \
+        if (mo[4] && cur_rh[2][1] != mo[4]) { [render setMeshBuffer:OBJ(mo[4]) offset:0 atIndex:1]; cur_rh[2][1] = mo[4]; } \
+        if (muse_tlab) { \
+            if (!cur_rtlab[2]) { [render setMeshBuffer:tlab offset:mtoff atIndex:2]; cur_rtlab[2] = 1; } \
+            else [render setMeshBufferOffset:mtoff atIndex:2]; \
+        } else { [render setMeshBytes:mbytes length:mo[2] atIndex:2]; cur_rtlab[2] = 0; } \
+    } \
+}
 #define END_COMPUTE if (compute) { rf_c_relaxed = 0; [compute updateFence:fence]; if (rf_on() && rf_last_slot >= 0) [compute updateFence:rf_fence[rf_last_slot]]; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_conc = 0; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { [blit updateFence:fence]; if (rf_on() && rf_last_slot >= 0) [blit updateFence:rf_fence[rf_last_slot]]; [blit endEncoding]; blit = nil; }
 #define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; if (rf_on() && rf_last_slot >= 0) [render updateFence:rf_fence[rf_last_slot] afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
@@ -4712,7 +5292,10 @@ static NTSTATUS submit(void *p)
         // shared buffers in one pass so dispatches/draws use `setBufferOffset:`
         // instead of per-call `setBytes:`.
         u64 indirect = 0, scratch_bytes = 16, tlab_bytes = 0;
-        u64 rect_expands = 0, rect_scratch_bytes = 0;
+        u64 rect_expands = 0, rect_scratch_bytes = 0, cv_records = 0, draw_mesh_total = 0;
+        // A hold anywhere in this submission selects native draws for the whole submission.
+        // Depth and colour draws in it may otherwise disagree before the next present closes the gate.
+        int cv_live_now = atomic_load(&cv_gate_live);
         for (u64 i = 0; i < a->words;) {
             u64 h = w[i], k = h & 0xffff, l = (h >> 16) & 0xffff;
             if (l == 0) break;
@@ -4722,9 +5305,14 @@ static NTSTATUS submit(void *p)
                 tlab_bytes += (w[i + 3] + 15) & ~15ull;
             } else if (k == K_INDIRECT && l == 17) {
                 indirect++;
-                u64 rec_bytes = w[i + 1] >= 4 ? 32 : 20;
+                u64 rec_bytes = (w[i + 1] == 4 || w[i + 1] == 5) ? 32 : 20;
                 scratch_bytes += ((w[i + 5] * rec_bytes + 15) & ~15ull) + sizeof(struct clamp_job);
                 if (w[i + 1] == 2) tlab_bytes += (w[i + 13] + 15) & ~15ull;
+            } else if (k == K_DRAW_MESH && l == 7) {
+                draw_mesh_total++;
+            } else if (k == K_MESH_CV && l == 8 && cv_live_now) {
+                if (w[i + 1]) cv_records++;
+                else cv_live_now = 0;
             } else if (k == K_EXPAND_RECTS_INDIRECT && l >= 9) {
                 rect_expands++;
                 u64 out_b = w[i + 5] * 6ull * (w[i + 4] & 0xffffffffu);
@@ -4732,6 +5320,8 @@ static NTSTATUS submit(void *p)
             }
             i += l;
         }
+        if (cv_live_now) scratch_bytes += cv_records * (sizeof(struct cv_job) + 64 + 16);
+        else cv_records = 0;
         id<MTLBuffer> rect_scratch = rect_scratch_bytes > 0 ? rect_expand_scratch_buf(rect_scratch_bytes) : nil;
         u64 *rect_offs = rect_expands ? calloc(rect_expands, sizeof(u64)) : NULL;
         u64 rect_scratch_used = 0, rect_seen = 0, rect_prepped = 0;
@@ -4739,10 +5329,15 @@ static NTSTATUS submit(void *p)
         static __strong id<MTLBuffer> scratch_buf[32];
         id<MTLBuffer> scratch = nil;
         int scratch_slot = -1;
-        u64 *clamped_at = NULL, scratch_used = 16, indirect_seen = 0;
+        u64 *clamped_at = NULL, scratch_used = 16, indirect_seen = 0, draw_mesh_seen = 0;
+        u64 *cv_at = NULL;     // VICTORY_METAL_MESH_CV: per K_INDIRECT, its twin job's 64 bytes in scratch (0: none)
+        u64 *cv_dm_at = NULL;  // VICTORY_METAL_MESH_CV: per K_DRAW_MESH, its twin job's 64 bytes in scratch (0: none)
+        int cv_slot = -1;      // and the command buffer's pool
         u64 ahead_until = 0;  // VICTORY_METAL_CLAMP_AHEAD: the passes starting before here were clamped by an earlier one
-        u64 done_serial = (indirect || tlab_bytes) ? done_upto() : 0;
-        if (indirect) {
+        u64 cv_ahead_until = 0;  // VICTORY_METAL_CV_AHEAD: the passes starting before here had their twin jobs run by an earlier one
+        const int cv_ahead = cv_ahead_on();
+        u64 done_serial = (indirect || tlab_bytes || cv_records) ? done_upto() : 0;
+        if (indirect || cv_records) {
             for (int i = 0; i < 32; i++) {
                 if (scratch_buf[i] && scratch_serial[i] <= done_serial && scratch_buf[i].length >= scratch_bytes) {
                     scratch = scratch_buf[i];
@@ -4765,7 +5360,9 @@ static NTSTATUS submit(void *p)
                 }
             }
             if (scratch) memset(scratch.contents, 0, 16);
-            clamped_at = calloc(indirect, sizeof(u64));
+            if (indirect) clamped_at = calloc(indirect, sizeof(u64));
+            if (cv_records && indirect) cv_at = calloc(indirect, sizeof(u64));
+            if (cv_records && draw_mesh_total) cv_dm_at = calloc(draw_mesh_total, sizeof(u64));
         }
         static u64 tlab_serial[32];
         static __strong id<MTLBuffer> tlab_buf[32];
@@ -4773,7 +5370,7 @@ static NTSTATUS submit(void *p)
         uint8_t *tlab_ptr = NULL;
         u64 tlab_cap = 0, tlab_used = 0;
         int tlab_slot = -1;
-        if ((indirect || tlab_bytes) && done_order_mode()) {  // VICTORY_METAL_DONE_ORDER: how often the race is on
+        if ((indirect || tlab_bytes) && done_order_diagnostics) {
             u64 sv = event.signaledValue, hc = atomic_load(&hd_contig);
             atomic_fetch_add(&do_checks, 1);
             if (sv > hc) {
@@ -4845,7 +5442,12 @@ static NTSTATUS submit(void *p)
             case K_INDIRECT: {
                 if (len != 17) { ok = 0; break; }
                 u64 k = indirect_seen++, records = o[4];
-                if (gt_sb && o[0] < 6) { atomic_fetch_add(&ind_cmds[o[0]], 1); atomic_fetch_add(&ind_slots[o[0]], records); }
+                u64 cv_render = cv_next;  // VICTORY_METAL_MESH_CV: the K_MESH_CV just before this one, if any
+                int cv_indexed = cv_next_indexed;
+                cv_next = 0;
+                cv_next_indexed = 0;
+                u64 st_k = (o[0] == 6) ? 0 : o[0];
+                if (gt_sb && st_k < 6) { atomic_fetch_add(&ind_cmds[st_k], 1); atomic_fetch_add(&ind_slots[st_k], records); }
                 if (!records) break;
                 u64 off = ~0ull;
                 if (o[0] == 2) {
@@ -4948,6 +5550,43 @@ static NTSTATUS submit(void *p)
                 off = clamped_at ? clamped_at[k] : 0;
                 if (!off || off == ~0ull) break;
                 render_dirty = 1;
+                if (o[0] == 3 && cv_render && cv_at && cv_at[k] && cv_slot >= 0) {
+                    // VICTORY_METAL_MESH_CV: what the twin's compute program wrote, as triangles.
+                    u64 area = cv_at[k];
+                    if (!cv_used_in_pass) {
+                        [render useResource:cv_pool[cv_slot] usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+                        cv_used_in_pass = 1;
+                    }
+                    pending_mesh_args = NULL;
+                    if ((cv_lean ? cur_rpipe_bound : cv_bound) != cv_render) {
+                        [render setRenderPipelineState:nbg_pick(cv_render)];
+                        cur_rpipe_bound = cv_render;
+                    }
+                    cv_bound = cv_render;
+                    if (cv_lean && cur_rvbuf_scratch) {
+                        [render setVertexBufferOffset:area + 40 atIndex:2];
+                    } else {
+                        [render setVertexBuffer:scratch offset:area + 40 atIndex:2];
+                        cur_rvbuf_scratch = 1;
+                    }
+                    cur_rtlab[0] = 0;
+                    if (cv_indexed) {
+                        [render drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                            indexType:MTLIndexTypeUInt32
+                                          indexBuffer:cv_pool[cv_slot]
+                                    indexBufferOffset:0
+                                       indirectBuffer:scratch
+                                 indirectBufferOffset:area + 16];
+                    } else {
+                        [render drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:scratch indirectBufferOffset:area + 16];
+                    }
+                    if (gt_cur && gt_cur->kind == 1) gt_cur->calls++;
+                    atomic_fetch_add(&cv_drawn, 1);
+                    if (cv_indexed) atomic_fetch_add(&cv_drawn_idx, 1);
+                    break;
+                }
+                if (o[0] == 3 && cv_render) atomic_fetch_add(&cv_left, 1);
+                CV_RESTORE
                 if (o[0] == 4 || o[0] == 5) {
                     uint32_t vertices = (uint32_t)o[8], prims = (uint32_t)o[9];
                     if (!vertices || !prims) break;
@@ -4972,7 +5611,7 @@ static NTSTATUS submit(void *p)
                 if (gt_cur && gt_cur->kind == 1) gt_cur->calls++;
                 for (u64 r = 0; r < records; r++) {
                     u64 rec = off + 20 * r;
-                    if (o[0] == 0 || (o[0] == 1 && rect_expanded_next))
+                    if (o[0] == 0 || o[0] == 6 || (o[0] == 1 && rect_expanded_next))
                         [render drawPrimitives:(MTLPrimitiveType)o[8] indirectBuffer:scratch indirectBufferOffset:rec];
                     else if (o[0] == 1)
                         [render drawIndexedPrimitives:(MTLPrimitiveType)o[8] indexType:o[9] ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
@@ -5080,6 +5719,16 @@ static NTSTATUS submit(void *p)
                 [blit fillBuffer:OBJ(o[0]) range:NSMakeRange(o[1], o[2]) value:(uint8_t)o[3]];
                 break;
             case K_PASS: {
+                if (len != 53) { ok = 0; break; }
+                if (!render && skip_empty_pass_on()) {
+                    u64 end_i = empty_pass_end(o, w, a->words, at + len);
+                    if (end_i) {
+                        atomic_fetch_add(&empty_passes_skipped, 1);
+                        at = end_i;
+                        len = (w[end_i] >> 16) & 0xffff;
+                        break;
+                    }
+                }
                 if (len >= 53) {
                     atomic_fetch_add(&bp_passes, 1);
                     if (adj) {
@@ -5149,7 +5798,7 @@ static NTSTATUS submit(void *p)
                             if ((h & 0xffff) == K_INDIRECT && l == 17) {
                                 const u64 *c = w + i + 1;
                                 if (c[0] != 2 && c[4] && c[1]) {
-                                    u64 rec_bytes = c[0] >= 4 ? 32 : 20;
+                                    u64 rec_bytes = (c[0] == 4 || c[0] == 5) ? 32 : 20;
                                     u64 out_off = scratch_used;
                                     scratch_used += (c[4] * rec_bytes + 15) & ~15ull;
                                     __unsafe_unretained id<MTLBuffer> inb = OBJ(c[1]);
@@ -5163,7 +5812,7 @@ static NTSTATUS submit(void *p)
                                         .records = (uint32_t)c[4],
                                         .counted = c[5] != 0,
                                         .widest = (uint32_t)c[7],
-                                        .vertices = (uint32_t)(c[0] >= 4 ? c[8] : 0),
+                                        .vertices = (uint32_t)((c[0] == 4 || c[0] == 5) ? c[8] : 0),
                                         ._pad = 0,
                                     };
                                     clamped_at[k] = out_off;
@@ -5265,6 +5914,151 @@ static NTSTATUS submit(void *p)
                             }
                         }
                     }
+                }
+                // VICTORY_METAL_MESH_CV: the pass's mesh K_INDIRECTs and K_DRAW_MESHes with a twin, up to any barrier
+                // in it, run their compute programs now (see cv_job).
+                // VICTORY_METAL_CV_AHEAD: and those of the passes the clamp above took, when no barrier lies in them.
+                int cv_ahead_done = cv_ahead && at < cv_ahead_until;
+                if (cv_ahead_done) atomic_fetch_add(&cv_ahead_skips, 1);
+                if ((cv_at || cv_dm_at) && scratch && tlab_ptr && !cv_ahead_done) {
+                    u64 cv_end = 0;
+                    if (cv_ahead && ahead_end) {
+                        cv_end = ahead_end;
+                        for (u64 i = at + len; i < ahead_end;) {
+                            u64 h = w[i], l = (h >> 16) & 0xffff;
+                            if (l == 0 || (h & 0xffff) == K_BARRIER) { cv_end = 0; break; }
+                            i += l;
+                        }
+                        if (cv_end) cv_ahead_until = cv_end;
+                    }
+#define CV_SCAN_END(i, kk) (cv_end ? (i) >= cv_end : ((kk) == K_END_PASS || (kk) == K_PASS || (kk) == K_BARRIER))
+                    u64 n_cv = 0;
+                    for (u64 i = at + len; i < a->words;) {
+                        u64 h = w[i], l = (h >> 16) & 0xffff, kk = h & 0xffff;
+                        if (l == 0 || CV_SCAN_END(i, kk)) break;
+                        if (kk == K_MESH_CV && l == 8 && w[i + 1]) n_cv++;
+                        i += l;
+                    }
+                    if (n_cv && cv_slot < 0) cv_slot = cv_pool_get(done_serial);
+                    id<MTLComputePipelineState> prep = (n_cv && cv_slot >= 0) ? cv_prep_pipeline() : nil;
+                    struct cv_enc *enc = prep ? malloc(n_cv * sizeof *enc) : NULL;
+                    if (enc) {
+                        u64 jobs_off = scratch_used, ji = 0;
+                        scratch_used += n_cv * sizeof(struct cv_job);
+                        struct cv_job *jobs = (struct cv_job *)((uint8_t *)scratch.contents + jobs_off);
+                        const u64 *pa = NULL, *pcv = NULL;  // the stage 4 K_ARGS and the K_MESH_CV before the next mesh draw
+                        for (u64 i = at + len, k = indirect_seen, dm = draw_mesh_seen; i < a->words && ji < n_cv;) {
+                            u64 h = w[i], l = (h >> 16) & 0xffff, kk = h & 0xffff;
+                            if (l == 0 || CV_SCAN_END(i, kk)) break;
+                            const u64 *c = w + i + 1;
+                            if (kk == K_END_PASS || kk == K_PASS) { pa = NULL; pcv = NULL; }
+                            else if (kk == K_ARGS && l == 6 && c[0] == 4) pa = c;
+                            else if (kk == K_MESH_CV && l == 8) pcv = c[0] ? c : NULL;  // pipeline 0: a hold
+                            else if (kk == K_INDIRECT && l == 17) {
+                                if (pa && pcv && c[0] == 3 && c[4] == 1 && cv_at && clamped_at && clamped_at[k] && clamped_at[k] != ~0ull
+                                    && pa[2] && tlab_used + pa[2] <= tlab_cap) {
+                                    u64 toff = tlab_used;
+                                    memcpy(tlab_ptr + toff, (const void *)(uintptr_t)pa[1], pa[2]);
+                                    tlab_used += (pa[2] + 15) & ~15ull;
+                                    u64 area = scratch_used;
+                                    scratch_used += 64;
+                                    jobs[ji] = (struct cv_job){
+                                        .rec_gpu = scratch.gpuAddress + clamped_at[k],
+                                        .cargs_gpu = tlab.gpuAddress + toff,
+                                        .vslot_gpu = scratch.gpuAddress + area + 40,
+                                        .block = (uint32_t)pcv[3],
+                                        .group_vertices = (uint32_t)pcv[4],
+                                        .out_at = (uint32_t)pcv[5],
+                                        .disp_off = (uint32_t)area,
+                                        .draw_off = (uint32_t)(area + 16),
+                                        .vgroup_bytes = (uint32_t)(pcv[6] & 0xffffffffu),
+                                        .igroup_bytes = (uint32_t)(pcv[6] >> 32),
+                                    };
+                                    enc[ji++] = (struct cv_enc){ pcv[0], pa[3], pa[4], toff, pcv[2], area };
+                                    cv_at[k] = area;
+                                }
+                                pa = NULL;
+                                pcv = NULL;
+                                k++;
+                            } else if (kk == K_DRAW_MESH && l == 7) {
+                                if (pa && pcv && cv_dm_at && pa[2] && tlab_used + pa[2] <= tlab_cap) {
+                                    u64 toff = tlab_used;
+                                    memcpy(tlab_ptr + toff, (const void *)(uintptr_t)pa[1], pa[2]);
+                                    tlab_used += (pa[2] + 15) & ~15ull;
+                                    u64 rec_off = scratch_used;
+                                    scratch_used += 16;
+                                    uint32_t *rec = (uint32_t *)((uint8_t *)scratch.contents + rec_off);
+                                    rec[0] = (uint32_t)c[0];
+                                    rec[1] = (uint32_t)c[1];
+                                    rec[2] = (uint32_t)c[2];
+                                    rec[3] = 0;
+                                    u64 area = scratch_used;
+                                    scratch_used += 64;
+                                    jobs[ji] = (struct cv_job){
+                                        .rec_gpu = scratch.gpuAddress + rec_off,
+                                        .cargs_gpu = tlab.gpuAddress + toff,
+                                        .vslot_gpu = scratch.gpuAddress + area + 40,
+                                        .block = (uint32_t)pcv[3],
+                                        .group_vertices = (uint32_t)pcv[4],
+                                        .out_at = (uint32_t)pcv[5],
+                                        .disp_off = (uint32_t)area,
+                                        .draw_off = (uint32_t)(area + 16),
+                                        .vgroup_bytes = (uint32_t)(pcv[6] & 0xffffffffu),
+                                        .igroup_bytes = (uint32_t)(pcv[6] >> 32),
+                                    };
+                                    enc[ji++] = (struct cv_enc){ pcv[0], pa[3], pa[4], toff, pcv[2], area };
+                                    cv_dm_at[dm] = area;
+                                }
+                                pa = NULL;
+                                pcv = NULL;
+                                dm++;
+                            }
+                            i += l;
+                        }
+                        if (ji) {
+                            id<MTLBuffer> pool = cv_pool[cv_slot];
+                            COMPUTE
+                            // Always a barrier: the clamp batch just above (same concurrent encoder) does not mark the
+                            // encoder dirty, and cv_prep reads the records it writes. Without it cv_prep raced the clamp
+                            // and read stale scratch: garbage group counts (asks of ~1 TB a command buffer, 20-30 %
+                            // overflowed, vbq81-cv2 / vbq82-cv1, 7 Dec 02:55).
+                            [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                            compute_dirty = 0;
+                            [compute useResource:pool usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+                            [compute useResource:tlab usage:MTLResourceUsageWrite];
+                            struct cv_pool_info pi = { pool.gpuAddress, pool.length, (uint32_t)ji, {0, 0, 0} };
+                            [compute setComputePipelineState:prep];
+                            [compute setBuffer:scratch offset:jobs_off atIndex:0];
+                            [compute setBuffer:cv_ctr[cv_slot] offset:0 atIndex:1];
+                            [compute setBuffer:scratch offset:0 atIndex:2];
+                            [compute setBytes:&pi length:sizeof pi atIndex:3];
+                            [compute dispatchThreadgroups:MTLSizeMake((ji + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                            if (indirect_barrier_on()) {
+                                [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                            } else {
+                                // A new encoder, so the indirect fetch waits for what cv_prep wrote.
+                                END_COMPUTE
+                                COMPUTE
+                                [compute useResource:pool usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+                            }
+                            RESET_COMPUTE_CACHE();
+                            for (u64 j = 0; j < ji; j++) {
+                                const struct cv_enc *e = &enc[j];
+                                if (cur_cpipe != e->pipe) { [compute setComputePipelineState:OBJ(nb_pick(e->pipe))]; cur_cpipe = e->pipe; }
+                                if (e->h0 && cur_ch0 != e->h0) { [compute setBuffer:OBJ(e->h0) offset:0 atIndex:0]; cur_ch0 = e->h0; }
+                                if (e->h1 && cur_ch1 != e->h1) { [compute setBuffer:OBJ(e->h1) offset:0 atIndex:1]; cur_ch1 = e->h1; }
+                                if (!cur_ctlab) { [compute setBuffer:tlab offset:e->toff atIndex:2]; cur_ctlab = 1; }
+                                else [compute setBufferOffset:e->toff atIndex:2];
+                                [compute dispatchThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:e->area
+                                                         threadsPerThreadgroup:MTLSizeMake(e->threads ? e->threads : 1, 1, 1)];
+                            }
+                            compute_dirty = 1;
+                            atomic_fetch_add(&cv_jobs, ji);
+                            atomic_fetch_add(&cv_passes, 1);
+                        }
+                        free(enc);
+                    }
+#undef CV_SCAN_END
                 }
                 END_COMPUTE
                 rf_split_pending = 0;
@@ -5371,10 +6165,14 @@ static NTSTATUS submit(void *p)
                 break;
             case K_RENDER_PIPELINE:
                 if (len != 3 || !render) { ok = 0; break; }
-                if (cur_rpipe != o[0]) {
+                if (cv_lean && cv_live_now) {
+                    cur_rpipe = o[0];
+                } else if (cur_rpipe != o[0] || cv_bound) {
+                    cv_bound = 0;
                     if (nbg_on()) [render setRenderPipelineState:nbg_pick(o[0])];
                     else [render setRenderPipelineState:OBJ(o[0])];
                     cur_rpipe = o[0];
+                    cur_rpipe_bound = o[0];
                     if (enc_status) [render insertDebugSignpost:[NSString stringWithFormat:@"pipe %#llx", o[0]]];
                 }
                 if (cur_rdstate != o[1]) { [render setDepthStencilState:o[1] ? OBJ(o[1]) : default_depth]; cur_rdstate = o[1]; }
@@ -5433,7 +6231,12 @@ static NTSTATUS submit(void *p)
                 }
                 break;
             case K_ARGS: {
+                if (len == 6 && o[0] == 4) break;  // VICTORY_METAL_MESH_CV: a twin's compute arguments (the pass's pre-pass)
                 if (len != 6 || !render) { ok = 0; break; }
+                if (o[0] == 2 && cv_lean && cv_live_now) {
+                    pending_mesh_args = o;
+                    break;
+                }
                 const void *bytes = (const void *)(uintptr_t)o[1];
                 int use_tlab = (tlab_ptr && o[2] && tlab_used + o[2] <= tlab_cap);
                 u64 toff = 0;
@@ -5446,6 +6249,7 @@ static NTSTATUS submit(void *p)
                 case 0:
                     if (o[3] && cur_rh[0][0] != o[3]) { [render setVertexBuffer:OBJ(o[3]) offset:0 atIndex:0]; cur_rh[0][0] = o[3]; }
                     if (o[4] && cur_rh[0][1] != o[4]) { [render setVertexBuffer:OBJ(o[4]) offset:0 atIndex:1]; cur_rh[0][1] = o[4]; }
+                    cur_rvbuf_scratch = 0;
                     if (use_tlab) {
                         if (!cur_rtlab[0]) { [render setVertexBuffer:tlab offset:toff atIndex:2]; cur_rtlab[0] = 1; }
                         else [render setVertexBufferOffset:toff atIndex:2];
@@ -5482,11 +6286,13 @@ static NTSTATUS submit(void *p)
             }
             case K_DRAW:
                 if (len != 6 || !render) { ok = 0; break; }
+                CV_RESTORE
                 render_dirty = 1;
                 [render drawPrimitives:(MTLPrimitiveType)o[0] vertexStart:o[1] vertexCount:o[2] instanceCount:o[3] baseInstance:o[4]];
                 break;
             case K_DRAW_INDEXED:
                 if (len != 9 || !render) { ok = 0; break; }
+                CV_RESTORE
                 render_dirty = 1;
                 [render drawIndexedPrimitives:(MTLPrimitiveType)o[0] indexCount:o[1]
                                     indexType:o[2] ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
@@ -5529,6 +6335,7 @@ static NTSTATUS submit(void *p)
             }
             case K_DRAW_GEOMETRY: {
                 if (len != 11 || !render) { ok = 0; break; }
+                CV_RESTORE
                 uint32_t count = (uint32_t)o[2], instances = (uint32_t)o[3];
                 uint32_t vertices = (uint32_t)o[7], prims = (uint32_t)o[8];
                 if (!count || !instances || !vertices || !prims) break;
@@ -5550,13 +6357,55 @@ static NTSTATUS submit(void *p)
                    threadsPerMeshThreadgroup:MTLSizeMake(prims, 1, 1)];
                 break;
             }
-            case K_DRAW_MESH:
+            case K_DRAW_MESH: {
                 if (len != 7 || !render) { ok = 0; break; }
+                u64 dm_k = draw_mesh_seen++;
+                u64 cv_render = cv_next;
+                int cv_indexed = cv_next_indexed;
+                cv_next = 0;
+                cv_next_indexed = 0;
                 render_dirty = 1;
+                if (cv_render && cv_dm_at && cv_dm_at[dm_k] && cv_slot >= 0) {
+                    u64 area = cv_dm_at[dm_k];
+                    if (!cv_used_in_pass) {
+                        [render useResource:cv_pool[cv_slot] usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+                        cv_used_in_pass = 1;
+                    }
+                    pending_mesh_args = NULL;
+                    if ((cv_lean ? cur_rpipe_bound : cv_bound) != cv_render) {
+                        [render setRenderPipelineState:nbg_pick(cv_render)];
+                        cur_rpipe_bound = cv_render;
+                    }
+                    cv_bound = cv_render;
+                    if (cv_lean && cur_rvbuf_scratch) {
+                        [render setVertexBufferOffset:area + 40 atIndex:2];
+                    } else {
+                        [render setVertexBuffer:scratch offset:area + 40 atIndex:2];
+                        cur_rvbuf_scratch = 1;
+                    }
+                    cur_rtlab[0] = 0;
+                    if (cv_indexed) {
+                        [render drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                            indexType:MTLIndexTypeUInt32
+                                          indexBuffer:cv_pool[cv_slot]
+                                    indexBufferOffset:0
+                                       indirectBuffer:scratch
+                                 indirectBufferOffset:area + 16];
+                    } else {
+                        [render drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:scratch indirectBufferOffset:area + 16];
+                    }
+                    if (gt_cur && gt_cur->kind == 1) gt_cur->calls++;
+                    atomic_fetch_add(&cv_drawn, 1);
+                    if (cv_indexed) atomic_fetch_add(&cv_drawn_idx, 1);
+                    break;
+                }
+                if (cv_render) atomic_fetch_add(&cv_left, 1);
+                CV_RESTORE
                 [render drawMeshThreadgroups:MTLSizeMake(o[0], o[1], o[2])
                  threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
                    threadsPerMeshThreadgroup:MTLSizeMake(o[3], o[4], o[5])];
                 break;
+            }
             case K_SYNC_DEPTH: {
                 if (len != 6) { ok = 0; break; }
                 u64 mode = o[0], w = o[3], h = o[4];
@@ -5703,6 +6552,18 @@ static NTSTATUS submit(void *p)
                 if (!clear_counted && gt_cur && gt_cur->kind == 0 && compute) { gt_cur->calls++; clear_counted = 1; }
                 break;
             }
+            case K_MESH_CV:
+                if (len != 8) { ok = 0; break; }
+                if (!o[0]) {
+                    // A mesh draw whose pipeline has no twin made: it draws as mesh, and the next frames draw no twins.
+                    cv_note_hold();
+                    cv_next = 0;
+                    cv_next_indexed = 0;
+                    break;
+                }
+                cv_next = cv_live_now ? o[1] : 0;
+                cv_next_indexed = (o[6] >> 32) != 0;
+                break;
             case K_CHAIN:
                 if (len != 4) { ok = 0; break; }
                 cur_chain_tag = 1 + (unsigned)(o[0] & 3) * 4 + (unsigned)(o[1] & 3);
@@ -5725,9 +6586,12 @@ static NTSTATUS submit(void *p)
         END_BLIT
         END_RENDER
         free(clamped_at);
+        free(cv_at);
+        free(cv_dm_at);
         free(rect_offs);
 #undef RESET_COMPUTE_CACHE
 #undef RESET_RENDER_CACHE
+#undef CV_RESTORE
 #undef END_COMPUTE
 #undef END_BLIT
 #undef END_RENDER
@@ -5735,6 +6599,9 @@ static NTSTATUS submit(void *p)
 #undef BLIT
         if (!ok) {
             rf_unjoined_n = 0; rf_last_kind = -1;
+            // The command buffer is never committed: give back the twin pool it took (left at ~0 it was lost for
+            // good, and enough of these left every pass without a pool).
+            if (cv_slot >= 0) cv_pool_serial[cv_slot] = 0;
             a->bad = at;
             pthread_mutex_unlock(&submit_lock);
             return 0;
@@ -5751,10 +6618,11 @@ static NTSTATUS submit(void *p)
         os_unfair_lock_unlock(&residency_lock);
         u64 serial = ++last_serial;
         if (scratch_slot >= 0) scratch_serial[scratch_slot] = serial;
+        if (cv_slot >= 0) cv_pool_serial[cv_slot] = serial;
+        if (cv_records || atomic_load(&cv_holds)) cv_report();
         if (tlab_slot >= 0) tlab_serial[tlab_slot] = serial;
-        [commands encodeSignalEvent:event value:serial];
-        if (done_order_mode() == 5) {
-            if (!ring_ev[0]) for (int i = 0; i < 256; i++) ring_ev[i] = [device newSharedEvent];
+        if (done_order_mode != 5 || done_order_diagnostics) [commands encodeSignalEvent:event value:serial];
+        if (done_order_mode == 5) {
             [commands encodeSignalEvent:ring_ev[serial & 255] value:serial];
         }
         struct gt_rec *gt_copy = NULL;
@@ -5768,7 +6636,7 @@ static NTSTATUS submit(void *p)
         }
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             hd_note(serial);  // in-order completion (VICTORY_METAL_DONE_ORDER)
-            if (done_order_mode() == 5) {  // a failed command buffer may not have reached its ring signal
+            if (done_order_mode == 5) {  // a failed command buffer may not have reached its ring signal
                 id<MTLSharedEvent> re = ring_ev[serial & 255];
                 if (re && re.signaledValue < serial) re.signaledValue = serial;
             }
@@ -5810,8 +6678,8 @@ static NTSTATUS submit(void *p)
                 }
             }
             if (!completion_word) return;
-            u64 to = done_order_mode() == 1 ? atomic_load(&hd_contig) : serial;
-            if (done_order_mode() == 5) { u64 hc = atomic_load(&hd_contig), gc = gpu_contig(); to = hc > gc ? hc : gc; }
+            u64 to = done_order_mode == 1 ? atomic_load(&hd_contig) : serial;
+            if (done_order_mode == 5) { u64 hc = atomic_load(&hd_contig), gc = gpu_contig(); to = hc > gc ? hc : gc; }
             u64 seen = atomic_load(completion_word);
             while (seen < to && !atomic_compare_exchange_weak(completion_word, &seen, to)) {}
         }];
@@ -5832,14 +6700,7 @@ static NTSTATUS wait_serial(void *p)
     struct wait_args *a = p;
     @autoreleasepool {
         u64 t0 = now_ns();
-        [event waitUntilSignaledValue:a->serial timeoutMS:a->timeout_ms];
-        // The event is signalled when the GPU finishes the command buffer; the completion word the caller
-        // checks is set by the buffer's completed handler, a little later. Returning before it is set made
-        // the completion thread loop at full speed (millions of calls a second, one core busy), so wait for
-        // the word, sleeping in between, within the same timeout.
-        static int early = -1;
-        if (early < 0) { const char *e = getenv("VICTORY_METAL_COMPLETION_EARLY"); early = !(e && strcmp(e, "0") == 0); }
-        if (done_order_mode() == 5 && ring_ev[0]) {
+        if (done_order_mode == 5) {
             // In-order completion from the ring events: wait for each serial not yet signalled, up to ours.
             u64 limit = t0 + a->timeout_ms * 1000000ull;
             for (;;) {
@@ -5851,17 +6712,21 @@ static NTSTATUS wait_serial(void *p)
                 u64 c = gpu_contig(), seen = atomic_load(completion_word);
                 while (seen < c && !atomic_compare_exchange_weak(completion_word, &seen, c)) {}
             }
-        } else if (completion_word && early && done_order_mode() != 1 && event.signaledValue >= a->serial) {
-            // The event is the last thing in the buffer, signalled once its commands have run: the work up to
-            // the signalled serial is done, so the word can move now instead of when the completed handler
-            // gets to run (it sets it too, never lower). Saves the handler's delay on every fence the title waits for.
-            u64 sig = event.signaledValue, seen = atomic_load(completion_word);
-            while (seen < sig && !atomic_compare_exchange_weak(completion_word, &seen, sig)) {}
-        } else if (completion_word && getenv("VICTORY_METAL_COMPLETION_SPIN") == NULL) {
-            u64 limit = t0 + a->timeout_ms * 1000000ull;
-            while (atomic_load(completion_word) < a->serial && now_ns() < limit) usleep(30);
+        } else {
+            [event waitUntilSignaledValue:a->serial timeoutMS:a->timeout_ms];
+            static int early = -1;
+            if (early < 0) { const char *e = getenv("VICTORY_METAL_COMPLETION_EARLY"); early = !(e && strcmp(e, "0") == 0); }
+            if (completion_word && early && done_order_mode != 1 && event.signaledValue >= a->serial) {
+                // Keep early shared-event signalling for the diagnostic modes.
+                u64 sig = event.signaledValue, seen = atomic_load(completion_word);
+                while (seen < sig && !atomic_compare_exchange_weak(completion_word, &seen, sig)) {}
+            } else if (completion_word && getenv("VICTORY_METAL_COMPLETION_SPIN") == NULL) {
+                // Wait for the completed handler without spinning on the completion word.
+                u64 limit = t0 + a->timeout_ms * 1000000ull;
+                while (atomic_load(completion_word) < a->serial && now_ns() < limit) usleep(30);
+            }
         }
-        a->done = done_order_mode() == 1 ? atomic_load(&hd_contig) : done_order_mode() == 5 ? gpu_contig() : event.signaledValue;
+        a->done = done_order_mode == 1 ? atomic_load(&hd_contig) : done_order_mode == 5 ? gpu_contig() : event.signaledValue;
     }
     return 0;
 }
@@ -5937,7 +6802,7 @@ static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger
             os_unfair_lock_lock(&heap_grave_lock);
             int room = heap_grave_n < 256;
             if (room) {
-                u64 serial = __atomic_load_n(&last_serial, __ATOMIC_RELAXED) + 2;
+                u64 serial = atomic_load_explicit(&last_serial, memory_order_relaxed) + 2;
                 heap_grave[heap_grave_n] = eh; heap_grave_serial[heap_grave_n] = serial; heap_grave_n++;
                 u64 nret = atomic_fetch_add(&heaps_retired, 1);
                 if (nret < 20)

@@ -11,7 +11,7 @@
 //!
 //! `<changes>`: names separated by commas, each turning a translation switch on, or off with a leading `-`:
 //! `LEGACY_FCMP`, `GROUP_FENCE`, `LOOSE_MINMAX`, `LOOSE_MED3`, `SHADER_CLEAN` (every clean-up pass), `FAST_MATH`,
-//! `FAST_FLUSH`, `HALVES_FAST_FIRST`, `NATIVE_F16`, `F16_LEAN`, `READ_BLOCKS=<n>` (`-READ_BLOCKS` for none),
+//! `FAST_FLUSH`, `HALVES_FAST_FIRST`, `NATIVE_F16`, `F16_HOST`, `F16_LEAN`, `READ_BLOCKS=<n>` (`-READ_BLOCKS` for none),
 //! `BVH_MISS` (`VICTORY_BVH_MISS`: every BVH node test misses, so the title's rays find nothing in structures that
 //! were never built; the pictures of the two sides show what the false hits put on screen), and
 //! `LEAN` for the first seven together (the lean set of the 3 December runs). Both sides' translations are cached under their own keys; the twins are
@@ -34,6 +34,7 @@ enum Change {
     FastFlush(bool),
     FastFirst(bool),
     NativeF16(bool),
+    F16Host(bool),
     F16Lean(bool),
     BvhMiss(bool),
 }
@@ -62,6 +63,7 @@ fn parse(text: &str) -> Result<Vec<Change>, String> {
             "FAST_FLUSH" => out.push(Change::FastFlush(on)),
             "HALVES_FAST_FIRST" => out.push(Change::FastFirst(on)),
             "NATIVE_F16" => out.push(Change::NativeF16(on)),
+            "F16_HOST" => out.push(Change::F16Host(on)),
             "F16_LEAN" => out.push(Change::F16Lean(on)),
             "BVH_MISS" => out.push(Change::BvhMiss(on)),
             "READ_BLOCKS" => {
@@ -107,6 +109,7 @@ fn apply(a: Options, changes: &[Change]) -> Options {
             Change::FastFlush(on) => b.fast_flush = on,
             Change::FastFirst(on) => b.halves_fast_first = on,
             Change::NativeF16(on) => b.native_f16 = on,
+            Change::F16Host(on) => b.f16_host = on,
             Change::F16Lean(on) => b.f16_lean = on,
             Change::BvhMiss(on) => b.bvh_miss = on,
         }
@@ -212,6 +215,14 @@ mod tests {
         assert!(b.bvh_miss);
         assert_eq!((b.shader_clean, b.fast_math), (0, false));
         assert!(!apply(b, &parse("-BVH_MISS").unwrap()).bvh_miss);
+    }
+
+    #[test]
+    fn f16_host_turns_on_and_off_and_combines_with_native_f16() {
+        let b = apply(Options::default(), &parse("NATIVE_F16,F16_HOST").unwrap());
+        assert!(b.native_f16 && b.f16_host && !b.f16_lean);
+        let c = apply(b, &parse("-f16_host").unwrap());
+        assert!(c.native_f16 && !c.f16_host);
     }
 
     #[test]

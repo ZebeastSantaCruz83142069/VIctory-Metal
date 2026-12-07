@@ -21,6 +21,8 @@
 // Condition variable waits a lost wake cannot hold forever (VICTORY_CV_SLICES; from the
 // VIctory-macOS M1 Max work). Plain std, so its tests run everywhere.
 pub mod cv;
+#[cfg(windows)]
+mod cv_cache;
 mod ab;
 #[cfg(windows)]
 mod ambient;

@@ -503,6 +503,8 @@ struct Lower<'a> {
     root_memory: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// Mac (`Mac::mesh_cv`): the mesh program lowered as compute.
+    cv: Option<mesh::Cv>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: Set<usize>,
     /// Group barriers before these instructions (index = length: at the
@@ -552,6 +554,13 @@ struct Lower<'a> {
     rb_reads: u32,
     rb_alu: bool,
     rb_defs: Vec<Value>,
+    /// Mac (`Mac::rect_vs`): overridden `SV_VertexID` / preloaded `SV_InstanceID`,
+    /// captured outputs (per output element, per relative col), and exit target
+    /// block when lowering the three corners of triangle 1.
+    rect_vid: Option<V>,
+    rect_iid: Option<V>,
+    rect_capture: Option<Vec<Vec<Option<V>>>>,
+    rect_ret_to: Option<usize>,
 }
 
 /// The 16/64-bit round mode (MODE bits 3:2: 0 nearest even, 3 toward zero)
@@ -1145,6 +1154,7 @@ impl<'a> Lower<'a> {
                 if db_shader_control & 1 << 16 != 0),
             root_memory,
             flat: None,
+            cv: None,
             no_barrier,
             split_barriers,
             half_outputs: half_outputs(&x.native.io),
@@ -1181,6 +1191,10 @@ impl<'a> Lower<'a> {
             rb_reads: 0,
             rb_alu: false,
             rb_defs: Vec::new(),
+            rect_vid: None,
+            rect_iid: None,
+            rect_capture: None,
+            rect_ret_to: None,
         }
     }
 
@@ -1820,6 +1834,9 @@ impl<'a> Lower<'a> {
     }
 
     fn run(mut self) -> Result<Lowered, Stop> {
+        if self.x.mac.rect_vs {
+            return self.run_rect_vs();
+        }
         let p = self.x.p;
         self.soft_clip();
         let order = crate::ir::reverse_postorder(&p.blocks);
@@ -1935,6 +1952,300 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
+        self.finish_lowered()
+    }
+
+    /// Mac (`Mac::rect_vs`): lowers a vertex-bufferless `RECTANGLE_LIST` vertex
+    /// shader directly as a triangle-list vertex shader (`6` vertices per
+    /// 3-corner rectangle). Triangle 0 (`corner < 3`) runs the original body
+    /// once with `vid = rect*3 + corner`; triangle 1 (`corner >= 3`) evaluates
+    /// corners `0, 1, 2` sequentially and computes `(va, vb, va + vb - vc)`
+    /// opposite the right angle (exact match to `emit::rect::rectangle_gs`).
+    fn run_rect_vs(mut self) -> Result<Lowered, Stop> {
+        let p = self.x.p;
+        if self.x.native.stage != HwStage::Vs {
+            return Err(unsupported(0, "rect_vs: not a vertex shader"));
+        }
+        if self.writes_uavs || self.device_sync {
+            return Err(unsupported(0, "rect_vs: shader writes UAVs"));
+        }
+        if self.x.io.inputs.iter().any(|(_, inp)| matches!(inp, Input::Attribute { .. })) {
+            return Err(unsupported(0, "rect_vs: shader has vertex attributes"));
+        }
+        let Some(pos_id) = self.s.outputs.iter().position(|e| e.kind == 3 && e.cols >= 2 && e.comp == 9) else {
+            return Err(unsupported(0, "rect_vs: no SV_Position output"));
+        };
+        let order = crate::ir::reverse_postorder(&p.blocks);
+        for (n, &b) in order.iter().enumerate() {
+            self.rpo[b] = n;
+        }
+        let mut end_blocks = Vec::new();
+        for &b in &order {
+            match self.x.st.exits[b] {
+                LaneExit::End => end_blocks.push(b),
+                LaneExit::Indirect => return Err(unsupported(0, "rect_vs: indirect jump")),
+                _ => {}
+            }
+        }
+        if end_blocks.len() != 1 {
+            return Err(unsupported(0, "rect_vs: multiple exit blocks"));
+        }
+        let end_ir = end_blocks[0];
+        let entry_ir = order[0];
+        for &(eb, _) in self.exports.keys() {
+            if self.rpo[eb] != usize::MAX && eb != entry_ir && eb != end_ir {
+                return Err(unsupported(0, "rect_vs: export outside entry/exit block"));
+            }
+        }
+        self.soft_clip();
+        self.find_sections();
+        let e = self.s.entry;
+        let Val::I32(raw_vid) = self.input(Input::VertexId) else {
+            return Err(unsupported(0, "rect_vs: could not load SV_VertexID"));
+        };
+        if self.x.io.inputs.iter().any(|(_, inp)| matches!(inp, Input::InstanceId)) {
+            let Val::I32(iid) = self.input(Input::InstanceId) else {
+                return Err(unsupported(0, "rect_vs: could not load SV_InstanceID"));
+            };
+            self.rect_iid = Some(iid);
+        }
+        let six = self.s.m.i32(6);
+        let three = self.s.m.i32(3);
+        let one = self.s.m.i32(1);
+        let two = self.s.m.i32(2);
+        let rect = self.s.m.bin(e, Bin::UDiv, raw_vid, six);
+        let corner = self.s.m.bin(e, Bin::URem, raw_vid, six);
+        let base = self.s.m.bin(e, Bin::Mul, rect, three);
+        let is_tri0 = self.s.m.cmp(e, pred::IULT, corner, three);
+        let tri0_vid = self.s.m.bin(e, Bin::Add, base, corner);
+        let tri1_vids = [
+            base,
+            self.s.m.bin(e, Bin::Add, base, one),
+            self.s.m.bin(e, Bin::Add, base, two),
+        ];
+        let tri0_start = self.s.m.new_block();
+        let tri1_start = self.s.m.new_block();
+        self.s.m.terminate(e, Term::CondBr(is_tri0, tri0_start, tri1_start));
+
+        // Triangle 0 (corners 0, 1, 2): single pass, normal storeOutput + Ret.
+        self.lower_rect_pass(&order, tri0_start, tri0_vid, false, None)?;
+
+        // Triangle 1 (corners 3, 4, 5): evaluate corners 0, 1, 2 sequentially.
+        let t1_join0 = self.s.m.new_block();
+        let t1_join1 = self.s.m.new_block();
+        let t1_emit = self.s.m.new_block();
+        let c0 = self
+            .lower_rect_pass(&order, tri1_start, tri1_vids[0], true, Some(t1_join0))?
+            .expect("captured corner 0");
+        let c1 = self
+            .lower_rect_pass(&order, t1_join0, tri1_vids[1], true, Some(t1_join1))?
+            .expect("captured corner 1");
+        let c2 = self
+            .lower_rect_pass(&order, t1_join1, tri1_vids[2], true, Some(t1_emit))?
+            .expect("captured corner 2");
+
+        // Compute right angle from SV_Position.xy identically to `emit::rect::rectangle_gs`.
+        let b = t1_emit;
+        let corners = [&c0, &c1, &c2];
+        let pos_xy = |k: usize| -> Result<[V; 2], Stop> {
+            let cols = &corners[k][pos_id];
+            match (cols.first().copied().flatten(), cols.get(1).copied().flatten()) {
+                (Some(x), Some(y)) => Ok([x, y]),
+                _ => Err(unsupported(0, "rect_vs: SV_Position.xy not exported")),
+            }
+        };
+        let pxy = [pos_xy(0)?, pos_xy(1)?, pos_xy(2)?];
+        let side = |m: &mut super::bitcode::Module, i: usize, j: usize| {
+            let dx = m.bin(b, Bin::Sub, pxy[i][0], pxy[j][0]);
+            let dy = m.bin(b, Bin::Sub, pxy[i][1], pxy[j][1]);
+            let sx = m.bin(b, Bin::Mul, dx, dx);
+            let sy = m.bin(b, Bin::Mul, dy, dy);
+            m.bin(b, Bin::Add, sx, sy)
+        };
+        let d12 = side(&mut self.s.m, 1, 2);
+        let d20 = side(&mut self.s.m, 2, 0);
+        let d01 = side(&mut self.s.m, 0, 1);
+        let longest = |m: &mut super::bitcode::Module, d: V, o0: V, o1: V| {
+            let x = m.cmp(b, pred::OGT, d, o0);
+            let y = m.cmp(b, pred::OGT, d, o1);
+            m.bin(b, Bin::And, x, y)
+        };
+        let at0 = longest(&mut self.s.m, d12, d20, d01);
+        let at2 = longest(&mut self.s.m, d01, d12, d20);
+        let is_c3 = self.s.m.cmp(b, pred::EQ, corner, three);
+        let four = self.s.m.i32(4);
+        let is_c4 = self.s.m.cmp(b, pred::EQ, corner, four);
+        let pick = |m: &mut super::bitcode::Module, x0: V, x1: V, x2: V| {
+            let x = m.select(b, at2, x2, x1);
+            m.select(b, at0, x0, x)
+        };
+        let outputs_meta: Vec<(u8, u8)> = self.s.outputs.iter().map(|o| (o.comp, o.cols)).collect();
+        let void = self.s.t.void;
+        for (id, (comp, cols)) in outputs_meta.into_iter().enumerate() {
+            let suffix = if comp == 9 { ".f32" } else { ".i32" };
+            let mut ready = Vec::with_capacity(usize::from(cols));
+            for col in 0..usize::from(cols) {
+                let (Some(v0), Some(v1), Some(v2)) = (c0[id][col], c1[id][col], c2[id][col]) else {
+                    continue;
+                };
+                let va = pick(&mut self.s.m, v2, v0, v1);
+                let vb = pick(&mut self.s.m, v1, v2, v0);
+                let v3 = if comp == 9 {
+                    let vc = pick(&mut self.s.m, v0, v1, v2);
+                    let sum = self.s.m.bin(b, Bin::Add, va, vb);
+                    self.s.m.bin(b, Bin::Sub, sum, vc)
+                } else {
+                    va
+                };
+                let c4_or_5 = self.s.m.select(b, is_c4, vb, v3);
+                let out = self.s.m.select(b, is_c3, va, c4_or_5);
+                ready.push((col as u8, out));
+            }
+            // Emit element channels side by side (Metal converter requirement).
+            for (col, val) in ready {
+                let args = [self.s.m.i32(id as u32), self.s.m.i32(0), self.s.m.i8(col), val];
+                self.s.op(b, &format!("storeOutput{suffix}"), Attr::NoUnwind, void, 5, &args);
+            }
+        }
+        self.s.m.terminate(b, Term::Ret);
+        self.finish_lowered()
+    }
+
+    /// Lowers one instantiation of the VS IR body starting at `start_blk` with
+    /// `SV_VertexID = vid`, optionally capturing exports instead of calling
+    /// `storeOutput` and branching to `ret_to` instead of returning.
+    fn lower_rect_pass(
+        &mut self,
+        order: &[usize],
+        start_blk: usize,
+        vid: V,
+        capture: bool,
+        ret_to: Option<usize>,
+    ) -> Result<Option<Vec<Vec<Option<V>>>>, Stop> {
+        let p = self.x.p;
+        self.vals.clear();
+        self.floats.clear();
+        self.known = Default::default();
+        self.low16.clear();
+        self.block.fill(None);
+        self.bools.clear();
+        self.lane_bits.clear();
+        self.mask_phis.clear();
+        self.pending_masks.clear();
+        self.data_phis.clear();
+        self.read_phis.clear();
+        self.handles.clear();
+        self.join_handles.clear();
+        self.edges.clear();
+        self.exported.fill(false);
+        self.tail.fill(None);
+        self.ballots.clear();
+        self.balloting.clear();
+        self.counters.clear();
+        self.abort = None;
+        self.read_marked.clear();
+
+        let entry_is_header = p.blocks[order[0]]
+            .preds
+            .iter()
+            .any(|&q| self.rpo[q] != usize::MAX);
+        let body0 = if entry_is_header {
+            let b0 = self.s.m.new_block();
+            self.s.m.terminate(start_blk, Term::Br(b0));
+            b0
+        } else {
+            start_blk
+        };
+        for (n, &b) in order.iter().enumerate() {
+            self.block[b] = Some(if n == 0 { body0 } else { self.s.m.new_block() });
+        }
+        for &b in order {
+            let header = p.blocks[b]
+                .preds
+                .iter()
+                .any(|&q| self.block[q].is_some() && self.rpo[b] <= self.rpo[q]);
+            if header {
+                let blk = self.block[b].expect("reachable");
+                let phi = self.s.m.phi(blk, self.s.t.i32);
+                let mut incoming = Vec::new();
+                if b == order[0] && entry_is_header {
+                    incoming.push((self.s.m.i32(0), start_blk));
+                }
+                self.counters.insert(b, (phi, incoming));
+            }
+        }
+        self.rect_vid = Some(vid);
+        self.rect_capture = capture.then(|| {
+            self.s
+                .outputs
+                .iter()
+                .map(|o| vec![None; usize::from(o.cols)])
+                .collect()
+        });
+        self.rect_ret_to = ret_to;
+        self.cur = body0;
+        self.level = body0;
+        self.inputs()?;
+        for &b in order {
+            self.cur = self.block[b].expect("reachable");
+            self.cur_ir = b;
+            let preds: Vec<usize> = p.blocks[b]
+                .preds
+                .iter()
+                .copied()
+                .filter(|&q| self.block[q].is_some())
+                .collect();
+            self.exported[b] = !preds.is_empty() && preds.iter().all(|&q| self.exported_out(q));
+            for (i, phi) in p.blocks[b].phis.iter().enumerate() {
+                let val = match phi.reg {
+                    Reg::S(c) if c == EXEC || c == EXEC + 1 => Val::Missing("a lane mask"),
+                    _ if self.bad.contains_key(&phi.value) => Val::Missing(self.bad[&phi.value]),
+                    Reg::Scc => {
+                        let v = self.s.m.phi(self.cur, self.s.t.i1);
+                        self.data_phis.push((v, b, i));
+                        Val::Bit(v)
+                    }
+                    _ => {
+                        let v = self.s.m.phi(self.cur, self.s.t.i32);
+                        self.data_phis.push((v, b, i));
+                        Val::I32(v)
+                    }
+                };
+                self.vals.insert(phi.value, val);
+            }
+            let mut i = 0;
+            self.mode16 = self.round16[b];
+            (self.rb_reads, self.rb_alu) = (0, false);
+            self.rb_defs.clear();
+            while i < p.blocks[b].insts.len() {
+                if self.split_barriers.contains(&(b, i)) {
+                    self.tgsm_barrier(self.cur);
+                }
+                self.level = self.cur;
+                self.inst(b, i)?;
+                self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
+                if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
+                    for j in i + 1..end {
+                        self.level = self.cur;
+                        self.section_inst(b, j, i);
+                    }
+                    i = end;
+                    continue;
+                }
+                i += 1;
+            }
+            self.mask_ok = self.mask_data == MaskData::Console;
+            self.tail[b] = Some(self.cur);
+            self.level = self.cur;
+            self.exit(b)?;
+        }
+        self.fill_phis()?;
+        self.rect_vid = None;
+        self.rect_ret_to = None;
+        Ok(self.rect_capture.take())
+    }
+
+    fn finish_lowered(mut self) -> Result<Lowered, Stop> {
         self.early_depth_flag();
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
@@ -2077,6 +2388,14 @@ impl<'a> Lower<'a> {
                     mesh::renumber_rows(&mut self.s.inputs, keep);
                     mesh::renumber_rows(&mut self.s.outputs, keep);
                 }
+                // Mac (`Mac::mesh_cv`): a compute program, its outputs in
+                // memory (`emit::mesh_cv`).
+                if let Some(cv) = self.cv.take() {
+                    super::mesh_cv::stash(cv.shape);
+                    self.s.mesh = None;
+                    self.s.outputs.clear();
+                    self.s.prims.clear();
+                }
                 self.s.finish()
             },
             user_data,
@@ -2191,6 +2510,16 @@ impl<'a> Lower<'a> {
     }
 
     fn input(&mut self, input: Input) -> Val {
+        if let Input::VertexId = input
+            && let Some(v) = self.rect_vid
+        {
+            return Val::I32(v);
+        }
+        if let Input::InstanceId = input
+            && let Some(v) = self.rect_iid
+        {
+            return Val::I32(v);
+        }
         let (kind, col) = match input {
             Input::VertexId => (1, 0),
             Input::InstanceId => (2, 0),
@@ -3383,6 +3712,9 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let m = self.s.m.bin(c, Bin::Mul, a, b);
+        if self.x.mac.plain_legacy_mul {
+            return m;
+        }
         if self.x.mac.legacy_fcmp {
             let fzero = self.s.m.f32(0);
             let az = self.s.m.cmp(c, pred::OEQ, a, fzero);
@@ -3764,7 +4096,7 @@ impl<'a> Lower<'a> {
     /// batch (arithmetic since the last read) after [`Mac::read_blocks`] or
     /// more reads since the last boundary.
     fn read_boundary_before(&mut self, inst: &Inst) {
-        if self.x.native.stage != HwStage::Cs || !Self::is_vector_read(inst) {
+        if (self.x.native.stage != HwStage::Cs && self.cv.is_none()) || !Self::is_vector_read(inst) {
             return;
         }
         if self.rb_reads >= u32::from(self.x.mac.read_blocks) && self.rb_alu {
@@ -3777,7 +4109,7 @@ impl<'a> Lower<'a> {
     /// After `inst` in a compute program: counts reads and keeps the vector
     /// registers' values written since the last read boundary.
     fn read_boundary_after(&mut self, inst: &Inst) {
-        if self.x.native.stage != HwStage::Cs {
+        if self.x.native.stage != HwStage::Cs && self.cv.is_none() {
             return;
         }
         let read = Self::is_vector_read(inst);
@@ -7380,10 +7712,12 @@ impl<'a> Lower<'a> {
                 };
                 let r = match name {
                     "v_fmac_f32" => self.fmad(a, bb, acc),
+                    "v_mac_f32" if self.x.mac.plain_legacy_mul => self.fmad(a, bb, acc),
                     "v_mac_f32" => {
                         let m = self.s.m.bin(c, Bin::Mul, a, bb);
                         self.s.m.bin(c, Bin::Add, m, acc)
                     }
+                    _ if self.x.mac.plain_legacy_mul => self.fmad(a, bb, acc),
                     _ => {
                         let m = self.legacy_mul(a, bb);
                         self.s.m.bin(c, Bin::Add, m, acc)
@@ -7395,12 +7729,16 @@ impl<'a> Lower<'a> {
                 let a = f(self, 0)?;
                 let bb = if self.same_sources(inst) { a } else { f(self, 1)? };
                 let cc = f(self, 2)?;
-                let m = if name == "v_mad_legacy_f32" {
-                    self.legacy_mul(a, bb)
+                let r = if self.x.mac.plain_legacy_mul {
+                    self.fmad(a, bb, cc)
                 } else {
-                    self.s.m.bin(c, Bin::Mul, a, bb)
+                    let m = if name == "v_mad_legacy_f32" {
+                        self.legacy_mul(a, bb)
+                    } else {
+                        self.s.m.bin(c, Bin::Mul, a, bb)
+                    };
+                    self.s.m.bin(c, Bin::Add, m, cc)
                 };
-                let r = self.s.m.bin(c, Bin::Add, m, cc);
                 float(self, r)
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {
@@ -7422,7 +7760,11 @@ impl<'a> Lower<'a> {
                 // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
-                let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                let r = if self.x.mac.fast_rcp {
+                    self.s.m.bin_fast(c, Bin::SDiv, one, a, 0x1F)
+                } else {
+                    self.s.m.bin(c, Bin::SDiv, one, a)
+                };
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
@@ -11057,6 +11399,22 @@ impl<'a> Lower<'a> {
         let thread = (mesh && !ready.is_empty()).then(|| self.mesh_thread());
         // Stable: two stores of one channel keep their order.
         ready.sort_by_key(|&(id, col, ..)| (id, col));
+        // Mac (`Mac::mesh_cv`): the lane's vertex or primitive in memory.
+        if self.cv.is_some() {
+            self.cv_store_outputs(primitive, &ready);
+            self.end_guarded(at, &[]);
+            return Ok(());
+        }
+        // Mac (`Mac::rect_vs`): capture triangle-1 corner outputs into SSA instead of storing.
+        if let Some(ref mut cap) = self.rect_capture {
+            for (id, col, _, x) in ready {
+                if let Some(slot) = cap.get_mut(id).and_then(|cols| cols.get_mut(usize::from(col))) {
+                    *slot = Some(x);
+                }
+            }
+            self.end_guarded(at, &[]);
+            return Ok(());
+        }
         for (id, col, suffix, x) in ready {
             let mut args = vec![
                 self.s.m.i32(id as u32),
@@ -11097,6 +11455,11 @@ impl<'a> Lower<'a> {
             let i = self.s.m.bin(c, Bin::LShr, x, shift);
             let i = self.s.m.bin(c, Bin::And, i, mask);
             args.push(self.s.m.select(c, culled, z, i));
+        }
+        if self.cv.is_some() {
+            self.cv_store_indices([args[1], args[2], args[3]]);
+            self.end_guarded(at, &[]);
+            return Ok(());
         }
         let void = self.s.t.void;
         self.s
@@ -11204,13 +11567,17 @@ impl<'a> Lower<'a> {
                 Term::CondBr(cond, t, f)
             }
             LaneExit::End => {
-                if self.s.pixel && !self.exported[b] && !self.has_done_export(b) {
-                    // A lane leaving without its final export was killed.
-                    let t = self.s.m.bool(true);
-                    self.s
-                        .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
+                if let Some(target) = self.rect_ret_to {
+                    Term::Br(target)
+                } else {
+                    if self.s.pixel && !self.exported[b] && !self.has_done_export(b) {
+                        // A lane leaving without its final export was killed.
+                        let t = self.s.m.bool(true);
+                        self.s
+                            .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
+                    }
+                    Term::Ret
                 }
-                Term::Ret
             }
             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
         };

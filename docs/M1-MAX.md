@@ -337,9 +337,10 @@ four trials). Completed handlers still arrive in commit order. The bridge took `
 "serial done": the indirect-argument scratch and TLAB pools reused a slot on it (the next command buffer's clamp
 kernel and argument copies overwrite arguments a running draw still reads), retired buffers and heaps were freed on
 it, and `wait_serial`'s early path (`VICTORY_METAL_COMPLETION_EARLY`, on by default) moved the completion word, and
-with it the title's fence payments, to it. `VICTORY_METAL_DONE_ORDER=1` makes all of them go by in-order completion
-(every command buffer up to the serial has run its completed handler); `=2` changes nothing and reports how often the
-signalled value ran ahead and how many pool slots it let go early. Both are off by default until measured.
+with it the title's fence payments, to it. The bridge now defaults to `VICTORY_METAL_DONE_ORDER=5`, the setting already
+used by the M1 Max launcher. A ring of per-serial events lets it confirm completion in order as soon as the GPU finishes.
+If Metal cannot allocate the ring, the bridge uses the completed handlers in order (`=1`). The diagnostic modes
+`=0` and `=2` retain the old shared-event behavior for comparison.
 
 ## Texture garbage: recycled heap slots (5 December)
 

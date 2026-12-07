@@ -330,6 +330,22 @@ pub(crate) struct Mac {
     /// size on the host and typed views are native texture buffers: left as
     /// they are.
     pub guard_stores: bool,
+    /// A mesh program as a compute program writing its outputs to memory
+    /// (`emit::Options::mesh_cv`, `emit::mesh_cv`).
+    pub mesh_cv: bool,
+    /// Legacy float multiplies (`v_mul_legacy_f32`, `v_mac_legacy_f32`,
+    /// `v_mad_legacy_f32`) as plain IEEE multiplies, and `v_mac_*`/`v_mad_*`
+    /// fused via `dx.op.tertiary.f32(FMad)` (`emit::clean::PLAIN_LEGACY_MUL`,
+    /// `VICTORY_PLAIN_LEGACY_MUL=1`).
+    pub plain_legacy_mul: bool,
+    /// `v_rcp_f32` / `v_rcp_iflag_f32` as `fdiv fast 1.0, a` (LLVM fast-math
+    /// flags `0x1F`) so Metal emits 1-cycle hardware `rcp` instead of a 12-op
+    /// software Newton-Raphson reciprocal (`emit::clean::FAST_RCP`,
+    /// `VICTORY_FAST_RCP=1`).
+    pub fast_rcp: bool,
+    /// A rectangle-list vertex program lowered as a plain triangle-list vertex
+    /// shader expanding 3 corners to 6 vertices (`emit::rect::translate_rect_vs`).
+    pub rect_vs: bool,
 }
 
 /// Writes [`Mac::guard_stores`] guarded, in every translation so far.

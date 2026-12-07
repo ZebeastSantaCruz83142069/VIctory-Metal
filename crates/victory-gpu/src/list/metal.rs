@@ -317,7 +317,8 @@ pub(crate) struct Recording {
     viewports: Vec<[f32; 6]>,
     scissors: Vec<[u32; 4]>,
     topology: u32,
-    blend: [f32; 4],
+    /// D3D12 starts a command list with a blend factor of all ones.
+    blend: Option<[f32; 4]>,
     stencil: u32,
     index: Option<(u64, u32, u32)>,
     pass: Option<PassKey>,
@@ -1268,6 +1269,8 @@ impl Recording {
                     });
                     let gpu = match slot_addr {
                         _ if strides => self.view_twin().and_then(|t| t.strides()).unwrap_or(0),
+                        // A mesh twin's output buffer: the bridge writes it in.
+                        _ if title_slot == Some(victory_shader::emit::CV_SLOT) => 0,
                         Some(Some(address)) if address != 0 => {
                             let fallback: u64 = if matches!(param.kind, ParamKind::Cbv) { 1 << 16 } else { 1 << 20 };
                             let cap: u64 = if matches!(param.kind, ParamKind::Cbv) { 1 << 16 } else { UAV_WRITE_CAP };
@@ -1333,6 +1336,12 @@ impl Recording {
         if p.layout.root.samplers.iter().any(|s| seen(s.visibility)) {
             out.resize(out.len().next_multiple_of(8), 0);
             out.extend(p.static_samplers.get(stage).copied().unwrap_or(0).to_le_bytes());
+        }
+        // A compute pipeline reading graphics roots is the mesh twin. The mesh
+        // stage just mirrored these same title tables and applied their depth
+        // and writeback uses in bind_draw. Only its root bytes differ.
+        if p.compute && !compute {
+            return true;
         }
         // Each table the stage reads: batch-mirror any newly written slots
         // (sharing one `BUILDING` read lock, `WrapCacheGuard`, stripe lock,
@@ -1878,7 +1887,7 @@ impl Recording {
             self.pass_sc_dirty = false;
         }
         if self.pass_blend_dirty {
-            s.blend_color(self.blend);
+            s.blend_color(self.blend.unwrap_or([1.0; 4]));
             self.pass_blend_dirty = false;
         }
         if self.pass_sref_dirty {
@@ -2257,7 +2266,7 @@ extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
 
 extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
     // SAFETY: four floats, or null for ones.
-    let f = if factor.is_null() { [1.0; 4] } else { unsafe { *factor } };
+    let f = unsafe { factor.as_ref() }.copied();
     with_state(this, |r| {
         r.blend = f;
         r.pass_blend_dirty = true;
@@ -2423,6 +2432,16 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
     super::count_draw();
     with(this, |r| {
         if r.topology == RECTANGLE_LIST
+            && r.metal_pipeline().is_some_and(|p| p.rect_vs)
+        {
+            let rects = vertices / 3;
+            let first_rect = first / 3;
+            if rects > 0 && instances > 0 && r.bind_draw().is_some() {
+                r.current.stream.draw(3, first_rect * 6, rects * 6, instances, first_instance);
+            }
+            return;
+        }
+        if r.topology == RECTANGLE_LIST
             && r.metal_pipeline().is_some_and(|p| !p.rect_inputs.is_empty())
         {
             let rects = vertices / 3;
@@ -2449,6 +2468,13 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
 extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
     super::count_draw();
     with(this, |r| {
+        if r.topology == RECTANGLE_LIST && r.metal_pipeline().is_some_and(|p| p.rect_vs) {
+            static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!("rect_vs: unexpected DrawIndexedInstanced on RECTANGLE_LIST rect_vs pipeline");
+            }
+            return;
+        }
         let Ok(geometry) = r.geometry_draw() else {
             return;
         };
@@ -2484,6 +2510,7 @@ extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
     super::count_draw();
     with(this, |r| {
         if let Some(p) = r.bind_draw().filter(|p| p.mesh) {
+            r.emit_mesh_cv(&p);
             r.current.stream.draw_mesh([x, y, z], p.threads);
         }
     });
@@ -3174,6 +3201,26 @@ impl Recording {
                 return true;
             }
         }
+        if self.topology == RECTANGLE_LIST
+            && kind == 0
+            && self.metal_pipeline().is_some_and(|p| p.rect_vs)
+        {
+            if self.bind_draw().is_some() {
+                self.current.stream.indirect(Indirect::RectDraw, at, stride, max, counted, widest);
+                fix_indirect(&mut self.current.stream);
+            }
+            return true;
+        }
+        if self.topology == RECTANGLE_LIST
+            && kind == 1
+            && self.metal_pipeline().is_some_and(|p| p.rect_vs)
+        {
+            static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!("rect_vs: unexpected indexed ExecuteIndirect on RECTANGLE_LIST rect_vs pipeline");
+            }
+            return why(4, "indexed indirect on rect_vs");
+        }
         let geometry = match kind {
             3 => None,
             _ => match self.geometry_draw() {
@@ -3206,6 +3253,18 @@ impl Recording {
             (3, _, _, _) if p.mesh => Indirect::Mesh { threads: p.threads },
             _ => return why(7, "topology or non-mesh mismatch"),
         };
+        // `VICTORY_METAL_MESH_CV`: a one-record mesh ExecuteIndirect may run
+        // as its pipeline's twin; the bridge decides (`K_MESH_CV`). The
+        // twin's compute arguments are the mesh stage's, laid out for it.
+        if kind == 3 {
+            if max == 1 {
+                self.emit_mesh_cv(p);
+            } else if crate::pipeline::mesh_cv_at(self.ab) {
+                // Multi-record mesh batches are always native. A depth pass
+                // and a colour pass for the same mesh must take the same path.
+                self.current.stream.mesh_cv_hold();
+            }
+        }
         self.current.stream.indirect(what, at, stride, max, counted, widest);
         fix_indirect(&mut self.current.stream);
         // An indexed one's index buffer: operands 10 and 11 (plain) or operand 12 (geometry GPU address).
@@ -3217,6 +3276,52 @@ impl Recording {
             }
         }
         true
+    }
+
+    /// `VICTORY_METAL_MESH_CV`: if this side has MESH_CV on and `p` has a
+    /// twin, records right before the mesh draw (`K_INDIRECT` kind 3 or
+    /// `K_DRAW_MESH`) its stage-4 compute args and `K_MESH_CV` when it is
+    /// made, else a `K_MESH_CV` that holds the twins back (the bridge decides
+    /// per frame, [`crate::pipeline::metal::CvDraw`]).
+    fn emit_mesh_cv(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
+        use crate::pipeline::metal::{CvDraw, cv_for_draw};
+        if !crate::pipeline::mesh_cv_at(self.ab) {
+            return;
+        }
+        let Some(twin) = p.cv.as_ref() else { return };
+        let cv = match cv_for_draw(twin) {
+            CvDraw::Twin(cv) => cv,
+            CvDraw::Hold => {
+                self.current.stream.mesh_cv_hold();
+                return;
+            }
+        };
+        let heaps = self.heap_handles();
+        let mut args = std::mem::take(&mut self.arg_buf);
+        let mut fixes = std::mem::take(&mut self.arg_fixes);
+        // The same tables as the mesh stage's: their twin uses were applied.
+        let ok = self.arguments_into(&cv.compute, 0, false, &mut args, &mut fixes);
+        if ok {
+            let s = &mut self.current.stream;
+            s.args(RenderStage::CvCompute, heaps, &args);
+            s.fix_bytes(&fixes);
+            s.mesh_cv(
+                cv.compute.handle,
+                cv.render,
+                cv.threads,
+                cv.block,
+                cv.group_vertices,
+                cv.out_at,
+                cv.vgroup_bytes,
+                cv.igroup_bytes,
+            );
+        } else {
+            // No twin record for this draw: hold, so the bridge does not draw it as mesh in a frame that
+            // draws its siblings as twins (equal depth tests across passes).
+            self.current.stream.mesh_cv_hold();
+        }
+        self.arg_buf = args;
+        self.arg_fixes = fixes;
     }
 }
 

@@ -734,6 +734,28 @@ pub(crate) fn shader_clean() -> u32 {
             } else {
                 0
             };
+        // `VICTORY_PLAIN_LEGACY_MUL=1`: legacy float multiplies as plain IEEE
+        // multiplies and `v_mac_*`/`v_mad_*` fused via FMad.
+        let passes = passes
+            | if setting(std::env::var("VICTORY_PLAIN_LEGACY_MUL").ok().as_deref(), false) {
+                victory_shader::emit::clean::PLAIN_LEGACY_MUL
+            } else {
+                0
+            };
+        // `VICTORY_FAST_RCP=1`: `v_rcp_f32` / `v_rcp_iflag_f32` as `fdiv fast 1.0, a`
+        // so Apple's Metal compiler emits 1-cycle hardware `rcp`.
+        let passes = passes
+            | if setting(std::env::var("VICTORY_FAST_RCP").ok().as_deref(), false) {
+                victory_shader::emit::clean::FAST_RCP
+            } else {
+                0
+            };
+        if passes & victory_shader::emit::clean::FAST_RCP != 0 {
+            tracing::info!("VICTORY_FAST_RCP=1: v_rcp_f32 lowers as fdiv fast 1.0, a (hardware rcp)");
+        }
+        if passes & victory_shader::emit::clean::PLAIN_LEGACY_MUL != 0 {
+            tracing::info!("VICTORY_PLAIN_LEGACY_MUL=1: legacy float multiplies lower as plain multiplies and mac/mad fuse via FMad");
+        }
         if passes & victory_shader::emit::clean::GUARD_STORES != 0 {
             tracing::info!("VICTORY_GUARD_STORES=1: raw and structured buffer writes through heap views only inside the view's size");
         }
@@ -814,6 +836,31 @@ pub(crate) fn nobounds_keeps<'a>(hashes: impl Iterator<Item = &'a str>) -> bool 
     keep.is_some()
 }
 
+/// Bits 33–35 of `GraphicsArgs.kind` for `VICTORY_METAL_NOBOUNDS_GFX_SKIP`:
+/// bit 33 keeps bounds checks on the first (vertex/mesh/object) stage, bit 34
+/// on geometry, and bit 35 on fragment.
+pub(crate) fn nobounds_gfx_keep_bits(first: Option<&str>, geom: Option<&str>, frag: Option<&str>) -> u64 {
+    static SKIP: OnceLock<Vec<String>> = OnceLock::new();
+    let skip = SKIP.get_or_init(|| skip_names(std::env::var("VICTORY_METAL_NOBOUNDS_GFX_SKIP").ok().as_deref()));
+    if skip.is_empty() {
+        return 0;
+    }
+    let mut bits = 0u64;
+    if let Some(h) = first.and_then(|h| skip_matches(skip, std::iter::once(h))) {
+        tracing::info!(shader = h, stage = "first", "VICTORY_METAL_NOBOUNDS_GFX_SKIP: stage keeps its bounds checks");
+        bits |= 1u64 << 33;
+    }
+    if let Some(h) = geom.and_then(|h| skip_matches(skip, std::iter::once(h))) {
+        tracing::info!(shader = h, stage = "geometry", "VICTORY_METAL_NOBOUNDS_GFX_SKIP: stage keeps its bounds checks");
+        bits |= 1u64 << 34;
+    }
+    if let Some(h) = frag.and_then(|h| skip_matches(skip, std::iter::once(h))) {
+        tracing::info!(shader = h, stage = "fragment", "VICTORY_METAL_NOBOUNDS_GFX_SKIP: stage keeps its bounds checks");
+        bits |= 1u64 << 35;
+    }
+    bits
+}
+
 /// The names a skip list holds, lower case.
 fn skip_names(text: Option<&str>) -> Vec<String> {
     text.unwrap_or("")
@@ -889,8 +936,10 @@ mod shader_clean_tests {
         assert_eq!(READ_BLOCKS & (ALL | LOOSE_MINMAX | LOOSE_MED3), 0);
         use victory_shader::emit::clean::LEGACY_FCMP;
         assert_eq!(LEGACY_FCMP & (ALL | LOOSE_MINMAX | LOOSE_MED3 | READ_BLOCKS), 0);
-        use victory_shader::emit::clean::GROUP_FENCE;
+        use victory_shader::emit::clean::{FAST_RCP, GROUP_FENCE, GUARD_STORES, PLAIN_LEGACY_MUL};
         assert_eq!(GROUP_FENCE & (ALL | LOOSE_MINMAX | LOOSE_MED3 | READ_BLOCKS | LEGACY_FCMP), 0);
+        assert_eq!(PLAIN_LEGACY_MUL & (ALL | LOOSE_MINMAX | LOOSE_MED3 | READ_BLOCKS | LEGACY_FCMP | GROUP_FENCE | GUARD_STORES), 0);
+        assert_eq!(FAST_RCP & (ALL | LOOSE_MINMAX | LOOSE_MED3 | READ_BLOCKS | LEGACY_FCMP | GROUP_FENCE | GUARD_STORES | PLAIN_LEGACY_MUL), 0);
     }
 }
 
@@ -1963,6 +2012,174 @@ pub(crate) fn key(
         h.update(b"halves walk");
     }
     *h.finalize().as_bytes()
+}
+
+/// Per-shader translation option overrides (`VICTORY_*_PROGRAMS`, off by default).
+/// Applied in `pipeline::translate` before `shader_cache::host_shader_with` so
+/// `shader_cache.rs` bytes stay unchanged and warm caches for all other shaders
+/// are preserved.
+#[cfg(windows)]
+pub(crate) fn program_options_override(container: &[u8]) -> Option<victory_shader::emit::Options> {
+    struct Lists {
+        halves_across: Vec<String>,
+        halves_exact: Vec<String>,
+        halves_order: Vec<String>,
+        read_blocks: Option<(u32, Vec<String>)>,
+        wide_loads: Vec<String>,
+        f16_host: Vec<String>,
+        native_f16: Vec<String>,
+        bvh_miss: Vec<String>,
+        plain_legacy_mul_only: Vec<String>,
+        plain_legacy_mul_skip: Vec<String>,
+        fast_rcp_only: Vec<String>,
+        fast_rcp_skip: Vec<String>,
+        any: bool,
+    }
+    fn parse_hashes(var: &str) -> Vec<String> {
+        std::env::var(var)
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect()
+    }
+    fn parse_read_blocks() -> Option<(u32, Vec<String>)> {
+        let raw = std::env::var("VICTORY_READ_BLOCKS_PROGRAMS").ok()?;
+        let (n_str, rest) = raw.trim().split_once(':')?;
+        let n = n_str.trim().parse::<u32>().ok()?;
+        if !(1..=victory_shader::emit::clean::READ_BLOCKS_MAX).contains(&n) {
+            return None;
+        }
+        let hashes: Vec<String> = rest
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect();
+        (!hashes.is_empty()).then_some((n, hashes))
+    }
+    static LISTS: OnceLock<Lists> = OnceLock::new();
+    let l = LISTS.get_or_init(|| {
+        let halves_across = parse_hashes("VICTORY_HALVES_ACROSS_PROGRAMS");
+        let halves_exact = parse_hashes("VICTORY_HALVES_EXACT_PROGRAMS");
+        let halves_order = parse_hashes("VICTORY_HALVES_ORDER_PROGRAMS");
+        let read_blocks = parse_read_blocks();
+        let wide_loads = parse_hashes("VICTORY_WIDE_LOADS_PROGRAMS");
+        let f16_host = parse_hashes("VICTORY_F16_HOST_PROGRAMS");
+        let native_f16 = parse_hashes("VICTORY_NATIVE_F16_PROGRAMS");
+        let bvh_miss = parse_hashes("VICTORY_BVH_MISS_PROGRAMS");
+        let plain_legacy_mul_only = parse_hashes("VICTORY_PLAIN_LEGACY_MUL_PROGRAMS");
+        let plain_legacy_mul_skip = parse_hashes("VICTORY_PLAIN_LEGACY_MUL_SKIP");
+        let fast_rcp_only = parse_hashes("VICTORY_FAST_RCP_PROGRAMS");
+        let fast_rcp_skip = parse_hashes("VICTORY_FAST_RCP_SKIP");
+        let any = !halves_across.is_empty()
+            || !halves_exact.is_empty()
+            || !halves_order.is_empty()
+            || read_blocks.is_some()
+            || !wide_loads.is_empty()
+            || !f16_host.is_empty()
+            || !native_f16.is_empty()
+            || !bvh_miss.is_empty()
+            || !plain_legacy_mul_only.is_empty()
+            || !plain_legacy_mul_skip.is_empty()
+            || !fast_rcp_only.is_empty()
+            || !fast_rcp_skip.is_empty();
+        if any {
+            tracing::info!(
+                across = halves_across.len(),
+                exact = halves_exact.len(),
+                order = halves_order.len(),
+                read_blocks = ?read_blocks.as_ref().map(|(n, v)| (*n, v.len())),
+                wide_loads = wide_loads.len(),
+                f16_host = f16_host.len(),
+                native_f16 = native_f16.len(),
+                bvh_miss = bvh_miss.len(),
+                plain_legacy_mul_only = plain_legacy_mul_only.len(),
+                plain_legacy_mul_skip = plain_legacy_mul_skip.len(),
+                fast_rcp_only = fast_rcp_only.len(),
+                fast_rcp_skip = fast_rcp_skip.len(),
+                "per-program shader option overrides active (warm cache preserved for other shaders)"
+            );
+        }
+        Lists {
+            halves_across,
+            halves_exact,
+            halves_order,
+            read_blocks,
+            wide_loads,
+            f16_host,
+            native_f16,
+            bvh_miss,
+            plain_legacy_mul_only,
+            plain_legacy_mul_skip,
+            fast_rcp_only,
+            fast_rcp_skip,
+            any,
+        }
+    });
+    if !l.any {
+        return None;
+    }
+    let hex = blake3::hash(container).to_hex();
+    let h = &hex[..16];
+    let has = |v: &[String]| v.iter().any(|x| x == h);
+    let mut changed = false;
+    let mut opts = crate::shader_cache::runtime_options();
+    if has(&l.halves_across) {
+        opts.halves_across = true;
+        changed = true;
+    }
+    if has(&l.halves_exact) {
+        opts.halves_local = false;
+        opts.halves_shared_lds = false;
+        opts.halves_fast_first = false;
+        opts.halves_across = true;
+        changed = true;
+    }
+    if has(&l.halves_order) {
+        opts.halves_order = true;
+        opts.lds_order = true;
+        changed = true;
+    }
+    if let Some((n, ref list)) = l.read_blocks
+        && has(list)
+    {
+        use victory_shader::emit::clean;
+        opts.shader_clean = (opts.shader_clean & !clean::READ_BLOCKS) | (n << clean::READ_BLOCKS_SHIFT);
+        changed = true;
+    }
+    if has(&l.wide_loads) {
+        opts.wide_loads = true;
+        changed = true;
+    }
+    if has(&l.f16_host) {
+        opts.f16_host = true;
+        changed = true;
+    }
+    if has(&l.native_f16) {
+        opts.native_f16 = true;
+        changed = true;
+    }
+    if has(&l.bvh_miss) {
+        opts.bvh_miss = true;
+        changed = true;
+    }
+    if has(&l.plain_legacy_mul_only) {
+        opts.shader_clean |= victory_shader::emit::clean::PLAIN_LEGACY_MUL;
+        changed = true;
+    }
+    if has(&l.plain_legacy_mul_skip) {
+        opts.shader_clean &= !victory_shader::emit::clean::PLAIN_LEGACY_MUL;
+        changed = true;
+    }
+    if has(&l.fast_rcp_only) {
+        opts.shader_clean |= victory_shader::emit::clean::FAST_RCP;
+        changed = true;
+    }
+    if has(&l.fast_rcp_skip) {
+        opts.shader_clean &= !victory_shader::emit::clean::FAST_RCP;
+        changed = true;
+    }
+    changed.then_some(opts)
 }
 
 #[cfg(test)]

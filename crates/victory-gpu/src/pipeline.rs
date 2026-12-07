@@ -283,7 +283,8 @@ impl Shader {
                             || (self.stage == "mesh"
                                 && victory_shader::emit::mesh_outputs(&t.host.dxil)
                                     .is_some_and(|o| o.bytes() > link_mesh_over()))
-                    });
+                    }) || (self.stage == "mesh" && mesh_cv_on())
+                        || (self.stage == "vertex" && rect_vs_on());
                     if !keep {
                         *container = Vec::new();
                     }
@@ -411,6 +412,7 @@ fn translate(
     container: &[u8],
     options: Option<victory_shader::emit::Options>,
 ) -> (Result<Translated, String>, bool) {
+    let options = options.or_else(|| crate::mac_switches::program_options_override(container));
     let (host, cached) = match options {
         Some(options) => crate::shader_cache::host_shader_with(container, options),
         None => crate::shader_cache::host_shader(container),
@@ -553,6 +555,152 @@ impl Shader {
             options: self.options,
         })
     }
+}
+
+/// Mac (`VICTORY_METAL_MESH_CV=1`, off by default): mesh pipelines also get
+/// a twin that runs the mesh program as compute and draws what it wrote with
+/// a vertex program (`victory_shader::emit::mesh_cv`; `pipeline::metal`).
+/// Also true when `VICTORY_AB` toggles `VICTORY_METAL_MESH_CV` so twins are
+/// built for side B.
+#[cfg(windows)]
+pub(crate) fn mesh_cv_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_METAL_MESH_CV") || crate::ab::names("VICTORY_METAL_MESH_CV");
+        if on {
+            tracing::info!("VICTORY_METAL_MESH_CV: mesh pipelines get compute + vertex twins");
+        }
+        on
+    })
+}
+
+/// Whether `VICTORY_METAL_MESH_CV` is active on `VICTORY_AB` side `b`.
+#[cfg(windows)]
+pub(crate) fn mesh_cv_at(b: bool) -> bool {
+    static BASE: OnceLock<bool> = OnceLock::new();
+    let base = *BASE.get_or_init(|| crate::switch::on("VICTORY_METAL_MESH_CV"));
+    crate::ab::flag_at("VICTORY_METAL_MESH_CV", b, base, |v| !matches!(v.trim(), "" | "0" | "off"))
+}
+
+/// A mesh program translated as compute ([`mesh_cv_on`]): the shader as
+/// its twin's only stage, and what the program writes.
+#[cfg(windows)]
+pub(crate) struct CvTranslation {
+    pub(crate) shader: Arc<Shader>,
+    pub(crate) shape: victory_shader::emit::CvShape,
+}
+
+/// The mesh shader `ms` translated as compute, made once per shader (`None`
+/// where it does not translate so, said once). Cached on disk under
+/// `<VICTORY_CACHE_DIR>/cv-v2/` without touching `shader_cache.rs`.
+#[cfg(windows)]
+pub(crate) fn translate_cv(
+    ms: &Shader,
+    key: [u8; 32],
+    options: victory_shader::emit::Options,
+    depth_only: bool,
+) -> Option<Arc<CvTranslation>> {
+    type Cell = Arc<OnceLock<Option<Arc<CvTranslation>>>>;
+    static MADE: Mutex<Option<HashMap<[u8; 32], Cell>>> = Mutex::new(None);
+    let cell = MADE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .entry(key)
+        .or_default()
+        .clone();
+    cell.get_or_init(|| {
+        let orig = ms.translated()?;
+        if let Some((host, shape)) = crate::cv_cache::load(&key) {
+            let t = Translated { host, used: orig.used.clone(), format: orig.format };
+            return Some(Arc::new(CvTranslation { shader: ms.with_translation(t), shape }));
+        }
+        let mut bytes = ms.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if bytes.is_empty()
+            && let (Some(full), Some(dir)) = (ms.spilled.get(), SPILL_DIR.get())
+        {
+            bytes = crate::read_file(&spill_path(dir, full)).unwrap_or_default();
+        }
+        if bytes.is_empty() {
+            tracing::info!(mesh = %ms.hash, "mesh as compute: the program's bytes are gone");
+            return None;
+        }
+        let res = if depth_only {
+            victory_shader::emit::translate_cv_depth_only(&bytes, options)
+        } else {
+            victory_shader::emit::translate_cv(&bytes, options)
+        };
+        match res {
+            Ok((host, shape)) => {
+                crate::cv_cache::store(&key, &host, &shape);
+                let t = Translated { host, used: orig.used.clone(), format: orig.format };
+                Some(Arc::new(CvTranslation { shader: ms.with_translation(t), shape }))
+            }
+            Err(e) => {
+                tracing::info!(mesh = %ms.hash, depth_only, error = %e, "mesh as compute: not translated");
+                None
+            }
+        }
+    })
+    .clone()
+}
+
+/// Whether `VICTORY_METAL_RECT_VS=1` is enabled (keep vertex shader containers
+/// so vertex-bufferless `RECTANGLE_LIST` pipelines translate natively).
+#[cfg(windows)]
+pub(crate) fn rect_vs_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_METAL_RECT_VS")
+            .ok()
+            .is_some_and(|v| !matches!(v.trim(), "" | "0" | "off" | "false"));
+        if on {
+            tracing::info!("VICTORY_METAL_RECT_VS=1: vertex-bufferless RECTANGLE_LIST pipelines use native 6-vertex triangle vertex shaders");
+        }
+        on
+    })
+}
+
+/// The rectangle-list vertex shader `vs` translated directly as a 6-vertex-per-rect
+/// triangle-list vertex shader (`VICTORY_METAL_RECT_VS=1`), made once per shader.
+#[cfg(windows)]
+pub(crate) fn translate_rect_vs(vs: &Shader) -> Option<Arc<Shader>> {
+    type Cell = Arc<OnceLock<Option<Arc<Shader>>>>;
+    static MADE: Mutex<Option<HashMap<([u8; 32], u32), Cell>>> = Mutex::new(None);
+    let options = vs.options.unwrap_or_else(crate::shader_cache::runtime_options);
+    let key = (vs.full_hash, options.shader_clean);
+    let cell = MADE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .entry(key)
+        .or_default()
+        .clone();
+    cell.get_or_init(|| {
+        let orig = vs.translated()?;
+        let mut bytes = vs.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if bytes.is_empty()
+            && let (Some(full), Some(dir)) = (vs.spilled.get(), SPILL_DIR.get())
+        {
+            bytes = crate::read_file(&spill_path(dir, full)).unwrap_or_default();
+        }
+        if bytes.is_empty() {
+            tracing::info!(vertex = %vs.hash, "rect_vs: the program's bytes are gone");
+            return None;
+        }
+        match victory_shader::emit::translate_rect_vs(&bytes, options) {
+            Ok(host) => {
+                tracing::info!(vertex = %vs.hash, dxil_bytes = host.dxil.len(), "rect_vs: translated native rectangle vertex shader");
+                let t = Translated { host, used: orig.used.clone(), format: orig.format };
+                Some(vs.with_translation(t))
+            }
+            Err(e) => {
+                tracing::info!(vertex = %vs.hash, error = %e, "rect_vs: falling back to geometry shader");
+                None
+            }
+        }
+    })
+    .clone()
 }
 
 /// Re-translates a mesh shader together with its paired pixel shader (if any)

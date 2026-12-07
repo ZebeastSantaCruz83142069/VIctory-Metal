@@ -111,6 +111,28 @@ fn the_completion_word_moves_with_no_wait() {
     m.release(w.handle);
 }
 
+#[test]
+fn wait_keeps_every_write_visible_across_completion_ring_wrap() {
+    let Some(m) = bridge("wait_keeps_every_write_visible_across_completion_ring_wrap") else { return };
+    const COMMANDS: usize = 280;
+    let memory = Memory::new(1 << 16);
+    memory.bytes().fill(0);
+    let wrapped = m.wrap(memory.at, memory.len).expect("wrap");
+    let errors = m.errors();
+    let mut last = 0;
+    for i in 0..COMMANDS {
+        let mut stream = Stream::default();
+        stream.fill(wrapped.handle, (i * 4) as u64, 4, (i % 251 + 1) as u8);
+        last = m.submit(&mut stream).expect("submit after reusing a completion slot");
+    }
+    assert!(m.wait(last, Duration::from_secs(5)) >= last);
+    assert_eq!(m.errors(), errors);
+    for (i, bytes) in memory.bytes()[..COMMANDS * 4].chunks_exact(4).enumerate() {
+        assert_eq!(bytes, [(i % 251 + 1) as u8; 4], "missing fill {i}");
+    }
+    m.release(wrapped.handle);
+}
+
 /// binding-test.hlsl: VIctory's host binding contract (user data at b0,
 /// root views in space 1, the space-2 tables, a static sampler, both heaps
 /// directly indexed), compiled by the build script's DXC.

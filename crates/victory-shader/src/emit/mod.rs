@@ -321,10 +321,12 @@ mod mask_flag_tests;
 #[cfg(test)]
 mod mask_join_tests;
 mod deltas;
+pub mod mesh_cv;
 mod rect;
 pub use container::sign as sign_container;
 pub use deltas::{VERTEX_DELTA_TOP, VERTEX_DELTAS, needs_vertex_deltas, vertex_delta_gs};
-pub use rect::{rectangle_gs, right_angle};
+pub use mesh_cv::{CV_SLOT, CvShape, cv_vertex_shader, translate_cv, translate_cv_depth_only};
+pub use rect::{rectangle_gs, right_angle, translate_rect_vs};
 #[cfg(all(test, windows))]
 mod memory_tests;
 #[cfg(test)]
@@ -1099,6 +1101,14 @@ pub mod clean {
     /// inside the view's size (`lower::Mac::guard_stores`,
     /// `VICTORY_GUARD_STORES=1`).
     pub const GUARD_STORES: u32 = 1 << 26;
+    /// Not a pass: legacy float multiplies (`v_mul_legacy_f32`,
+    /// `v_mac_legacy_f32`, `v_mad_legacy_f32`) as plain IEEE multiplies, and
+    /// `v_mac_*`/`v_mad_*` fused via `FMad` (`lower::Mac::plain_legacy_mul`,
+    /// `VICTORY_PLAIN_LEGACY_MUL=1`).
+    pub const PLAIN_LEGACY_MUL: u32 = 1 << 27;
+    /// Not a pass: `v_rcp_f32` / `v_rcp_iflag_f32` as `fdiv fast 1.0, a`
+    /// (`lower::Mac::fast_rcp`, `VICTORY_FAST_RCP=1`).
+    pub const FAST_RCP: u32 = 1 << 28;
 }
 
 /// Metal's limit on a mesh shader's outputs per thread group, in bytes
@@ -1648,6 +1658,10 @@ fn emit_form_with(
             legacy_fcmp: options.shader_clean & clean::LEGACY_FCMP != 0,
             group_fence: options.shader_clean & clean::GROUP_FENCE != 0,
             guard_stores: options.shader_clean & clean::GUARD_STORES != 0,
+            mesh_cv: mesh_cv::active(),
+            plain_legacy_mul: options.shader_clean & clean::PLAIN_LEGACY_MUL != 0,
+            fast_rcp: options.shader_clean & clean::FAST_RCP != 0,
+            rect_vs: rect::active(),
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {

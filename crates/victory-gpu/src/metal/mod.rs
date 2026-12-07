@@ -251,6 +251,7 @@ impl Metal {
         fragment: Option<&[u8]>,
         targets: &RenderTargets,
         inputs: &[VertexInput],
+        keep_bits: u64,
     ) -> Result<RenderPipeline, String> {
         let mut input = [VertexInput::default(); 16];
         for (to, from) in input.iter_mut().zip(inputs) {
@@ -263,7 +264,7 @@ impl Metal {
         };
         let mesh = kind == 2;
         let mut a = bridge::GraphicsArgs {
-            kind,
+            kind: kind | (keep_bits & (0xfu64 << 32)),
             first: first.as_ptr() as u64,
             first_len: first.len() as u64,
             geometry: geometry.map_or(0, |g| g.as_ptr() as u64),
@@ -462,6 +463,7 @@ impl Metal {
         }
         p.frames += 1;
         p.cpu_ns += args.cpu_ns;
+        crate::pipeline::metal::cv_latch();
         if args.ok != 0 {
             p.size = (args.width, args.height);
         }
@@ -502,6 +504,10 @@ impl Metal {
                 crossings,
                 misses,
                 pipelines = ?crate::pipeline::metal::made(),
+                mesh_twins = ?crate::pipeline::metal::cv_made(),
+                mesh_twin_gate = ?crate::pipeline::metal::cv_gate_counts(),
+                mesh_twin_sync = ?crate::pipeline::metal::cv_sync_counts(),
+                mesh_twin_us = ?crate::pipeline::metal::cv_phase_us(),
                 gpu_errors = self.errors(),
                 completed = self.completed(),
                 times_ms = %times,
