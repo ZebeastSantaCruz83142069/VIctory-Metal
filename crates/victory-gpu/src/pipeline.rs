@@ -283,7 +283,7 @@ impl Shader {
                             || (self.stage == "mesh"
                                 && victory_shader::emit::mesh_outputs(&t.host.dxil)
                                     .is_some_and(|o| o.bytes() > link_mesh_over()))
-                    }) || (self.stage == "mesh" && mesh_cv_on())
+                    }) || (self.stage == "mesh" && mesh_cv_pipeline(false))
                         || (self.stage == "vertex" && rect_vs_on());
                     if !keep {
                         *container = Vec::new();
@@ -557,32 +557,89 @@ impl Shader {
     }
 }
 
-/// Mac (`VICTORY_METAL_MESH_CV=1`, off by default): mesh pipelines also get
-/// a twin that runs the mesh program as compute and draws what it wrote with
-/// a vertex program (`victory_shader::emit::mesh_cv`; `pipeline::metal`).
-/// Also true when `VICTORY_AB` toggles `VICTORY_METAL_MESH_CV` so twins are
-/// built for side B.
+/// Which passes may replace mesh draws with their compute and vertex twins.
 #[cfg(windows)]
-pub(crate) fn mesh_cv_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = crate::switch::on("VICTORY_METAL_MESH_CV") || crate::ab::names("VICTORY_METAL_MESH_CV");
-        if on {
-            tracing::info!("VICTORY_METAL_MESH_CV: mesh pipelines get compute + vertex twins");
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MeshCvMode {
+    Off,
+    ShadowAtlases,
+    All,
+}
+
+#[cfg(windows)]
+fn mesh_cv_mode(value: &str) -> MeshCvMode {
+    match value.trim() {
+        "" | "0" | "off" | "false" => MeshCvMode::Off,
+        "all" => MeshCvMode::All,
+        _ => MeshCvMode::ShadowAtlases,
+    }
+}
+
+#[cfg(windows)]
+fn mesh_cv_mode_at(b: bool) -> MeshCvMode {
+    static BASE: OnceLock<MeshCvMode> = OnceLock::new();
+    let base = *BASE.get_or_init(|| {
+        let mode = mesh_cv_mode(&std::env::var("VICTORY_METAL_MESH_CV").unwrap_or_default());
+        if mode != MeshCvMode::Off {
+            tracing::info!(?mode, "VICTORY_METAL_MESH_CV: mesh pipelines get compute and vertex twins");
         }
-        on
+        mode
+    });
+    crate::ab::value_at(
+        "VICTORY_METAL_MESH_CV",
+        b,
+        base,
+        |a| if *a == MeshCvMode::Off { MeshCvMode::ShadowAtlases } else { MeshCvMode::Off },
+        mesh_cv_mode,
+    )
+}
+
+/// Build twins for either side of an A/B. Pipelines with color targets can
+/// use a twin only in the unrestricted diagnostic mode.
+#[cfg(windows)]
+pub(crate) fn mesh_cv_pipeline(has_color: bool) -> bool {
+    [false, true].into_iter().any(|side| match mesh_cv_mode_at(side) {
+        MeshCvMode::Off => false,
+        MeshCvMode::ShadowAtlases => !has_color,
+        MeshCvMode::All => true,
     })
 }
 
-/// Whether `VICTORY_METAL_MESH_CV` is active on `VICTORY_AB` side `b`.
+/// With `VICTORY_METAL_MESH_CV=1`, keep the scene depth and color passes
+/// native. A late fallback on either pass otherwise pairs different depth
+/// values, even with the bridge's frame gate. `all` is for diagnostics.
+/// A disabled pass returns `None`. An enabled pass returns whether a missing
+/// twin should hold the whole frame.
 #[cfg(windows)]
-pub(crate) fn mesh_cv_at(b: bool) -> bool {
-    static BASE: OnceLock<bool> = OnceLock::new();
-    let base = *BASE.get_or_init(|| crate::switch::on("VICTORY_METAL_MESH_CV"));
-    crate::ab::flag_at("VICTORY_METAL_MESH_CV", b, base, |v| !matches!(v.trim(), "" | "0" | "off"))
+pub(crate) fn mesh_cv_frame_hold(b: bool, shadow_atlas: bool) -> Option<bool> {
+    static LOCAL_FALLBACK: OnceLock<bool> = OnceLock::new();
+    let local = *LOCAL_FALLBACK.get_or_init(|| crate::switch::on("VICTORY_METAL_MESH_CV_LOCAL_FALLBACK"));
+    mesh_cv_draw_policy(mesh_cv_mode_at(b), shadow_atlas, local)
 }
 
-/// A mesh program translated as compute ([`mesh_cv_on`]): the shader as
+/// The frame needs a hold only when a fallback can split an equal-depth
+/// pair. A standalone shadow atlas has no matching color pass.
+#[cfg(windows)]
+fn mesh_cv_draw_policy(mode: MeshCvMode, shadow_atlas: bool, local_fallback: bool) -> Option<bool> {
+    match mode {
+        MeshCvMode::All => Some(true),
+        MeshCvMode::ShadowAtlases if shadow_atlas => Some(!local_fallback),
+        _ => None,
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn mesh_cv_local_fallback_leaves_scene_depth_and_color_together() {
+    assert_eq!(mesh_cv_draw_policy(MeshCvMode::Off, true, true), None);
+    assert_eq!(mesh_cv_draw_policy(MeshCvMode::ShadowAtlases, false, true), None);
+    assert_eq!(mesh_cv_draw_policy(MeshCvMode::ShadowAtlases, true, true), Some(false));
+    assert_eq!(mesh_cv_draw_policy(MeshCvMode::ShadowAtlases, true, false), Some(true));
+    assert_eq!(mesh_cv_draw_policy(MeshCvMode::All, true, true), Some(true));
+    assert_eq!(mesh_cv_draw_policy(MeshCvMode::All, false, true), Some(true));
+}
+
+/// A mesh program translated as compute ([`mesh_cv_pipeline`]): the shader as
 /// its twin's only stage, and what the program writes.
 #[cfg(windows)]
 pub(crate) struct CvTranslation {

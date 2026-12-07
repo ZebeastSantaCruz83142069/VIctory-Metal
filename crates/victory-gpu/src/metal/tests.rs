@@ -323,7 +323,7 @@ fn draw_triangle(name: &str, mesh: bool) {
     targets.colors[0] = RGBA8_UNORM;
     targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
     let program = if mesh { crate::metal::Program::Mesh(&first) } else { crate::metal::Program::Vertex(&first) };
-    let pipeline = match m.render_pipeline(program, Some(&pixel), &targets, &[]) {
+    let pipeline = match m.render_pipeline(program, Some(&pixel), &targets, &[], 0) {
         Ok(p) => p,
         Err(e) if e.contains("VICTORY_MSC_LIB") => {
             println!("SKIPPED {name}: {e}");
@@ -338,21 +338,23 @@ fn draw_triangle(name: &str, mesh: bool) {
     let target = m
         .texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: 64, height: 64, usage: 1 | 4, storage: 0, ..Default::default() })
         .expect("target");
-    let colour = [0.25f32, 0.5, 0.75, 1.0];
-    let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
+    let colours = [[0.25f32, 0.5, 0.75, 1.0], [0.75, 0.25, 0.5, 1.0]];
+    let arguments = colours.map(|colour| colour.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>());
     let mut s = Stream::default();
     let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
     s.pass(&[(attachment, [0.0; 4])], None, None, (64, 64), 1, 1);
     s.render_pipeline(pipeline.handle, 0);
     s.raster(0, 0, 0, [0.0; 3], 0);
     s.viewports(&[[0.0, 0.0, 64.0, 64.0, 0.0, 1.0]]);
-    s.scissors(&[[0, 0, 64, 64]]);
-    s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
     const TRIANGLE: u64 = 3;
-    if mesh {
-        s.draw_mesh([1, 1, 1], pipeline.threads);
-    } else {
-        s.draw(TRIANGLE, 0, 3, 1, 0);
+    for (x, bytes) in [(0, &arguments[0]), (0, &arguments[0]), (32, &arguments[1])] {
+        s.scissors(&[[x, 0, 32, 64]]);
+        s.args(stream::RenderStage::Fragment, (0, 0), bytes);
+        if mesh {
+            s.draw_mesh([1, 1, 1], pipeline.threads);
+        } else {
+            s.draw(TRIANGLE, 0, 3, 1, 0);
+        }
     }
     s.end_pass();
     let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
@@ -360,9 +362,11 @@ fn draw_triangle(name: &str, mesh: bool) {
     assert_eq!(m.errors(), 0, "a command buffer ended in an error");
     let mut pixels = vec![0u8; 64 * 64 * 4];
     m.texture_region(target.handle, false, (64, 64), pixels.as_mut_ptr(), 256);
-    let want = [64u8, 128, 191, 255];
-    let wrong = pixels.chunks(4).filter(|p| p.iter().zip(want).any(|(&a, b)| a.abs_diff(b) > 1)).count();
-    assert_eq!(wrong, 0, "{wrong} of 4096 pixels are not {want:?}; the first is {:?}", &pixels[..4]);
+    let expected = [[64u8, 128, 191, 255], [191, 64, 128, 255]];
+    for (i, actual) in pixels.chunks_exact(4).enumerate() {
+        let want = expected[usize::from(i % 64 >= 32)];
+        assert!(actual.iter().zip(want).all(|(&a, b)| a.abs_diff(b) <= 1), "pixel {i}: expected {want:?}, got {actual:?}");
+    }
     for h in [target.handle, pipeline.handle] {
         m.release(h);
     }
@@ -405,7 +409,7 @@ fn a_dual_source_blend_reads_the_pixel_programs_second_target() {
     let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
     targets.colors[0] = RGBA8_UNORM;
     targets.blend[0] = blend_word(true, [15, 0, 0], [17, 0, 0], 15);
-    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
+    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[], 0) {
         Ok(p) => p,
         Err(e) if e.contains("VICTORY_MSC_LIB") => {
             println!("SKIPPED {name}: {e}");
@@ -467,7 +471,7 @@ fn an_input_layout_reads_vertex_buffers_through_metals_vertex_fetch() {
     targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
     let mut position = VertexInput { format: 29, ..Default::default() };
     position.name[..9].copy_from_slice(b"position0");
-    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[position]) {
+    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[position], 0) {
         Ok(p) => p,
         Err(e) if e.contains("VICTORY_MSC_LIB") => {
             println!("SKIPPED {name}: {e}");
@@ -548,7 +552,7 @@ fn rectangle_lists_draw_through_the_geometry_emulation() {
     targets.colors[0] = RGBA8_UNORM;
     targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
     let program = crate::metal::Program::Geometry { vertex: &vertex, geometry: &geometry };
-    let pipeline = match m.render_pipeline(program, Some(&pixel), &targets, &[]) {
+    let pipeline = match m.render_pipeline(program, Some(&pixel), &targets, &[], 0) {
         Ok(p) => p,
         Err(e) if e.contains("VICTORY_MSC_LIB") => {
             println!("SKIPPED {name}: {e}");
@@ -776,7 +780,7 @@ fn indirect_draws_run_their_records_up_to_the_count() {
     targets.colors[0] = RGBA8_UNORM;
     // One, one, add: each draw adds the colour.
     targets.blend[0] = blend_word(true, [1, 1, 0], [1, 1, 0], 15);
-    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
+    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[], 0) {
         Ok(p) => p,
         Err(e) if e.contains("VICTORY_MSC_LIB") => {
             println!("SKIPPED {name}: {e}");

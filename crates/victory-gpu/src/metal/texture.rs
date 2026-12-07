@@ -128,10 +128,12 @@ pub(crate) struct MetalTexture {
     /// Lowest mip level viewed by any SRV (or 0 once copied/default-viewed;
     /// `u8::MAX` before any view). Mips finer than this are skipped until viewed.
     min_viewed_mip: AtomicU8,
-    /// Set when a new SRV lowers `min_viewed_mip` after initial upload so the
-    /// newly exposed finer mips upload without waiting for a memory write. Also
-    /// forces the next viewed check after an upload ran out of staging.
+    /// A demand that must bypass the once-per-frame check. A new SRV can
+    /// expose a finer mip while an earlier upload is still being prepared.
+    /// Also set for reactivated untracked textures and staging retries.
     needs_mip_upload: AtomicBool,
+    /// Present in `UNTRIED`. Changed only while holding its mutex.
+    upload_queued: AtomicBool,
     views: RwLock<HashMap<ViewKey, Object>>,
     /// Finest mip levels the title has that this texture leaves out
     /// (`VICTORY_METAL_TEX_MIP_DROP`, memory on small Macs): level `n` of the
@@ -294,30 +296,51 @@ pub(crate) fn evict_unused(frame: u64) {
 /// Textures a heap views: brought up to date before the frame's first
 /// submission ([`refresh_viewed`]).
 static VIEWED: RwLock<Vec<Arc<MetalTexture>>> = RwLock::new(Vec::new());
-/// Newly bound CPU-fed textures that have not been uploaded yet, so a mid-frame
-/// `sync_heaps` uploads them before the submission that first references them.
+/// Textures needing an upload before the submission that samples them.
 static HAS_UNTRIED: AtomicBool = AtomicBool::new(false);
 static UNTRIED: Mutex<Vec<Arc<MetalTexture>>> = Mutex::new(Vec::new());
 
-/// Whether newly bound CPU-fed textures are waiting for their first upload.
+/// Whether a texture requests a refresh before the next submission.
 pub(crate) fn has_untried() -> bool {
     HAS_UNTRIED.load(Ordering::Acquire)
 }
 
+fn queue_upload(t: &Arc<MetalTexture>) {
+    if t.layout.is_none() || t.gpu_written.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut pending = UNTRIED.lock().unwrap_or_else(|e| e.into_inner());
+    if !t.upload_queued.swap(true, Ordering::Relaxed) {
+        pending.push(t.clone());
+        HAS_UNTRIED.store(true, Ordering::Release);
+    }
+}
+
+fn take_uploads() -> Vec<Arc<MetalTexture>> {
+    if !has_untried() {
+        return Vec::new();
+    }
+    let mut pending = UNTRIED.lock().unwrap_or_else(|e| e.into_inner());
+    let work = std::mem::take(&mut *pending);
+    for t in &work {
+        t.upload_queued.store(false, Ordering::Relaxed);
+    }
+    HAS_UNTRIED.store(false, Ordering::Release);
+    work
+}
+
 /// Records that an SRV (or copy/default view, `level = 0`) views mip `level`
-/// and coarser on `t`. If a previously uploaded texture gains a finer viewed
-/// mip, queues it for immediate upload before the next submission.
+/// and coarser on `t`. A finer view queues another check even if the first
+/// upload has started and has yet to finish staging the coarser view.
 pub(crate) fn note_viewed_mip(t: &Arc<MetalTexture>, level: u32) {
     if t.target || t.gpu_written.load(Ordering::Relaxed) {
         return;
     }
     let lvl = level.min(255) as u8;
     let prev = t.min_viewed_mip.fetch_min(lvl, Ordering::AcqRel);
-    if prev != u8::MAX && lvl < prev && t.tried.load(Ordering::Acquire) {
+    if prev != u8::MAX && lvl < prev {
         t.needs_mip_upload.store(true, Ordering::Release);
-        t.checked.store(u64::MAX, Ordering::Relaxed);
-        UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).push(t.clone());
-        HAS_UNTRIED.store(true, Ordering::Release);
+        queue_upload(t);
     }
 }
 
@@ -329,7 +352,7 @@ pub(crate) fn add_slot(t: &Arc<MetalTexture>) {
         if t.last_used.load(Ordering::Relaxed) != f {
             t.last_used.store(f, Ordering::Relaxed);
         }
-        t.live_slots.fetch_add(1, Ordering::Relaxed);
+        let first_slot = t.live_slots.fetch_add(1, Ordering::Relaxed) == 0;
         // Publish the new live slot to a concurrent refresh that unlists
         // this texture while deciding whether to detach its tracker.
         if t.listed.compare_exchange(true, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
@@ -342,9 +365,13 @@ pub(crate) fn add_slot(t: &Arc<MetalTexture>) {
                 t.listed.store(true, Ordering::Release);
             }
         }
-        if !t.tried.load(Ordering::Relaxed) && !t.gpu_written.load(Ordering::Relaxed) {
-            UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).push(t.clone());
-            HAS_UNTRIED.store(true, Ordering::Release);
+        // A texture that was out of view may have changed while it was
+        // untracked. Bring it current before falling back to periodic polling.
+        if first_slot && t.tracked_state.load(Ordering::Acquire) == 2 {
+            t.needs_mip_upload.store(true, Ordering::Release);
+        }
+        if !t.tried.load(Ordering::Acquire) || t.needs_mip_upload.load(Ordering::Acquire) {
+            queue_upload(t);
         }
     }
 }
@@ -392,22 +419,13 @@ static NEXT_CHECK: AtomicU64 = AtomicU64::new(0);
 /// written, and of the rest (untracked memory) the next [`CHECKS_PER_FRAME`]
 /// in turn whose checksum changed; the staging memory to keep until the GPU
 /// has run it.
-/// Uploads any newly bound CPU-fed textures queued by mid-frame `sync_heaps`
-/// that have not been tried yet in `frame`.
+/// Uploads newly bound textures and newly exposed mips queued by mid-frame
+/// `sync_heaps`, including when an earlier submission used a coarser view.
 pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
-    if !HAS_UNTRIED.swap(false, Ordering::AcqRel) {
-        return Vec::new();
-    }
-    let todo: Vec<Arc<MetalTexture>> = {
-        let mut q = UNTRIED.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *q)
-    };
     let mut work: Vec<DirtyWork> = Vec::new();
-    for t in todo {
-        if (!t.tried.load(Ordering::Relaxed) || t.needs_mip_upload.load(Ordering::Acquire)) && !t.gpu_written.load(Ordering::Relaxed) {
-            if let Some(dw) = t.take_dirty(frame) {
-                work.push(dw);
-            }
+    for t in take_uploads() {
+        if let Some(dw) = t.take_requested(frame) {
+            work.push(dw);
         }
     }
     if work.is_empty() {
@@ -496,7 +514,7 @@ fn take_viewed_batch(todo: &[Arc<MetalTexture>], frame: u64, work: &mut Vec<Dirt
     let mut requests = Vec::with_capacity(locked.len());
     for (i, (guard, end)) in locked.iter().enumerate() {
         let t = &todo[i];
-        if t.gpu_written.load(Ordering::Relaxed) || t.checked.swap(frame, Ordering::Relaxed) == frame {
+        if t.gpu_written.load(Ordering::Relaxed) || !t.should_check(frame, false) {
             continue;
         }
         let mip_needed = t.needs_mip_upload.swap(false, Ordering::AcqRel);
@@ -529,16 +547,14 @@ fn take_viewed_batch(todo: &[Arc<MetalTexture>], frame: u64, work: &mut Vec<Dirt
 }
 
 pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
-    if HAS_UNTRIED.swap(false, Ordering::AcqRel) {
-        UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    }
+    let requested = take_uploads();
     // `VICTORY_METAL_STREAM_TIMES=1` (`crate::stream_times`): scan, take, detile.
     let timed = crate::stream_times::on().then(std::time::Instant::now);
     let mut n_viewed = 0u64;
     let audit = texture_audit();
     let (todo, to_detach, audit_now): (Vec<Arc<MetalTexture>>, Vec<Arc<MetalTexture>>, Vec<Arc<MetalTexture>>) = {
         let mut viewed = VIEWED.write().unwrap_or_else(|e| e.into_inner());
-        if viewed.is_empty() {
+        if viewed.is_empty() && requested.is_empty() {
             return Vec::new();
         }
         n_viewed = viewed.len() as u64;
@@ -646,6 +662,13 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             if let Some(dw) = t.take_dirty(frame) {
                 work.push(dw);
             }
+        }
+    }
+    // Keep requests that arrived before the scan found the texture in VIEWED.
+    // Textures already claimed by the scan have no outstanding request.
+    for t in requested {
+        if let Some(dw) = t.take_requested(frame) {
+            work.push(dw);
         }
     }
     let taken = scanned.map(|(t0, t1, listed)| {
@@ -961,6 +984,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
         tried: AtomicBool::new(false),
         min_viewed_mip: AtomicU8::new(u8::MAX),
         needs_mip_upload: AtomicBool::new(false),
+        upload_queued: AtomicBool::new(false),
         checked: AtomicU64::new(u64::MAX),
         sum: AtomicU64::new(0),
         uploading: AtomicBool::new(false),
@@ -1631,6 +1655,7 @@ impl MetalTexture {
                         tried: AtomicBool::new(true),
                         min_viewed_mip: AtomicU8::new(0),
                         needs_mip_upload: AtomicBool::new(false),
+                        upload_queued: AtomicBool::new(false),
                         checked: AtomicU64::new(u64::MAX),
                         sum: AtomicU64::new(0),
                         uploading: AtomicBool::new(false),
@@ -1954,12 +1979,33 @@ impl MetalTexture {
         Some(DirtyWork { tex: self.clone(), tracked, tried, copy, zero, sum })
     }
 
+    fn take_requested(self: &Arc<Self>, frame: u64) -> Option<DirtyWork> {
+        if self.tried.load(Ordering::Acquire) && !self.needs_mip_upload.load(Ordering::Acquire) {
+            return None;
+        }
+        let work = self.take_dirty(frame);
+        if work.is_none() && self.needs_mip_upload.load(Ordering::Acquire) {
+            queue_upload(self);
+        }
+        work
+    }
+
+    fn should_check(&self, frame: u64, force: bool) -> bool {
+        if self.checked.swap(frame, Ordering::Relaxed) != frame || force {
+            return true;
+        }
+        let pending = self.needs_mip_upload.load(Ordering::Acquire);
+        if pending && crate::stream_times::on() {
+            crate::stream_times::mip_followup();
+        }
+        pending
+    }
+
     fn take_dirty_inner(&self, frame: u64, force_check: bool) -> Option<(bool, bool, Vec<(usize, usize)>, Vec<(usize, usize)>, u64)> {
         if self.target || self.gpu_written.load(Ordering::Relaxed) {
             return None;
         }
-        let prev_frame = self.checked.swap(frame, Ordering::Relaxed);
-        if !force_check && prev_frame == frame {
+        if !self.should_check(frame, force_check) {
             return None;
         }
         let layout = self.layout.as_ref()?;
@@ -1977,7 +2023,12 @@ impl MetalTexture {
         let is_tracked = self.ensure_tracked();
         let (copy, zero, sum) = if is_tracked {
             let g = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(t) = g.as_ref() else { return None };
+            let Some(t) = g.as_ref() else {
+                if mip_needed {
+                    self.needs_mip_upload.store(true, Ordering::Release);
+                }
+                return None;
+            };
             if tried && !mip_needed && t.clean() {
                 return None;
             }
@@ -2559,6 +2610,53 @@ impl MetalTexture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_finer_texture_view_uploads_before_the_next_submission_in_the_same_frame() {
+        if super::super::metal().is_none() {
+            println!("SKIPPED finer texture view: no Metal bridge");
+            return;
+        }
+        let resource = crate::resource::test_texture(64, 64, 28, 1);
+        let (_, mut desc) = crate::resource::texture_memory(resource).expect("test texture");
+        desc.mip_levels = 2;
+        let len = crate::resource::texture_layout(&desc).unwrap().planes[0].layout.size as usize;
+        for during_first_upload in [true, false] {
+            let memory = crate::watch::tests::pool(len.div_ceil(crate::watch::PAGE));
+            // SAFETY: this texture owns the memory reserved for the test.
+            unsafe { std::ptr::write_bytes(memory as *mut u8, 0x65, len) };
+            let tex = Arc::new(make(memory, &desc, 0).expect("Metal texture"));
+            note_viewed_mip(&tex, 1);
+            let first = tex.take_dirty(42).expect("first texture upload");
+            let mut cmds = Vec::new();
+            let mut staging = StagingBatch::default();
+            if during_first_upload {
+                note_viewed_mip(&tex, 0);
+                assert!(tex.upload_queued.load(Ordering::Relaxed));
+                assert!(tex.take_requested(42).is_none(), "the first upload owns the texture");
+                assert!(tex.needs_mip_upload.load(Ordering::Acquire), "the request stays pending");
+            }
+            tex.detile_dirty(&first, &mut cmds, &mut staging);
+            if !during_first_upload {
+                assert_eq!(cmds.iter().map(|c| c.mip).collect::<Vec<_>>(), [1]);
+                note_viewed_mip(&tex, 0);
+            }
+            let followup = tex.take_requested(42).expect("finer mip in the same frame");
+            tex.detile_dirty(&followup, &mut cmds, &mut staging);
+            let mut uploaded: Vec<_> = cmds.iter().map(|c| c.mip).collect();
+            uploaded.sort_unstable();
+            assert_eq!(uploaded, [0, 1]);
+            {
+                let mut pending = UNTRIED.lock().unwrap();
+                pending.retain(|t| !Arc::ptr_eq(t, &tex));
+                tex.upload_queued.store(false, Ordering::Relaxed);
+                HAS_UNTRIED.store(!pending.is_empty(), Ordering::Release);
+            }
+            drop((first, followup, staging, tex));
+            crate::watch::tests::free(memory);
+        }
+        crate::object::release_ref(resource);
+    }
 
     #[test]
     fn missing_texture_data_replaces_old_gpu_bytes_and_refreshes_when_mapped() {

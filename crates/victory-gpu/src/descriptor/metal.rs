@@ -1397,7 +1397,6 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
         Some(n) if !unordered => levels.min(n),
         _ => levels,
     };
-    crate::metal::texture::note_viewed_mip(&t, level);
     let max_slices = if t.kind == 7 { 1 } else { t.depth_or_layers.max(1) };
     let slice = if t.kind == 7 { 0 } else { slice.min(max_slices.saturating_sub(1)) };
     let avail = max_slices.saturating_sub(slice).max(1);
@@ -1435,6 +1434,7 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
         }
         return None;
     };
+    crate::metal::texture::note_viewed_mip(&t, level);
     let min_lod_bits = if unordered {
         0u32
     } else {

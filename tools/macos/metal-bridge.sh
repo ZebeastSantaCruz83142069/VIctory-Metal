@@ -382,6 +382,7 @@ static double gap_last_end;
 static _Atomic u64 gap_busy_ns, gap_idle_ns, gap_big_ns, gap_big_n, gap_cbs;
 // Barriers the title asked for inside compute encoders: sent / left out (VICTORY_METAL_SERIAL_NO_BARRIER), and dispatches.
 static _Atomic u64 bar_sent, bar_skipped, disp_n;
+static _Atomic u64 render_args_reused;
 // Render passes that follow one another with nothing between: all / same targets / same targets and no clear (one pass would do).
 static _Atomic u64 bp_pairs, bp_same, bp_merge, bp_bar, bp_passes;
 // Encoders made, and the blit-type commands behind the blit ones.
@@ -433,6 +434,7 @@ static _Atomic u64 *gpu_word;
 // On a still camera the scene stays put, so on and off phases minutes apart compare what run-to-run noise (about 10 %
 // between runs of one setting) hides.
 static int ab_state = 1;
+static int ab_render_args_only;
 static u64 ab_t0, ab_presents, ab_gpu0, ab_phase;
 static _Atomic u64 ab_gpu_ns;  // GPU time of the completed title command buffers (gpu_word is read and reset elsewhere)
 // VICTORY_METAL_NOBOUNDS_AB (defined below): ab_present reports its twin counts each phase.
@@ -444,11 +446,17 @@ static _Atomic u64 nbg_made, nbg_failed, nbg_used;
 static int ab_period(void)
 {
     static int v = -1;
-    if (v < 0) { const char *e = getenv("VICTORY_METAL_AB"); v = e ? atoi(e) : 0; if (v < 0) v = 0; }
+    if (v < 0) {
+        const char *e = getenv("VICTORY_METAL_AB");
+        const char *target = e ? strchr(e, ':') : NULL;
+        ab_render_args_only = target && !strcmp(target, ":render_args");
+        v = e ? atoi(e) : 0;
+        if (v < 0) v = 0;
+    }
     return v;
 }
 // Whether an A/B switch keeps the value it was set to now (1) or is off for this phase (0).
-static int ab_keep(void) { return !ab_period() || ab_state; }
+static int ab_keep(void) { return !ab_period() || ab_render_args_only || ab_state; }
 static void ab_present(void)
 {
     if (!ab_period()) return;
@@ -4072,8 +4080,7 @@ _Static_assert(sizeof(struct clamp_job) == 48, "clamp_job must match MSL ClampJo
 // compute arguments (at the byte K_MESH_CV gives) and the vertex program's (8 bytes); then the compute programs run.
 // In the pass each such record is one drawPrimitives:indirect with the twin's pipeline; the title's pipeline comes back
 // before the next other draw. A record that does not fit the pool draws nothing (counted: "overflowed"); one that does
-// not fit takes no space (checked first; one that overshoots gives its units back: a compare-and-swap loop livelocked
-// this GPU in the lab, cvbridgecheck b3, 7 Dec), so it does not starve the records after it. The pool's counter buffer holds
+// not fit is counted separately. The pool's counter buffer holds
 // [0] units of 256 bytes taken, [1] records that did not fit, [2] the most groups in a record, [3] records with groups,
 // [4] their groups (each at most 65535), [5] the KB they asked for; the CPU folds them in when the pool is reused.
 // VICTORY_METAL_MESH_CV_POOL=<MB> sizes each pool (default 256).
@@ -4087,59 +4094,70 @@ _Static_assert(sizeof(struct cv_pool_info) == 32, "cv_pool_info must match MSL C
 // What the pass encodes per job: the twin's compute pipeline, heaps, arguments' place in the TLAB, threads, and the
 // job's 64 bytes of scratch (dispatch arguments, draw arguments at +16 [20 B], the vertex program's argument at +40).
 struct cv_enc { u64 pipe, h0, h1, toff, threads, area; };
+enum { CV_PREP_THREADS = 64, CV_MAX_POOL_UNITS = 0xffffff };
 static const char *CV_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
     "struct CvJob { ulong rec_gpu; ulong cargs_gpu; ulong vslot_gpu; uint block, group_vertices, out_at, disp_off, draw_off, vgroup_bytes, igroup_bytes, p0, p1, p2; };\n"
     "struct CvPool { ulong gpu; ulong bytes; uint n, q0, q1, q2; };\n"
+    "struct CvRegion { uint3 groups; uint count, index_bytes, units, requested_kb; };\n"
+    "inline CvRegion cv_region(CvJob j, uint cap) {\n"
+    "    device const uint *rec = (device const uint *)j.rec_gpu;\n"
+    "    uint3 groups = uint3(rec[0], rec[1], rec[2]);\n"
+    "    if (any(groups == 0u)) return {groups, 0u, 0u, 0u, 0u};\n"
+    "    if (any(groups > 65535u)) return {groups, 0xffffffffu, 0u, 0u, 0x400000u};\n"
+    "    ulong g = ulong(groups.x) * groups.y * groups.z;\n"
+    "    if (g > 0xfffffffful || g * j.group_vertices > 0xfffffffful)\n"
+    "        return {groups, uint(min(g, 0xfffffffful)), 0u, 0u, 0x400000u};\n"
+    "    ulong vbytes = j.igroup_bytes ? ((32ul + g * j.vgroup_bytes + 15ul) & ~15ul) : 0ul;\n"
+    "    ulong ibytes = j.igroup_bytes ? g * j.igroup_bytes : (16ul + g * j.block);\n"
+    "    ulong bytes = min(vbytes, 0x100000000ul) + min(ibytes, 0x100000000ul);\n"
+    "    uint units = uint((bytes + 255ul) / 256ul);\n"
+    "    return {groups, uint(g), units <= cap ? uint(vbytes) : 0u,\n"
+    "            units <= cap ? units : 0u, uint((bytes + 1023ul) / 1024ul)};\n"
+    "}\n"
+    "inline void cv_write(CvJob j, CvRegion r, bool fits, uint at, device uchar *scratch, constant CvPool &pool) {\n"
+    "    ulong region_off = ulong(at) * 256ul;\n"
+    "    ulong region = pool.gpu + region_off;\n"
+    "    if (fits) {\n"
+    "        device uint *hdr = (device uint *)region;\n"
+    "        hdr[0] = r.groups.x; hdr[1] = r.groups.y; hdr[2] = r.groups.z; hdr[3] = r.index_bytes;\n"
+    "    }\n"
+    "    device uint *disp = (device uint *)(scratch + j.disp_off);\n"
+    "    device uint *draw = (device uint *)(scratch + j.draw_off);\n"
+    "    disp[0] = fits ? r.groups.x : 0u; disp[1] = fits ? r.groups.y : 0u; disp[2] = fits ? r.groups.z : 0u;\n"
+    "    draw[0] = fits ? r.count * j.group_vertices : 0u; draw[1] = 1u;\n"
+    "    draw[2] = fits && r.index_bytes ? uint((region_off + r.index_bytes) / 4ul) : 0u;\n"
+    "    draw[3] = 0u; if (j.igroup_bytes) draw[4] = 0u;\n"
+    "    *(device ulong *)j.vslot_gpu = region;\n"
+    "    *(device ulong *)(j.cargs_gpu + ulong(j.out_at)) = region;\n"
+    "}\n"
+    "inline uint cv_capacity(constant CvPool &pool) { return uint(min(pool.bytes / 256ul, 0xfffffful)); }\n"
+    "// The encoder bounds the total possible increment of a dispatch, so the cursor never wraps.\n"
+    "// Saturating at capacity cannot reopen any range after a reservation that did not fit.\n"
+    "inline uint cv_reserve(device atomic_uint *ctr, uint cap, uint units) {\n"
+    "    if (units == 0u || atomic_load_explicit(ctr, memory_order_relaxed) > cap - units) return cap;\n"
+    "    uint at = atomic_fetch_add_explicit(ctr, units, memory_order_relaxed);\n"
+    "    if (at > cap - units) atomic_fetch_min_explicit(ctr, cap, memory_order_relaxed);\n"
+    "    return min(at, cap);\n"
+    "}\n"
     "kernel void cv_prep(device const CvJob *jobs [[buffer(0)]], device atomic_uint *ctr [[buffer(1)]],\n"
     "                    device uchar *scratch [[buffer(2)]], constant CvPool &pool [[buffer(3)]],\n"
     "                    uint id [[thread_position_in_grid]]) {\n"
     "    if (id >= pool.n) return;\n"
     "    CvJob j = jobs[id];\n"
-    "    device const uint *rec = (device const uint *)j.rec_gpu;\n"
-    "    uint gx = rec[0], gy = rec[1], gz = rec[2];\n"
-    "    ulong g64 = ulong(gx) * ulong(gy) * ulong(gz);\n"
-    "    uint g = uint(min(g64, 0xfffffffful));\n"
-    "    bool indexed = j.igroup_bytes != 0u;\n"
-    "    ulong vbytes = indexed ? ((32ul + g64 * ulong(j.vgroup_bytes) + 15ul) & ~15ul) : 0ul;\n"
-    "    ulong bytes = indexed ? (vbytes + g64 * ulong(j.igroup_bytes)) : (16ul + g64 * ulong(j.block));\n"
-    "    uint units = uint(min((bytes + 255ul) / 256ul, 0xfffffffful));\n"
-    "    uint cap = uint(pool.bytes / 256ul), at = 0u;\n"
-    "    bool fits = false;\n"
-    "    if (g != 0u) {\n"
-    "        uint cur = atomic_load_explicit(ctr, memory_order_relaxed);\n"
-    "        if (units <= cap && cur <= cap - units) {\n"
-    "            at = atomic_fetch_add_explicit(ctr, units, memory_order_relaxed);\n"
-    "            fits = at <= cap - units;\n"
-    "            if (!fits) atomic_fetch_sub_explicit(ctr, units, memory_order_relaxed);\n"
-    "        }\n"
-    "        if (!fits) at = 0u;\n"
+    "    uint cap = cv_capacity(pool);\n"
+    "    CvRegion r = cv_region(j, cap);\n"
+    "    uint at = cv_reserve(ctr, cap, r.units);\n"
+    "    bool fits = r.units && at <= cap - r.units;\n"
+    "    if (r.count) {\n"
     "        if (!fits) atomic_fetch_add_explicit(ctr + 1, 1u, memory_order_relaxed);\n"
-    "        atomic_fetch_max_explicit(ctr + 2, g, memory_order_relaxed);\n"
+    "        atomic_fetch_max_explicit(ctr + 2, r.count, memory_order_relaxed);\n"
     "        atomic_fetch_add_explicit(ctr + 3, 1u, memory_order_relaxed);\n"
-    "        atomic_fetch_add_explicit(ctr + 4, min(g, 65535u), memory_order_relaxed);\n"
-    "        atomic_fetch_add_explicit(ctr + 5, uint(min((bytes + 1023ul) / 1024ul, 0xfffffffful)), memory_order_relaxed);\n"
+    "        atomic_fetch_add_explicit(ctr + 4, min(r.count, 65535u), memory_order_relaxed);\n"
+    "        atomic_fetch_add_explicit(ctr + 5, r.requested_kb, memory_order_relaxed);\n"
     "    }\n"
-    "    ulong region_off = ulong(at) * 256ul;\n"
-    "    ulong region = pool.gpu + region_off;\n"
-    "    if (fits) {\n"
-    "        device uint *hdr = (device uint *)region;\n"
-    "        hdr[0] = gx; hdr[1] = gy; hdr[2] = gz; hdr[3] = indexed ? uint(vbytes) : 0u;\n"
-    "    }\n"
-    "    device uint *disp = (device uint *)(scratch + j.disp_off);\n"
-    "    device uint *draw = (device uint *)(scratch + j.draw_off);\n"
-    "    disp[0] = fits ? gx : 0u; disp[1] = fits ? gy : 0u; disp[2] = fits ? gz : 0u;\n"
-    "    if (indexed) {\n"
-    "        draw[0] = fits ? g * j.group_vertices : 0u;\n"
-    "        draw[1] = 1u;\n"
-    "        draw[2] = fits ? uint((region_off + vbytes) / 4ul) : 0u;\n"
-    "        draw[3] = 0u; draw[4] = 0u;\n"
-    "    } else {\n"
-    "        draw[0] = fits ? g * j.group_vertices : 0u; draw[1] = 1u; draw[2] = 0u; draw[3] = 0u;\n"
-    "    }\n"
-    "    *(device ulong *)j.vslot_gpu = region;\n"
-    "    *(device ulong *)(j.cargs_gpu + ulong(j.out_at)) = region;\n"
+    "    cv_write(j, r, fits, fits ? at : 0u, scratch, pool);\n"
     "}\n";
 static id<MTLComputePipelineState> cv_prep_pipeline(void)
 {
@@ -4419,6 +4437,25 @@ static int cv_lean_on(void)
     static int on = -1;
     if (on < 0) { const char *e = getenv("VICTORY_METAL_MESH_CV_LEAN"); on = e && strcmp(e, "0") != 0; }
     return on;
+}
+// Reuse an encoder's existing stage bindings when the two heaps and the
+// already-patched root arguments match byte for byte. The recorded data
+// remains valid for the duration of submit.
+static int render_args_changed(const u64 **last, const u64 *args)
+{
+    const u64 *previous = *last;
+    if (previous && previous[2] == args[2] && previous[3] == args[3] && previous[4] == args[4]
+        && (!args[2] || !memcmp((const void *)(uintptr_t)previous[1], (const void *)(uintptr_t)args[1], args[2])))
+        return 0;
+    *last = args;
+    return 1;
+}
+static int reuse_render_args_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("VICTORY_METAL_REUSE_RENDER_ARGS"); on = e && strcmp(e, "0") != 0; }
+    // VICTORY_METAL_AB=<seconds>:render_args toggles only this cache.
+    return on && (!ab_period() || !ab_render_args_only || ab_state);
 }
 // Commands that may lie in a pass, or between passes, that the clamp before an earlier pass covers.
 static int clamp_ahead_op(u64 op, const u64 *cmd)
@@ -5230,7 +5267,10 @@ static NTSTATUS submit(void *p)
         }
         u64 pass_w = 0, pass_h = 0;
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
-#define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rpipe_bound = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_rvbuf_scratch = 0; pending_mesh_args = NULL; cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cv_bound = 0; cv_used_in_pass = 0; } while (0)
+        const int reuse_render_args = reuse_render_args_on();
+        const u64 *cur_rargs[4] = {0};
+        u64 reused_args = 0;
+#define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rpipe_bound = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); memset(cur_rargs, 0, sizeof(cur_rargs)); cur_rvbuf_scratch = 0; pending_mesh_args = NULL; cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cv_bound = 0; cv_used_in_pass = 0; } while (0)
 // VICTORY_METAL_MESH_CV: the title's pipeline (and any deferred mesh args under MESH_CV_LEAN) back after a twin's draws.
 #define CV_RESTORE { \
     if (render && cur_rpipe && (cv_bound || (cv_lean && cur_rpipe_bound != cur_rpipe))) { \
@@ -5240,16 +5280,20 @@ static NTSTATUS submit(void *p)
     } \
     if (pending_mesh_args && render) { \
         const u64 *mo = pending_mesh_args; pending_mesh_args = NULL; \
-        const void *mbytes = (const void *)(uintptr_t)mo[1]; \
-        int muse_tlab = (tlab_ptr && mo[2] && tlab_used + mo[2] <= tlab_cap); \
-        u64 mtoff = 0; \
-        if (muse_tlab) { mtoff = tlab_used; memcpy(tlab_ptr + mtoff, mbytes, mo[2]); tlab_used += (mo[2] + 15) & ~15ull; } \
-        if (mo[3] && cur_rh[2][0] != mo[3]) { [render setMeshBuffer:OBJ(mo[3]) offset:0 atIndex:0]; cur_rh[2][0] = mo[3]; } \
-        if (mo[4] && cur_rh[2][1] != mo[4]) { [render setMeshBuffer:OBJ(mo[4]) offset:0 atIndex:1]; cur_rh[2][1] = mo[4]; } \
-        if (muse_tlab) { \
-            if (!cur_rtlab[2]) { [render setMeshBuffer:tlab offset:mtoff atIndex:2]; cur_rtlab[2] = 1; } \
-            else [render setMeshBufferOffset:mtoff atIndex:2]; \
-        } else { [render setMeshBytes:mbytes length:mo[2] atIndex:2]; cur_rtlab[2] = 0; } \
+        if (!reuse_render_args || render_args_changed(&cur_rargs[2], mo)) { \
+            const void *mbytes = (const void *)(uintptr_t)mo[1]; \
+            int muse_tlab = (tlab_ptr && mo[2] && tlab_used + mo[2] <= tlab_cap); \
+            u64 mtoff = 0; \
+            if (muse_tlab) { mtoff = tlab_used; memcpy(tlab_ptr + mtoff, mbytes, mo[2]); tlab_used += (mo[2] + 15) & ~15ull; } \
+            if (mo[3] && cur_rh[2][0] != mo[3]) { [render setMeshBuffer:OBJ(mo[3]) offset:0 atIndex:0]; cur_rh[2][0] = mo[3]; } \
+            if (mo[4] && cur_rh[2][1] != mo[4]) { [render setMeshBuffer:OBJ(mo[4]) offset:0 atIndex:1]; cur_rh[2][1] = mo[4]; } \
+            if (muse_tlab) { \
+                if (!cur_rtlab[2]) { [render setMeshBuffer:tlab offset:mtoff atIndex:2]; cur_rtlab[2] = 1; } \
+                else [render setMeshBufferOffset:mtoff atIndex:2]; \
+            } else { [render setMeshBytes:mbytes length:mo[2] atIndex:2]; cur_rtlab[2] = 0; } \
+        } else { \
+            reused_args++; \
+        } \
     } \
 }
 #define END_COMPUTE if (compute) { rf_c_relaxed = 0; [compute updateFence:fence]; if (rf_on() && rf_last_slot >= 0) [compute updateFence:rf_fence[rf_last_slot]]; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_conc = 0; RESET_COMPUTE_CACHE(); }
@@ -5570,6 +5614,7 @@ static NTSTATUS submit(void *p)
                         cur_rvbuf_scratch = 1;
                     }
                     cur_rtlab[0] = 0;
+                    cur_rargs[0] = NULL;  // the twin replaced the title's vertex root arguments
                     if (cv_indexed) {
                         [render drawIndexedPrimitives:MTLPrimitiveTypeTriangle
                                             indexType:MTLIndexTypeUInt32
@@ -6026,13 +6071,23 @@ static NTSTATUS submit(void *p)
                             compute_dirty = 0;
                             [compute useResource:pool usage:MTLResourceUsageRead | MTLResourceUsageWrite];
                             [compute useResource:tlab usage:MTLResourceUsageWrite];
-                            struct cv_pool_info pi = { pool.gpuAddress, pool.length, (uint32_t)ji, {0, 0, 0} };
                             [compute setComputePipelineState:prep];
-                            [compute setBuffer:scratch offset:jobs_off atIndex:0];
                             [compute setBuffer:cv_ctr[cv_slot] offset:0 atIndex:1];
                             [compute setBuffer:scratch offset:0 atIndex:2];
-                            [compute setBytes:&pi length:sizeof pi atIndex:3];
-                            [compute dispatchThreadgroups:MTLSizeMake((ji + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                            // Even if every job tries to reserve the whole pool before any clamp,
+                            // the 32-bit cursor must not wrap. A large batch is split at this bound.
+                            u64 cap = MIN(pool.length / 256, CV_MAX_POOL_UNITS);
+                            u64 jobs_per_dispatch = cap ? (UINT32_MAX - cap) / cap : ji;
+                            for (u64 start = 0; start < ji;) {
+                                if (start) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                                uint32_t count = (uint32_t)MIN(ji - start, jobs_per_dispatch);
+                                struct cv_pool_info pi = { pool.gpuAddress, pool.length, count, {0, 0, 0} };
+                                [compute setBuffer:scratch offset:jobs_off + start * sizeof(struct cv_job) atIndex:0];
+                                [compute setBytes:&pi length:sizeof pi atIndex:3];
+                                [compute dispatchThreadgroups:MTLSizeMake((count + CV_PREP_THREADS - 1) / CV_PREP_THREADS, 1, 1)
+                                        threadsPerThreadgroup:MTLSizeMake(CV_PREP_THREADS, 1, 1)];
+                                start += count;
+                            }
                             if (indirect_barrier_on()) {
                                 [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
                             } else {
@@ -6232,9 +6287,13 @@ static NTSTATUS submit(void *p)
                 break;
             case K_ARGS: {
                 if (len == 6 && o[0] == 4) break;  // VICTORY_METAL_MESH_CV: a twin's compute arguments (the pass's pre-pass)
-                if (len != 6 || !render) { ok = 0; break; }
+                if (len != 6 || !render || o[0] >= 4) { ok = 0; break; }
                 if (o[0] == 2 && cv_lean && cv_live_now) {
                     pending_mesh_args = o;
+                    break;
+                }
+                if (reuse_render_args && !render_args_changed(&cur_rargs[o[0]], o)) {
+                    reused_args++;
                     break;
                 }
                 const void *bytes = (const void *)(uintptr_t)o[1];
@@ -6384,6 +6443,7 @@ static NTSTATUS submit(void *p)
                         cur_rvbuf_scratch = 1;
                     }
                     cur_rtlab[0] = 0;
+                    cur_rargs[0] = NULL;  // the twin replaced the title's vertex root arguments
                     if (cv_indexed) {
                         [render drawIndexedPrimitives:MTLPrimitiveTypeTriangle
                                             indexType:MTLIndexTypeUInt32
@@ -6606,6 +6666,7 @@ static NTSTATUS submit(void *p)
             pthread_mutex_unlock(&submit_lock);
             return 0;
         }
+        if (reused_args) atomic_fetch_add(&render_args_reused, reused_args);
         os_unfair_lock_lock(&residency_lock);
         if (residency_dirty) {
             u64 rc0 = rs_on() ? now_ns() : 0;
@@ -7217,6 +7278,9 @@ static void ct_note(int i, u64 ns)
                   atomic_exchange(&rs_ns[3], 0) / 1000000, atomic_exchange(&rs_n[3], 0));
     n += snprintf(line + n, sizeof line - n, " | dispatches %llu barriers sent %llu skipped %llu",
                   atomic_exchange(&disp_n, 0), atomic_exchange(&bar_sent, 0), atomic_exchange(&bar_skipped, 0));
+    u64 reused_args = atomic_exchange(&render_args_reused, 0);
+    if (reused_args)
+        n += snprintf(line + n, sizeof line - n, " | reused render args %llu", reused_args);
     n += snprintf(line + n, sizeof line - n, " | encoders: compute %llu blit %llu (copy %llu fill %llu upload %llu copytex %llu download %llu clearuav %llu)",
                   atomic_exchange(&enc_compute, 0), atomic_exchange(&enc_blit, 0), atomic_exchange(&cmd_copy, 0), atomic_exchange(&cmd_fill, 0),
                   atomic_exchange(&cmd_upload, 0), atomic_exchange(&cmd_copytex, 0), atomic_exchange(&cmd_download, 0), atomic_exchange(&cmd_clearuav, 0));

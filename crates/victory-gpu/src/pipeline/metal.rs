@@ -381,10 +381,9 @@ pub(crate) enum CvDraw<'a> {
     /// The twin is made: its arguments and `K_MESH_CV` (the bridge draws it
     /// unless it holds the twins back in this frame).
     Twin(&'a MeshCv),
-    /// The twin is not made yet, or was refused: a `K_MESH_CV` that holds
-    /// every twin back in the bridge for the frames after the one it was
-    /// submitted in (`VICTORY_METAL_MESH_CV_HOLD_FRAMES`, 8). The decision is the
-    /// bridge's because only it sees frames in submission order: a switch
+    /// The draw will use the native pipeline while the twin is unavailable.
+    /// Passes that need consistent depth also emit a hold. The bridge
+    /// applies it in submission order: a switch
     /// made at recording time landed in the middle of frames the title had
     /// started recording before the present (vbq87-cv2: dark mottled frames
     /// where one pass drew an object as the twin and the next as mesh, so the
@@ -393,8 +392,9 @@ pub(crate) enum CvDraw<'a> {
 }
 
 /// What a draw of a pipeline with `twin` records ([`CvDraw`]). A pipeline
-/// drawn without its twin has it made next (or right now, [`cv_sync_on`]).
-pub(crate) fn cv_for_draw(twin: &Arc<CvTwin>) -> CvDraw<'_> {
+/// drawn without its twin goes to the urgent queue. Passes that need a
+/// frame-wide hold can also make it synchronously.
+pub(crate) fn cv_for_draw(twin: &Arc<CvTwin>, hold_frame: bool) -> CvDraw<'_> {
     let frame = CV_FRAME.load(Ordering::Acquire);
     match twin.made.get() {
         Some(Some(cv)) => {
@@ -411,9 +411,10 @@ pub(crate) fn cv_for_draw(twin: &Arc<CvTwin>) -> CvDraw<'_> {
             CvDraw::Hold
         }
         None => {
-            let live_no_miss = CV_WARM.load(Ordering::Acquire) && CV_MISSING.load(Ordering::Acquire) + 8 <= frame;
-            let fast_render = live_no_miss && cv_sync_render_on() && cv_compute_cached(twin.ms_key);
-            if (CV_WARM.load(Ordering::Acquire) && cv_sync_budget(frame)) || fast_render {
+            let warm = hold_frame && CV_WARM.load(Ordering::Acquire);
+            let fast_render =
+                warm && CV_MISSING.load(Ordering::Acquire) + 8 <= frame && cv_sync_render_on() && cv_compute_cached(twin.ms_key);
+            if (warm && cv_sync_budget(frame)) || fast_render {
                 if let Some(Some(cv)) = cv_make_now(twin, frame) {
                     CV_TWIN_FRAME.fetch_max(frame, Ordering::AcqRel);
                     return CvDraw::Twin(&**cv);
@@ -1009,10 +1010,11 @@ impl MetalPipeline {
         // takes the original programs: a vertex program has no such budget,
         // and the original pixel program binds as the linked one does, or
         // there is no twin.
+        let make_cv = super::mesh_cv_pipeline(targets.colors.iter().any(|&format| format != 0));
         let cv = match mesh {
             Some(ms)
                 if is_mesh
-                    && super::mesh_cv_on()
+                    && make_cv
                     && matches!(g.topology, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE | D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED) =>
             {
                 let keep_checks = crate::mac_switches::nobounds_keeps(std::iter::once(ms.hash.as_str()));
@@ -1052,7 +1054,7 @@ impl MetalPipeline {
                     }
                 }
             }
-            Some(_) if is_mesh && super::mesh_cv_on() => {
+            Some(_) if is_mesh && make_cv => {
                 // Non-triangle mesh pipeline: return a refused twin so if it draws, it holds
                 // the frame cleanly instead of mixing native mesh with live twins.
                 CV_MADE[1].fetch_add(1, Ordering::Relaxed);

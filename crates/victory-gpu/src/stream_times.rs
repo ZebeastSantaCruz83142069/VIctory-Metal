@@ -28,6 +28,8 @@ static REFRESH: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 static PAGES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Batches of texture requests, and requests in those batches.
 static BATCHES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Mip refresh demands that bypassed a check made earlier in the same frame.
+static MIP_FOLLOWUPS: AtomicU64 = AtomicU64::new(0);
 /// Microseconds draws waited for pipelines, waits that used up the frame's budget, pipelines made, microseconds
 /// making them.
 static PIPELINES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -56,6 +58,10 @@ pub(crate) fn pages(hashed: u64, changed: u64) {
 pub(crate) fn texture_batch(requests: usize) {
     BATCHES[0].fetch_add(1, Relaxed);
     BATCHES[1].fetch_add(requests as u64, Relaxed);
+}
+
+pub(crate) fn mip_followup() {
+    MIP_FOLLOWUPS.fetch_add(1, Relaxed);
 }
 
 /// A draw's wait for a pipeline (`pipeline::make::wait`): `us`, and whether the frame's budget ran out.
@@ -96,6 +102,7 @@ pub(crate) fn report(frames: f64) {
         copied_mib = r[7] >> 20,
         pages_hashed = pages[0],
         pages_changed = pages[1],
+        mip_followups = MIP_FOLLOWUPS.swap(0, Relaxed),
         pipeline_wait_ms_per_frame = format_args!("{:.1}", per(p[0])),
         budget_ran_out = p[1],
         pipelines_made = p[2],

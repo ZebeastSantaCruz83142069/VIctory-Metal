@@ -322,6 +322,8 @@ pub(crate) struct Recording {
     stencil: u32,
     index: Option<(u64, u32, u32)>,
     pass: Option<PassKey>,
+    /// Whether the open pass renders into a standalone shadow atlas.
+    pass_shadow_atlas: bool,
     /// `VICTORY_METAL_PASS_SKIP`: the depth record last asked about, the frame and the answer (per-draw cache).
     pass_skip_memo: Option<((usize, [u32; 7]), usize, u64, (u32, u32), bool)>,
     /// Thread counts of the dispatch being bound (`DispatchX` counted in threads).
@@ -428,6 +430,11 @@ type PassSkipRule = (u32, u32, u32, u32);
 
 /// The depth-only targets the title draws its shadows into on the Series X profile (the `shadows` rule).
 const SHADOW_SIZES: [(u32, u32); 6] = [(2048, 8192), (1024, 4096), (2048, 2048), (1024, 1024), (512, 512), (768, 768)];
+
+/// The tall depth-only shadow atlases are separate from the scene depth.
+fn mesh_cv_shadow_atlas(size: (u32, u32), depth_only: bool, layers: u32) -> bool {
+    depth_only && layers == 1 && matches!(size, (1024, 4096) | (2048, 8192))
+}
 
 /// `VICTORY_METAL_PASS_SKIP=<w>x<h>[/<n>[@<k>]],...` (off by default; `report` alone counts instead):
 /// the draws to a depth-only target of that size, and the full-target depth clears of it, are left out in every
@@ -779,6 +786,7 @@ impl Recording {
 
     fn end_pass(&mut self) {
         if self.pass.take().is_some() {
+            self.pass_shadow_atlas = false;
             self.pass_target_count = 0;
             self.current.stream.end_pass();
             self.reset_pass_state();
@@ -1773,6 +1781,11 @@ impl Recording {
             self.pass_targets[i] = (res as usize, mem, h);
         }
         self.pass = Some(key);
+        self.pass_shadow_atlas = mesh_cv_shadow_atlas(
+            size,
+            depth.is_some_and(|(_, _, stencil)| stencil.is_none()) && colors.iter().all(|(a, _)| a.texture == 0),
+            layers,
+        );
         self.reset_pass_state();
         true
     }
@@ -3259,7 +3272,7 @@ impl Recording {
         if kind == 3 {
             if max == 1 {
                 self.emit_mesh_cv(p);
-            } else if crate::pipeline::mesh_cv_at(self.ab) {
+            } else if crate::pipeline::mesh_cv_frame_hold(self.ab, self.pass_shadow_atlas) == Some(true) {
                 // Multi-record mesh batches are always native. A depth pass
                 // and a colour pass for the same mesh must take the same path.
                 self.current.stream.mesh_cv_hold();
@@ -3281,18 +3294,20 @@ impl Recording {
     /// `VICTORY_METAL_MESH_CV`: if this side has MESH_CV on and `p` has a
     /// twin, records right before the mesh draw (`K_INDIRECT` kind 3 or
     /// `K_DRAW_MESH`) its stage-4 compute args and `K_MESH_CV` when it is
-    /// made, else a `K_MESH_CV` that holds the twins back (the bridge decides
-    /// per frame, [`crate::pipeline::metal::CvDraw`]).
+    /// made. A pass that must stay consistent with the rest of the frame
+    /// emits a hold if the twin is unavailable.
     fn emit_mesh_cv(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
         use crate::pipeline::metal::{CvDraw, cv_for_draw};
-        if !crate::pipeline::mesh_cv_at(self.ab) {
+        let Some(hold_frame) = crate::pipeline::mesh_cv_frame_hold(self.ab, self.pass_shadow_atlas) else {
             return;
-        }
+        };
         let Some(twin) = p.cv.as_ref() else { return };
-        let cv = match cv_for_draw(twin) {
+        let cv = match cv_for_draw(twin, hold_frame) {
             CvDraw::Twin(cv) => cv,
             CvDraw::Hold => {
-                self.current.stream.mesh_cv_hold();
+                if hold_frame {
+                    self.current.stream.mesh_cv_hold();
+                }
                 return;
             }
         };
@@ -3315,7 +3330,7 @@ impl Recording {
                 cv.vgroup_bytes,
                 cv.igroup_bytes,
             );
-        } else {
+        } else if hold_frame {
             // No twin record for this draw: hold, so the bridge does not draw it as mesh in a frame that
             // draws its siblings as twins (equal depth tests across passes).
             self.current.stream.mesh_cv_hold();
@@ -4264,6 +4279,15 @@ mod tests {
         assert!(!pass_skip_frame(&two, (2048, 8192), 10) && pass_skip_frame(&two, (2048, 8192), 11));
         assert!(pass_skip_frame(&two, (1024, 4096), 10) && !pass_skip_frame(&two, (1024, 4096), 11));
         assert!(every("shadows/x").is_empty());
+    }
+
+    #[test]
+    fn mesh_cv_keeps_scene_depth_and_color_on_the_native_path() {
+        assert!(mesh_cv_shadow_atlas((1024, 4096), true, 1));
+        assert!(mesh_cv_shadow_atlas((2048, 8192), true, 1));
+        assert!(!mesh_cv_shadow_atlas((1024, 576), true, 1));
+        assert!(!mesh_cv_shadow_atlas((1024, 4096), false, 1));
+        assert!(!mesh_cv_shadow_atlas((1024, 4096), true, 2));
     }
 
     #[test]
