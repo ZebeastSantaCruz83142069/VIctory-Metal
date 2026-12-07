@@ -1545,6 +1545,27 @@ fn sampled_sum(at: usize, len: usize) -> u64 {
 }
 
 impl MetalTexture {
+    /// Match the ID read from a bound slot to an owned texture or its view.
+    /// An already-created writable twin may own that view instead.
+    pub(crate) fn framegen_view(self: &Arc<Self>, id: u64) -> Option<super::gamemv::Source> {
+        self.framegen_own_view(id).or_else(|| {
+            self.twin.get()?.as_ref()?.planes.iter().find_map(|t| t.framegen_own_view(id))
+        })
+    }
+
+    fn framegen_own_view(self: &Arc<Self>, id: u64) -> Option<super::gamemv::Source> {
+        if self.samples != 1 { return None; }
+        let (handle, format, kind, level) = if id == self.resource_id {
+            (self.handle, self.format, self.kind, self.drop)
+        } else {
+            let views = self.views.read().unwrap_or_else(|e| e.into_inner());
+            let (key, view) = views.iter().find(|(_, view)| view.resource_id == id)?;
+            (view.handle, key.0, key.1, key.2 + self.drop)
+        };
+        (kind == kind::TWO).then(|| super::gamemv::Source { owner: self.clone(), handle, format,
+            width: self.width.checked_shr(level).unwrap_or(0).max(1), height: self.height.checked_shr(level).unwrap_or(0).max(1) })
+    }
+
     /// A view of it in `format` (a Metal pixel format) as `kind`, over
     /// levels `[level, level + levels)` and slices `[slice, slice + slices)`,
     /// with optional channel `swizzle` (0: identity); the texture itself when

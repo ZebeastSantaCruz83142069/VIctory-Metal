@@ -21,9 +21,13 @@ mkdir -p "$out/x86_64-unix" "$out/x86_64-windows"
 so="$out/x86_64-unix/victory_metal.so"
 dll="$out/x86_64-windows/victory_metal.dll"
 
-/usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
-    -Wall -Wno-unused-function -dynamiclib -install_name @rpath/victory_metal.so -o "$so" \
-    -x objective-c - -framework Metal -framework QuartzCore -framework Foundation <<'OBJC'
+fg_dir="$(cd "$(dirname "$0")/framegen" && pwd)"
+fg_source="$(mktemp "${TMPDIR:-/tmp}/victory-metal.XXXXXXXX")"
+trap 'rm -f "$fg_source"' EXIT
+trap 'exit 1' HUP INT TERM
+sh "$fg_dir/emit.sh" head >"$fg_source"
+cat >>"$fg_source" <<'OBJC'
+#define FG_BRIDGE_PRESENT 1
 // The unix side of VIctory's Metal backend. Wine calls these entries from
 // victory.exe through ntdll's __wine_unix_call with one argument pointer, on
 // the calling thread's unix stack (1 MiB). Every argument struct holds only
@@ -34,6 +38,7 @@ dll="$out/x86_64-windows/victory_metal.dll"
 // 64-bit word, released by the release entry. Both halves share one address
 // space, so the PE side's memory (command streams, argument bytes, uploads)
 // is read here in place.
+#import <AppKit/NSScreen.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -57,7 +62,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 14
+#define ABI 15
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -1154,7 +1159,24 @@ struct macdrv_functions {
 };
 static struct macdrv_functions *macdrv;
 static CAMetalLayer *layer;
+static double fg_layer_refresh;
+static BOOL fg_measure_off(void);
 static void *metal_view;
+
+struct fg_ld_item {
+    const char *route;
+    u64 group;
+    unsigned long drawable;
+    int item;
+    BOOL real, sampled;
+    double entry, ready, acquire, acquired, atTime, scoreTarget;
+};
+static BOOL fg_ld_enabled(void);
+static void fg_ld_window(double request);
+static struct fg_ld_item fg_ld_begin(const char *route, u64 group, int item, BOOL real, double entry, double ready);
+static void fg_ld_acquired(struct fg_ld_item *t, id<CAMetalDrawable> d);
+static void fg_ld_trace(const struct fg_ld_item *t, const char *outcome, double commit);
+static void fg_ld_arm(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, struct fg_ld_item t);
 
 // The layer's size in pixels from its bounds, on the main thread; set as
 // its drawable size when it differs (the window was resized).
@@ -1203,6 +1225,14 @@ static NTSTATUS make_layer(void *p)
             }
             macdrv->on_main_thread(^{
                 layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+                if (fg_settings()->multiplier >= 2 || fg_measure_off()) {
+                    NSScreen *screen = [NSClassFromString(@"NSScreen") mainScreen];
+                    NSInteger hz = screen.maximumFramesPerSecond;
+                    FG_LOG("screen: nominal %ld Hz, refresh range %.3f..%.3f ms, drawable %.0fx%.0f\n",
+                           (long)hz, 1000. * screen.minimumRefreshInterval, 1000. * screen.maximumRefreshInterval,
+                           (double)layer.drawableSize.width, (double)layer.drawableSize.height);
+                    fg_layer_refresh = hz > 0 ? 1. / hz : 1. / 120.;
+                }
                 // `VICTORY_METAL_DISPLAY_SYNC=0` presents without waiting for the display's refresh,
                 // lifting the cap at the display rate (tearing possible). Default: on, as before.
                 const char *ds = getenv("VICTORY_METAL_DISPLAY_SYNC");
@@ -1283,7 +1313,7 @@ static NSString *const PRESENT_SOURCE = @
     "    uint count, fps_chars, pad0, pad1;\n"
     "    uchar chars[32];\n"
     "};\n"
-    "constant uchar kHudGlyphs[19][7] = {\n"
+    "constant uchar kHudGlyphs[20][7] = {\n"
     "    {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E},\n" // 0
     "    {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E},\n" // 1
     "    {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F},\n" // 2
@@ -1303,6 +1333,7 @@ static NSString *const PRESENT_SOURCE = @
     "    {0x00,0x00,0x0F,0x10,0x0E,0x01,0x1E},\n" // 16: s
     "    {0x00,0x00,0x00,0x1F,0x00,0x00,0x00},\n" // 17: -
     "    {0x00,0x00,0x00,0x04,0x00,0x00,0x00},\n" // 18: dot sep
+    "    {0x01,0x02,0x02,0x04,0x08,0x08,0x10},\n" // 19: /
     "};\n"
     "static inline bool hud_hit(int2 gp, constant FpsHud &h, thread uint &ci_out) {\n"
     "    if (gp.x < 0 || gp.y < 0 || gp.y >= 7) return false;\n"
@@ -1310,7 +1341,7 @@ static NSString *const PRESENT_SOURCE = @
     "    uint gx = uint(gp.x) % 6u;\n"
     "    if (ci >= h.count || gx >= 5u) return false;\n"
     "    uchar g = h.chars[ci];\n"
-    "    if (g >= 19u) return false;\n"
+    "    if (g >= 20u) return false;\n"
     "    ci_out = ci;\n"
     "    return ((kHudGlyphs[g][gp.y] >> (4u - gx)) & 1u) != 0u;\n"
     "}\n"
@@ -1368,7 +1399,40 @@ static uint8_t hud_char_code(char ch)
     case 's': return 16;
     case '-': return 17;
     case '|': return 18;
+    case '/': return 19;
     default:  return 11;
+    }
+}
+
+static void format_fps_hud(struct fps_hud_uniform *hud, float target_w, float target_h,
+                           const char *buf, int fps_len, double disp_fps)
+{
+    memset(hud, 0, sizeof(*hud));
+    uint32_t len = (uint32_t)strlen(buf);
+    if (len > 32) len = 32;
+    for (uint32_t i = 0; i < len; i++) hud->chars[i] = hud_char_code(buf[i]);
+    hud->count = len;
+    hud->fps_chars = (uint32_t)fps_len;
+
+    float sc = (target_h >= 1200.0f) ? 4.0f : ((target_h >= 800.0f) ? 3.0f : 2.0f);
+    float box_w = ((float)(len * 6u - 1u) + 10.0f) * sc;
+    float box_h = (7.0f + 6.0f) * sc;
+    float margin = 6.0f * sc;
+    hud->rect[0] = margin;
+    hud->rect[1] = margin;
+    hud->rect[2] = box_w;
+    hud->rect[3] = box_h;
+    hud->inv_target[0] = target_w > 0.0f ? (1.0f / target_w) : 0.0f;
+    hud->inv_target[1] = target_h > 0.0f ? (1.0f / target_h) : 0.0f;
+    hud->inv_target[2] = sc;
+    hud->inv_target[3] = 0.0f;
+
+    if (disp_fps < 0.0 || disp_fps >= 28.0) {
+        hud->color[0] = 0.35f; hud->color[1] = 0.96f; hud->color[2] = 0.55f; hud->color[3] = 1.0f;
+    } else if (disp_fps >= 20.0) {
+        hud->color[0] = 1.00f; hud->color[1] = 0.82f; hud->color[2] = 0.25f; hud->color[3] = 1.0f;
+    } else {
+        hud->color[0] = 1.00f; hud->color[1] = 0.38f; hud->color[2] = 0.35f; hud->color[3] = 1.0f;
     }
 }
 
@@ -1412,33 +1476,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
         snprintf(buf, sizeof(buf), "--.- FPS | --.- ms");
     }
 
-    memset(hud, 0, sizeof(*hud));
-    uint32_t len = (uint32_t)strlen(buf);
-    if (len > 32) len = 32;
-    for (uint32_t i = 0; i < len; i++) hud->chars[i] = hud_char_code(buf[i]);
-    hud->count = len;
-    hud->fps_chars = (uint32_t)fps_len;
-
-    float sc = (target_h >= 1200.0f) ? 4.0f : ((target_h >= 800.0f) ? 3.0f : 2.0f);
-    float box_w = ((float)(len * 6u - 1u) + 10.0f) * sc;
-    float box_h = (7.0f + 6.0f) * sc;
-    float margin = 6.0f * sc;
-    hud->rect[0] = margin;
-    hud->rect[1] = margin;
-    hud->rect[2] = box_w;
-    hud->rect[3] = box_h;
-    hud->inv_target[0] = target_w > 0.0f ? (1.0f / target_w) : 0.0f;
-    hud->inv_target[1] = target_h > 0.0f ? (1.0f / target_h) : 0.0f;
-    hud->inv_target[2] = sc;
-    hud->inv_target[3] = 0.0f;
-
-    if (disp_fps < 0.0 || disp_fps >= 28.0) {
-        hud->color[0] = 0.35f; hud->color[1] = 0.96f; hud->color[2] = 0.55f; hud->color[3] = 1.0f;
-    } else if (disp_fps >= 20.0) {
-        hud->color[0] = 1.00f; hud->color[1] = 0.82f; hud->color[2] = 0.25f; hud->color[3] = 1.0f;
-    } else {
-        hud->color[0] = 1.00f; hud->color[1] = 0.38f; hud->color[2] = 0.35f; hud->color[3] = 1.0f;
-    }
+    format_fps_hud(hud, target_w, target_h, buf, fps_len, disp_fps);
 }
 
 static id<MTLRenderPipelineState> make_present_pipeline(void)
@@ -1500,7 +1538,16 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
 // present is committed behind everything submitted before it. `cpu_ns` is
 // the time in this call, `waited_ns` the part of it spent waiting for a
 // drawable. Every `refit` frames the drawable size follows the window.
-struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns; };
+struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns, velocity, depth; };
+_Static_assert(sizeof(struct present_args) == 88 && offsetof(struct present_args, velocity) == 72 && offsetof(struct present_args, depth) == 80, "ABI 15 present layout");
+static void fg_mv_probe(struct present_args *a);
+static int fg_present(struct present_args *a, double entry);
+static void fg_empty_frame(double entry);
+static void fg_off_frame(double entry);
+static void fg_missed_real(void);
+static void fg_off_drawable(id<CAMetalDrawable> drawable, double entry);
+static void fg_legacy_wait(id<MTLCommandBuffer> cb);
+static void fg_legacy_present(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, double entry, struct fg_ld_item *trace);
 // VICTORY_METAL_MESH_CV: whether the twins draw, decided per frame here, where frames are seen in submission order
 // (submit and present run in order on the title's submit worker). Rust records every made twin (K_MESH_CV) and, for a
 // mesh draw whose pipeline has none made yet, a K_MESH_CV of pipeline 0 (a hold). A frame draws twins only if no hold
@@ -1563,18 +1610,37 @@ static NTSTATUS present(void *p)
 {
     cv_gate_present();
     ambient_report_present();
+    BOOL fg_active = fg_settings()->multiplier >= 2;
+    u64 active_start = fg_active ? now_ns() : 0;
+    BOOL measure_off = !fg_active && fg_measure_off();
+    BOOL layerDiag = fg_ld_enabled();
+    double entry = (fg_active || measure_off || layerDiag) ? CACurrentMediaTime() : 0.;
+    if (layerDiag && layer) fg_ld_window(entry);
     if (tl_on()) { os_unfair_lock_lock(&tl_lock); double nowt = tl_now();
         if (tl_phead && nowt - tl_pres[(tl_phead - 1) % 32] > 0.045 && nowt - tl_slow_at > 6.0 && nowt - tl_last_dump > 2.0) { tl_slow = 1; tl_slow_at = nowt; }
         tl_pres[tl_phead++ % 32] = nowt; os_unfair_lock_unlock(&tl_lock); }
     struct present_args *a = p;
     @autoreleasepool {
         if (!layer) return 0;
-        u64 start = now_ns();
+        if (a->velocity || a->depth) fg_mv_probe(a);
+        if (fg_active) {
+            if (a->texture) {
+                if (fg_present(a, entry)) { a->cpu_ns = now_ns() - active_start; return 0; }
+            }
+            else fg_empty_frame(entry);
+        }
+        if (measure_off) fg_off_frame(entry);
+        u64 start = fg_active ? active_start : now_ns();
         if (a->refit) fit_layer();
         u64 asked = now_ns();
+        struct fg_ld_item trace = {0};
+        if (layerDiag) trace = fg_ld_begin(fg_active ? "legacy" : "off", a->frame, 0, YES, entry, 0.);
         id<CAMetalDrawable> drawable = [layer nextDrawable];
+        if (trace.sampled) fg_ld_acquired(&trace, drawable);
         a->waited_ns = now_ns() - asked;
         if (!drawable) {
+            if (trace.sampled) fg_ld_trace(&trace, "no-drawable", 0.);
+            if (fg_active || measure_off) fg_missed_real();
             a->cpu_ns = now_ns() - start;
             return 0;
         }
@@ -1597,6 +1663,7 @@ static NTSTATUS present(void *p)
         // waits for an update committed after it and the queue stalls.
         pthread_mutex_lock(&submit_lock);
         id<MTLCommandBuffer> commands = [queue commandBuffer];
+        if (fg_active) fg_legacy_wait(commands);
         id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
         // After every encoder submitted before it, and before the next frame
         // overwrites the presented texture (all untracked).
@@ -1642,9 +1709,16 @@ static NTSTATUS present(void *p)
                             (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
             }
         }];
-        [commands presentDrawable:drawable];
+        if (layerDiag) fg_ld_arm(commands, drawable, trace);
+        if (fg_active) fg_legacy_present(commands, drawable, entry, &trace);
+        else {
+            if (measure_off) fg_off_drawable(drawable, entry);
+            [commands presentDrawable:drawable];
+        }
+        double commit = trace.sampled ? CACurrentMediaTime() : 0.;
         [commands commit];
         pthread_mutex_unlock(&submit_lock);
+        if (trace.sampled) fg_ld_trace(&trace, "submitted", commit);
         a->width = target.width;
         a->height = target.height;
         a->cpu_ns = now_ns() - start;
@@ -7316,6 +7390,10 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     make_buffer_ct,
 };
 OBJC
+sh "$fg_dir/emit.sh" tail >>"$fg_source"
+/usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
+    -Wall -Wno-unused-function -dynamiclib -install_name @rpath/victory_metal.so -o "$so" \
+    -x objective-c "$fg_source" -framework Metal -framework QuartzCore -framework Foundation -framework ImageIO -framework CoreGraphics -weak_framework MetalFX
 codesign -s - -f "$so" 2>/dev/null
 
 "$cc" -O2 -shared -o "$dll" -x c - <<'C'

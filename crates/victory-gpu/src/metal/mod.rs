@@ -10,6 +10,7 @@
 mod bridge;
 pub(crate) mod fault_scan;
 pub(crate) mod format;
+pub(crate) mod gamemv;
 pub(crate) mod memory;
 pub(crate) mod pages;
 pub(crate) mod queue;
@@ -443,13 +444,13 @@ impl Metal {
 
     /// Shows title frame `frame`, whose shown plane is `size` (width,
     /// height) when known, in VIctory's window.
-    pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, overlay: Handle) {
+    pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, overlay: Handle, diagnostic: [Handle; 2]) {
         let mut p = self.presenting.lock().unwrap_or_else(|e| e.into_inner());
         if p.window.is_none() && !self.find_layer(&mut p, size) {
             return;
         }
         HAS_LAYER.store(true, Ordering::Release);
-        let mut args = PresentArgs { frame, refit: u64::from(frame % REFIT == 0), texture, overlay, ..Default::default() };
+        let mut args = PresentArgs { frame, refit: u64::from(frame % REFIT == 0), texture, overlay, velocity: diagnostic[0], depth: diagnostic[1], ..Default::default() };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Present, &mut args) };
         let now = Instant::now();

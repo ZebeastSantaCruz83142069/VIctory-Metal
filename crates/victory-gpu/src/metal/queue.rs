@@ -33,6 +33,8 @@ struct Owed {
     /// The segments, kept until then (their streams' argument bytes and
     /// textures).
     segments: Vec<Arc<Segment>>,
+    /// Actual snapshotted textures, retained through the copy's GPU completion.
+    snapshots: Vec<Arc<super::gamemv::Pair>>,
     /// Wraps resolved anew at submission time, pinned until the GPU finishes.
     pins: super::memory::Pins,
     /// Staging memory of texture uploads.
@@ -121,6 +123,8 @@ enum SubmitJob {
         texture: Option<Arc<super::texture::MetalTexture>>,
         overlay: Option<Arc<super::texture::MetalTexture>>,
     },
+    /// A synchronous layer/refit present claims its captures at this FIFO boundary.
+    FramegenBoundary(std::sync::mpsc::SyncSender<Option<Arc<super::gamemv::Pair>>>),
     Sync(Arc<(Mutex<bool>, Condvar)>),
 }
 
@@ -259,11 +263,18 @@ pub(crate) fn present(
         return;
     };
     if !m.has_layer() || frame.is_multiple_of(super::REFIT) {
-        flush_submits();
+        let snapshot = if super::gamemv::enabled() {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            enqueue_submit(SubmitJob::FramegenBoundary(tx));
+            rx.recv().ok().flatten()
+        } else {
+            flush_submits();
+            None
+        };
         note_present_on_submit(frame);
         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
-        m.present(frame, size, tex_h, ov_h);
+        m.present(frame, size, tex_h, ov_h, snapshot.as_ref().map_or([0; 2], |p| p.handles()));
         return;
     }
     {
@@ -438,11 +449,14 @@ fn pump(s: &mut State) {
                     res
                 };
                 segment.expand_rects();
-                if let Some((w, b)) = resolved {
-                    batch_words.extend_from_slice(&w);
-                    keep_bytes.push(b);
+                let words = resolved.as_ref().map_or_else(|| segment.stream.words(), |(w, _)| w.as_slice());
+                if segment.framegen_taps.is_empty() {
+                    batch_words.extend_from_slice(words);
                 } else {
-                    batch_words.extend_from_slice(segment.stream.words());
+                    super::gamemv::append(&segment.framegen_taps, words, &mut batch_words, &mut o.snapshots);
+                }
+                if let Some((_, b)) = resolved {
+                    keep_bytes.push(b);
                 }
                 any_commands = true;
             }
@@ -532,6 +546,7 @@ fn owe(owed: &mut VecDeque<(u64, Owed)>, serial: u64, o: Owed) {
             last.signals.extend(o.signals);
             last.pending_ids.extend(o.pending_ids);
             last.segments.extend(o.segments);
+            last.snapshots.extend(o.snapshots);
             last.pins.extend_from(o.pins);
             last.staging.extend(o.staging);
         }
@@ -702,6 +717,7 @@ fn workers() {
     STARTED.get_or_init(|| {
         let _ = std::thread::Builder::new().name("victory metal submit".into()).spawn(|| {
             let Some(m) = super::metal() else { return };
+            let mut snapshot: Option<Arc<super::gamemv::Pair>> = None;
             loop {
                 let job = {
                     let mut q = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
@@ -750,6 +766,7 @@ fn workers() {
                             owed.signals.extend(next_owed.signals);
                             owed.pending_ids.extend(next_owed.pending_ids);
                             owed.segments.extend(next_owed.segments);
+                            owed.snapshots.extend(next_owed.snapshots);
                             owed.pins.extend_from(next_owed.pins);
                             owed.staging.extend(next_owed.staging);
                         }
@@ -795,6 +812,10 @@ fn workers() {
                                 None
                             }
                         };
+                        if let Some(pair) = owed.snapshots.last() {
+                            // A failed newer dispatch also invalidates an earlier capture.
+                            snapshot = serial.map(|_| pair.clone());
+                        }
                         let mut owed = owed;
                         let s = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
@@ -857,12 +878,16 @@ fn workers() {
                         note_present_on_submit(frame);
                         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
                         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
-                        m.present(frame, size, tex_h, ov_h);
+                        let this_frame = snapshot.take();
+                        m.present(frame, size, tex_h, ov_h, this_frame.as_ref().map_or([0; 2], |p| p.handles()));
                         drop(texture);
                         drop(overlay);
                         let mut pending = PENDING_PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
                         *pending = pending.saturating_sub(1);
                         PRESENT_CV.notify_all();
+                    }
+                    SubmitJob::FramegenBoundary(sender) => {
+                        let _ = sender.send(snapshot.take());
                     }
                     SubmitJob::Sync(pair) => {
                         let (lock, cv) = &*pair;

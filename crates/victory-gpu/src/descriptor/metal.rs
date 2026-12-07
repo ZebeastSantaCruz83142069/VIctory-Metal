@@ -287,6 +287,23 @@ impl MetalHeap {
         self.memory.as_ref().map(|(t, _, _)| t.first())
     }
 
+    /// Snapshot the descriptor key together with the actual resource ID
+    /// published to the converter. The striped lock is shared with writers;
+    /// the pin and ID are verified again against the texture's view cache.
+    pub(crate) fn framegen_slot(&self, index: u32) -> Option<(super::ViewPin, u64)> {
+        if self.sampler || index >= self.count { return None; }
+        let idx = index as usize;
+        let (key, id) = {
+            let _slot = self.slot_locks[(idx >> 8) & (SLOT_LOCKS - 1)].lock().unwrap_or_else(|e| e.into_inner());
+            let key = self.keys[idx].load(Ordering::Acquire);
+            // SAFETY: idx is in bounds; write_entry publishes these three aligned atomic words.
+            let words = unsafe { &*self.entries.add(idx).cast::<[AtomicU64; 3]>() };
+            (key, words[1].load(Ordering::Acquire))
+        };
+        if key == 0 || key == FORGOTTEN_KEY { return None; }
+        Some((view_at(key as u32, (key >> 32) as u32)?, id))
+    }
+
     /// The Metal buffer of its entries, to bind at buffer 0 or 1.
     pub(crate) fn handle(&self) -> Handle {
         self.handle
