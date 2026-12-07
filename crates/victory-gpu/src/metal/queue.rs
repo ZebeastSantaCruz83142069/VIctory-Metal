@@ -193,6 +193,28 @@ struct CompletionState {
     /// By serial, in order.
     owed: VecDeque<(u64, Owed)>,
     last: u64,
+    /// An ordered drain is still applying downloads, writes and signals.
+    paying: bool,
+}
+
+impl CompletionState {
+    fn take_finished(&mut self, done: u64, ordered: bool) -> Vec<Owed> {
+        if self.paying {
+            return Vec::new();
+        }
+        let mut finished = Vec::new();
+        while self.owed.front().is_some_and(|(serial, _)| *serial <= done) {
+            finished.push(self.owed.pop_front().unwrap().1);
+        }
+        self.paying = ordered && !finished.is_empty();
+        finished
+    }
+
+    /// Empty batches and fence signals can pay on the submit thread once both
+    /// the GPU and earlier CPU writes have finished.
+    fn can_pay_immediately(&self, completed: u64) -> bool {
+        !self.paying && self.owed.is_empty() && completed >= self.last
+    }
 }
 
 static STATE: Mutex<State> = Mutex::new(State { held: Held::new() });
@@ -200,7 +222,8 @@ static SUBMIT: Mutex<VecDeque<SubmitJob>> = Mutex::new(VecDeque::new());
 static SUBMIT_CV: Condvar = Condvar::new();
 static PENDING_PRESENTS: Mutex<u64> = Mutex::new(0);
 static PRESENT_CV: Condvar = Condvar::new();
-static COMPLETION: Mutex<CompletionState> = Mutex::new(CompletionState { owed: VecDeque::new(), last: 0 });
+static COMPLETION: Mutex<CompletionState> =
+    Mutex::new(CompletionState { owed: VecDeque::new(), last: 0, paying: false });
 /// Wakes the completion thread when something is owed.
 static OWING: Condvar = Condvar::new();
 static STREAM_ERRORS: AtomicU64 = AtomicU64::new(0);
@@ -298,25 +321,30 @@ pub(crate) fn flush_submits() {
     }
 }
 
-/// Pays what every finished serial owes outside any queue lock; returns whether
-/// anything was finished.
+/// Pays what each finished serial owes outside the queue lock. A drain can
+/// spend several milliseconds writing texture readbacks before its fence signals.
 fn complete() -> bool {
     let Some(m) = super::metal() else { return false };
     advance_finished_tokens();
     let done = m.completed();
-    let finished: Vec<Owed> = {
-        let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = Vec::new();
-        while c.owed.front().is_some_and(|(serial, _)| *serial <= done) {
-            out.push(c.owed.pop_front().unwrap().1);
+    static ORDERED: OnceLock<bool> = OnceLock::new();
+    let ordered = *ORDERED.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_METAL_CPU_COMPLETION_ORDER");
+        if on {
+            tracing::info!("metal: CPU completion writes and signals are applied in submission order");
         }
-        out
-    };
+        on
+    });
+    let finished = COMPLETION.lock().unwrap_or_else(|e| e.into_inner()).take_finished(done, ordered);
     if finished.is_empty() {
         return false;
     }
     for owed in finished {
         pay(owed);
+    }
+    if ordered {
+        COMPLETION.lock().unwrap_or_else(|e| e.into_inner()).paying = false;
+        OWING.notify_one();
     }
     true
 }
@@ -734,7 +762,7 @@ fn workers() {
                             let (pay_now, last) = {
                                 let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                                 let last = c.last;
-                                let p = if can_pay_immediately(&c.owed, m.completed(), last) {
+                                let p = if c.can_pay_immediately(m.completed()) {
                                     Some(owed)
                                 } else {
                                     owe(&mut c.owed, last, owed);
@@ -803,7 +831,7 @@ fn workers() {
                     SubmitJob::Signal { fence, value, pending_id } => {
                         let immediate = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
-                            if can_pay_immediately(&c.owed, m.completed(), c.last) {
+                            if c.can_pay_immediately(m.completed()) {
                                 true
                             } else {
                                 let last = c.last;
@@ -850,9 +878,9 @@ fn workers() {
             loop {
                 let next = {
                     let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
-                    while c.owed.is_empty() {
+                    while c.paying || c.owed.is_empty() {
                         c = OWING.wait_timeout(c, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
-                        if c.owed.is_empty() {
+                        if !c.paying && c.owed.is_empty() {
                             drop(c);
                             let mut s = state();
                             if !s.held.is_empty() {
@@ -889,13 +917,6 @@ fn step_barrier(any_commands: bool, pending_barrier: &mut bool, need_barrier: bo
     emit
 }
 
-/// Empty batches and fence signals may pay immediately only once both the GPU
-/// has reached `last` and no earlier serial's writes/signals are still queued
-/// in `owed` waiting for the completion thread to pay them.
-fn can_pay_immediately(owed: &VecDeque<(u64, Owed)>, completed: u64, last: u64) -> bool {
-    owed.is_empty() && completed >= last
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -928,16 +949,33 @@ mod tests {
 
     #[test]
     fn fifo_completion_waits_while_earlier_owed_entries_remain_unpaid() {
-        let mut owed = VecDeque::new();
-        assert!(can_pay_immediately(&owed, 5, 5));
-        assert!(!can_pay_immediately(&owed, 4, 5));
+        let mut c = CompletionState { owed: VecDeque::new(), last: 5, paying: false };
+        assert!(c.can_pay_immediately(5));
+        assert!(!c.can_pay_immediately(4));
 
-        // Even once GPU completed >= last, queued unpaid writes/signals must go first.
-        owe(&mut owed, 5, Owed { signals: vec![(1, 10)], ..Default::default() });
-        assert!(!can_pay_immediately(&owed, 5, 5));
-        assert!(!can_pay_immediately(&owed, 99, 5));
+        owe(&mut c.owed, 5, Owed { signals: vec![(1, 10)], ..Default::default() });
+        assert!(!c.can_pay_immediately(5));
+        assert!(!c.can_pay_immediately(99));
 
-        owed.pop_front();
-        assert!(can_pay_immediately(&owed, 5, 5));
+        c.owed.pop_front();
+        assert!(c.can_pay_immediately(5));
+    }
+
+    #[test]
+    fn a_detached_drain_blocks_later_writes_and_immediate_signals() {
+        let mut c = CompletionState { owed: VecDeque::new(), last: 5, paying: false };
+        owe(&mut c.owed, 5, Owed { signals: vec![(1, 10)], ..Default::default() });
+        assert!(c.take_finished(4, true).is_empty());
+        let first = c.take_finished(5, true);
+        assert_eq!(first.len(), 1);
+        assert!(c.owed.is_empty());
+        assert!(!c.can_pay_immediately(5));
+
+        // The submit worker adds a later signal while the first drain is
+        // still paying. A second caller cannot take it yet.
+        owe(&mut c.owed, 5, Owed { signals: vec![(1, 20)], ..Default::default() });
+        assert!(c.take_finished(5, true).is_empty());
+        c.paying = false;
+        assert_eq!(c.take_finished(5, true)[0].signals, [(1, 20)]);
     }
 }
