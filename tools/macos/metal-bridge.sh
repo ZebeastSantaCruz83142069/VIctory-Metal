@@ -322,11 +322,13 @@ static _Atomic u64 *completion_word;
 // on it, and wait_serial's early path moves the completion word (the title's fence payments) to it.
 // =1: all of those go by in-order completion (every command buffer up to the serial ran its completed handler).
 // =2: nothing changes; reports how often the signalled value ran ahead and how many pool slots it let go early.
-// Both print a line every 10 s while pools are checked.
+// =3: the pools and the retired buffers and heaps go by in-order completion; the title's fences as before (the
+// early path): vbnh2 hunts measured =1 and VICTORY_METAL_COMPLETION_EARLY=0 ~10 ms of GPU time a frame slower.
+// All print a line every 10 s while pools are checked.
 static int done_order_mode(void)
 {
     static int m = -1;
-    if (m < 0) { const char *e = getenv("VICTORY_METAL_DONE_ORDER"); m = e ? atoi(e) : 0; if (m < 0 || m > 2) m = 0; }
+    if (m < 0) { const char *e = getenv("VICTORY_METAL_DONE_ORDER"); m = e ? atoi(e) : 0; if (m < 0 || m > 3) m = 0; }
     return m;
 }
 static _Atomic u64 hd_ring[4096];  // completed serials at serial & 4095 (at most 256 command buffers in flight)
@@ -341,10 +343,11 @@ static void hd_note(u64 serial)
         atomic_compare_exchange_weak(&hd_contig, &c, c + 1);
     }
 }
-// The last serial counted done: in-order completion under DONE_ORDER=1, else the signalled value.
+// The last serial counted done: in-order completion under DONE_ORDER=1 or 3, else the signalled value.
 static u64 done_upto(void)
 {
-    return done_order_mode() == 1 ? atomic_load(&hd_contig) : event.signaledValue;
+    int m = done_order_mode();
+    return m == 1 || m == 3 ? atomic_load(&hd_contig) : event.signaledValue;
 }
 static void done_order_report(void)
 {
@@ -355,7 +358,7 @@ static void done_order_report(void)
             "was ahead of in-order completion (by up to %llu serials); pool slots it counted done while their command buffer "
             "still ran: %llu (%s)\n", done_order_mode(), (unsigned long long)atomic_load(&do_ahead),
             (unsigned long long)atomic_load(&do_checks), (unsigned long long)atomic_load(&do_ahead_max),
-            (unsigned long long)atomic_load(&do_slots_early), done_order_mode() == 1 ? "held back" : "reused");
+            (unsigned long long)atomic_load(&do_slots_early), done_order_mode() == 2 ? "reused" : "held back");
 }
 // VICTORY_METAL_CPU_TIMES=1: GPU busy time and the idle gaps between one command buffer's end and the next one's start.
 static os_unfair_lock gap_lock = OS_UNFAIR_LOCK_INIT;
