@@ -313,6 +313,50 @@ static void reap_heaps(void);
 // PE memory: the last serial the GPU finished, and how many command buffers
 // ended in an error.
 static _Atomic u64 *completion_word;
+// VICTORY_METAL_DONE_ORDER (default off): what counts as done. On one queue a command buffer committed later
+// (compute or blit only) can finish on the GPU and signal the shared event while an earlier one (a long render
+// pass) still runs - harness agents/claude/tools/faultlab.m mode order: 5 of 5 later ones ended 30-60 ms before
+// it, the event already at the last serial - while completed handlers still come in commit order. So
+// event.signaledValue >= serial does not mean that serial is done, yet the indirect scratch and TLAB pools reuse
+// a slot on it (overwriting arguments a running command buffer still reads), retired buffers and heaps are freed
+// on it, and wait_serial's early path moves the completion word (the title's fence payments) to it.
+// =1: all of those go by in-order completion (every command buffer up to the serial ran its completed handler).
+// =2: nothing changes; reports how often the signalled value ran ahead and how many pool slots it let go early.
+// Both print a line every 10 s while pools are checked.
+static int done_order_mode(void)
+{
+    static int m = -1;
+    if (m < 0) { const char *e = getenv("VICTORY_METAL_DONE_ORDER"); m = e ? atoi(e) : 0; if (m < 0 || m > 2) m = 0; }
+    return m;
+}
+static _Atomic u64 hd_ring[4096];  // completed serials at serial & 4095 (at most 256 command buffers in flight)
+static _Atomic u64 hd_contig;      // every serial up to here has run its completed handler
+static _Atomic u64 do_checks, do_ahead, do_ahead_max, do_slots_early;
+static void hd_note(u64 serial)
+{
+    atomic_store(&hd_ring[serial & 4095], serial);
+    for (;;) {
+        u64 c = atomic_load(&hd_contig);
+        if (atomic_load(&hd_ring[(c + 1) & 4095]) != c + 1) break;
+        atomic_compare_exchange_weak(&hd_contig, &c, c + 1);
+    }
+}
+// The last serial counted done: in-order completion under DONE_ORDER=1, else the signalled value.
+static u64 done_upto(void)
+{
+    return done_order_mode() == 1 ? atomic_load(&hd_contig) : event.signaledValue;
+}
+static void done_order_report(void)
+{
+    static _Atomic u64 last_ns;
+    u64 now = now_ns(), last = atomic_load(&last_ns);
+    if (now - last < 10000000000ull || !atomic_compare_exchange_strong(&last_ns, &last, now)) return;
+    fprintf(stderr, "victory_metal: done order (VICTORY_METAL_DONE_ORDER=%d): at %llu of %llu pool checks the signalled value "
+            "was ahead of in-order completion (by up to %llu serials); pool slots it counted done while their command buffer "
+            "still ran: %llu (%s)\n", done_order_mode(), (unsigned long long)atomic_load(&do_ahead),
+            (unsigned long long)atomic_load(&do_checks), (unsigned long long)atomic_load(&do_ahead_max),
+            (unsigned long long)atomic_load(&do_slots_early), done_order_mode() == 1 ? "held back" : "reused");
+}
 // VICTORY_METAL_CPU_TIMES=1: GPU busy time and the idle gaps between one command buffer's end and the next one's start.
 static os_unfair_lock gap_lock = OS_UNFAIR_LOCK_INIT;
 static double gap_last_end;
@@ -643,10 +687,11 @@ static void say_memory(const char *when)
 // VICTORY_METAL_FAULT_MAP=1 (diagnostics, off by default): macOS writes a report for every GPU fault,
 // /Library/Logs/DiagnosticReports/gpuEvent-<process>-<time>.ips, a few ms after the command buffer fails; it names the
 // faulting address ("bif0_fault"). A detached thread waits for the report, reads the address and says where it lies
-// among the buffers the residency set holds (title-memory wraps and the bridge's own) and the last buffers released:
-// inside one (so the GPU read what is mapped), just past the end of one or before the start of the next (a read
-// beyond a view, or a hole between wraps) or inside one released a moment ago (a lifetime race). Buffers a heap
-// holds, textures and heaps are not told apart: an address in none of the buffers may be one of those.
+// among the buffers, standalone textures and heaps the residency set holds and the last ones released: inside one
+// (and then when it joined the set, against when the failed command buffer was committed), just past the end of one
+// or before the start of the next among those there at the failure (a read beyond a view, or a hole between wraps) or
+// inside one released a moment ago (a lifetime race); then what was released while the failed command buffer was in
+// flight, and what was made around the failure.
 static int fm_on(void)
 {
     static int on = -1;
@@ -657,10 +702,35 @@ static int fm_on(void)
     }
     return on;
 }
-#define FM_GRAVE 16384
+#define FM_GRAVE 65536
 struct fm_dead { u64 gpu, len, contents, at_ns; char label[40]; };
 static struct fm_dead fm_grave[FM_GRAVE];
 static _Atomic u64 fm_graves;
+// When the residency set was last committed, when each command buffer was committed (by serial) and when each
+// allocation joined the set (an associated NSNumber): a fault inside a live allocation then says whether the failed
+// command buffer was committed before the allocation joined the set, so that its residency did not cover it.
+static _Atomic u64 fm_rs_commit_ns, fm_rs_commits;
+#define FM_CBS 1024
+static _Atomic u64 fm_cb_commit_ns[FM_CBS];
+static char fm_added_key;
+#define FM_COMMITS 8192
+static _Atomic u64 fm_commit_ring[FM_COMMITS];  // residency commit times, oldest overwritten first
+static void fm_note_rs_commit(void)
+{
+    if (!fm_on()) return;
+    u64 now = now_ns();
+    atomic_store(&fm_rs_commit_ns, now);
+    atomic_store(&fm_commit_ring[atomic_fetch_add(&fm_rs_commits, 1) % FM_COMMITS], now);
+}
+// Textures, buffers and heaps made lately (heap slots too): where and when (the call's start and end), so that a fault
+// in no live allocation can still be matched to one made (and perhaps released) there, and timed against the
+// residency commits and the failed command buffer's commit (6 Dec, vb72-fs07: a fault in a 3.8 MiB gap between two
+// live streamed BC1 textures; vbnh-c-1: a fault inside a texture made 42 ms after the failure).
+#define FM_MADE 65536
+struct fm_made_rec { u64 gpu, len, at_ns, t0_ns; char label[40]; };
+static struct fm_made_rec fm_made[FM_MADE];
+static _Atomic u64 fm_mades;
+static double fm_ms_before(u64 t_fail, u64 at) { return ((double)t_fail - (double)at) / 1e6; }
 // The GPU range of a buffer, texture or heap: textures and heaps answer IOGPUMetalResource's -gpuAddress (private, but
 // present on macOS 26: an M1 Max lab check gives a texture's address between the buffers made before and after it,
 // and a heap's base as its first texture's address). Their length: allocatedSize, or the heap's size.
@@ -671,7 +741,7 @@ static int fm_range(id object, u64 *gpu, u64 *len, u64 *contents, char *label, s
     if ([object conformsToProtocol:@protocol(MTLBuffer)]) {
         id<MTLBuffer> b = (id<MTLBuffer>)object;
         *gpu = b.gpuAddress; *len = b.length; *contents = (u64)(uintptr_t)b.contents;
-        snprintf(label, label_len, "%s", b.label.UTF8String ?: "");
+        snprintf(label, label_len, "%s%s", b.label.length ? "buffer " : "buffer", b.label.UTF8String ?: "");
         return 1;
     }
     if (![object respondsToSelector:sel_gpu]) return 0;
@@ -703,16 +773,33 @@ static void fm_note_release(id object)
     d->gpu = gpu; d->len = len; d->contents = contents; d->at_ns = now_ns();
     memcpy(d->label, label, sizeof d->label);
 }
-static void fm_describe(const char *what, u64 gpu, u64 len, u64 contents, const char *label, u64 addr)
+// A texture (a standalone one or a heap slot), buffer or heap was just made by a call that began at t0.
+static void fm_note_made(id object, u64 t0)
 {
-    fprintf(stderr, "victory_metal:   %s: '%s' [%#llx, %#llx) %.2f MiB, memory at %#llx; the fault is %s %#llx bytes %s it\n",
+    if (!fm_on()) return;
+    u64 gpu = 0, len = 0, contents = 0;
+    char label[40] = "";
+    fm_range(object, &gpu, &len, &contents, label, sizeof label);  // fills heap textures too, though it answers 0
+    if (!gpu || !len) return;
+    struct fm_made_rec *m = &fm_made[atomic_fetch_add(&fm_mades, 1) % FM_MADE];
+    m->gpu = gpu; m->len = len; m->at_ns = now_ns(); m->t0_ns = t0 ? t0 : m->at_ns;
+    memcpy(m->label, label, sizeof m->label);
+}
+static void fm_describe(const char *what, u64 gpu, u64 len, u64 contents, const char *label, u64 addr, u64 added, u64 t_fail)
+{
+    char joined[64] = "";
+    if (added) snprintf(joined, sizeof joined, "; it joined the set %.1f ms before the failure", fm_ms_before(t_fail, added));
+    fprintf(stderr, "victory_metal:   %s: '%s' [%#llx, %#llx) %.2f MiB, memory at %#llx; the fault is %s %#llx bytes %s it%s\n",
             what, label, gpu, gpu + len, len / 1048576.0, contents,
             addr >= gpu + len ? "past" : "before", addr >= gpu + len ? addr - (gpu + len) : gpu - addr,
-            addr >= gpu + len ? "the end of" : "the start of");
+            addr >= gpu + len ? "the end of" : "the start of", joined);
 }
+struct fm_start_args { u64 t_fail, serial; };
 static void *fm_thread(void *arg)
 {
-    u64 t_fail = (u64)(uintptr_t)arg;
+    struct fm_start_args sa = *(struct fm_start_args *)arg;
+    free(arg);
+    u64 t_fail = sa.t_fail, serial = sa.serial;
     pthread_setname_np("victory-faultmap");
     @autoreleasepool {
         NSString *dir = @"/Library/Logs/DiagnosticReports";
@@ -741,28 +828,43 @@ static void *fm_thread(void *arg)
                 os_unfair_lock_lock(&residency_lock);
                 NSArray<id<MTLAllocation>> *all = [residency allAllocations];
                 os_unfair_lock_unlock(&residency_lock);
-                // Buffers, standalone textures and heaps (fm_range).
+                // Buffers, standalone textures and heaps (fm_range): the one holding the address now, and the nearest
+                // below and above it among those that had joined the set by the failure, so were there when the fault
+                // happened (6 Dec, vbnh-c-1: the texture holding the address had been made 42 ms after the failure).
+                u64 cbc = serial ? atomic_load(&fm_cb_commit_ns[serial % FM_CBS]) : 0;
                 u64 nseen = 0, below_end = 0, above_start = ~0ull;
-                struct { u64 gpu, len, contents; char label[40]; } below = {0}, above = {0}, inside = {0};
+                struct { u64 gpu, len, contents, added; char label[40]; } below = {0}, above = {0}, inside = {0};
                 int have_below = 0, have_above = 0, have_inside = 0;
                 for (id<MTLAllocation> a in all) {
                     u64 g = 0, l = 0, ct = 0;
                     char lb[40];
                     if (!fm_range((id)a, &g, &l, &ct, lb, sizeof lb) || !g) continue;
                     nseen++;
-                    u64 e = g + l;
-                    if (addr >= g && addr < e) { inside.gpu = g; inside.len = l; inside.contents = ct; memcpy(inside.label, lb, sizeof lb); have_inside = 1; break; }
-                    if (e <= addr && e >= below_end) { below_end = e; below.gpu = g; below.len = l; below.contents = ct; memcpy(below.label, lb, sizeof lb); have_below = 1; }
-                    if (g > addr && g < above_start) { above_start = g; above.gpu = g; above.len = l; above.contents = ct; memcpy(above.label, lb, sizeof lb); have_above = 1; }
+                    u64 e = g + l, added = [objc_getAssociatedObject((id)a, &fm_added_key) unsignedLongLongValue];
+                    if (addr >= g && addr < e) {
+                        if (!have_inside) { inside.gpu = g; inside.len = l; inside.contents = ct; inside.added = added; memcpy(inside.label, lb, sizeof lb); have_inside = 1; }
+                        continue;
+                    }
+                    if (added > t_fail) continue;  // made after the failure: not there when the fault happened
+                    if (e <= addr && e >= below_end) { below_end = e; below.gpu = g; below.len = l; below.contents = ct; below.added = added; memcpy(below.label, lb, sizeof lb); have_below = 1; }
+                    if (g > addr && g < above_start) { above_start = g; above.gpu = g; above.len = l; above.contents = ct; above.added = added; memcpy(above.label, lb, sizeof lb); have_above = 1; }
                 }
                 fprintf(stderr, "victory_metal:   %lu resident allocations, %llu buffers, textures and heaps searched\n", (unsigned long)all.count, nseen);
+                const int inside_then = have_inside && (!inside.added || inside.added <= t_fail);
                 if (have_inside) {
                     fprintf(stderr, "victory_metal:   INSIDE '%s' [%#llx, %#llx) %.2f MiB at offset %#llx, memory at %#llx\n",
                             inside.label, inside.gpu, inside.gpu + inside.len, inside.len / 1048576.0, addr - inside.gpu, inside.contents);
-                } else {
-                    fprintf(stderr, "victory_metal:   in no resident buffer, texture or heap\n");
-                    if (have_below) fm_describe("nearest below", below.gpu, below.len, below.contents, below.label, addr);
-                    if (have_above) fm_describe("nearest above", above.gpu, above.len, above.contents, above.label, addr);
+                    u64 rsc = atomic_load(&fm_rs_commit_ns);
+                    fprintf(stderr, "victory_metal:   residency: it joined the set %.1f ms before the failure; the failed command buffer %llu was committed %.1f ms before the failure (%s); the set was last committed %.1f ms before the failure (%llu commits in all)\n",
+                            inside.added ? fm_ms_before(t_fail, inside.added) : -1.0, serial, cbc ? fm_ms_before(t_fail, cbc) : -1.0,
+                            !inside.added || !cbc ? "order unknown" : inside.added > cbc ? "the allocation joined AFTER it: its residency did not cover it" : "the allocation joined before it",
+                            rsc ? fm_ms_before(t_fail, rsc) : -1.0, (unsigned long long)atomic_load(&fm_rs_commits));
+                }
+                if (!inside_then) {
+                    fprintf(stderr, "victory_metal:   %s\n", have_inside ? "it joined after the failure, so when the fault happened the address lay in none of the allocations the set holds now; next to it then:"
+                                                                         : "in no resident buffer, texture or heap");
+                    if (have_below) fm_describe("nearest below", below.gpu, below.len, below.contents, below.label, addr, below.added, t_fail);
+                    if (have_above) fm_describe("nearest above", above.gpu, above.len, above.contents, above.label, addr, above.added, t_fail);
                 }
                 // The buffers released lately: one holding the address, else the closest.
                 u64 total = atomic_load(&fm_graves), have = total < FM_GRAVE ? total : FM_GRAVE, now = now_ns();
@@ -780,6 +882,70 @@ static void *fm_thread(void *arg)
                         if (dist < best_d) { best_d = dist; best = d; }
                     }
                 }
+                // Released from 50 ms before the failed command buffer's commit (while it was encoded, roughly) to the
+                // failure: with unretained references, work that still reads one of these reads freed memory, or
+                // whatever was made in its place.
+                if (cbc) {
+                    u64 n_rel = 0, n_rel_tex = 0, lo = cbc > 50000000ull ? cbc - 50000000ull : 0;
+                    const struct fm_dead *nr[4] = {0};
+                    u64 nr_d[4] = {~0ull, ~0ull, ~0ull, ~0ull};
+                    for (u64 i = 0; i < have; i++) {
+                        const struct fm_dead *d = &fm_grave[i];
+                        if (!d->len || d->at_ns < lo || d->at_ns > t_fail) continue;
+                        n_rel++;
+                        if (!strncmp(d->label, "texture", 7)) n_rel_tex++;
+                        u64 dist = addr >= d->gpu + d->len ? addr - (d->gpu + d->len) : addr >= d->gpu ? 0 : d->gpu - addr;
+                        for (int s = 0; s < 4; s++) {
+                            if (dist >= nr_d[s]) continue;
+                            for (int q = 3; q > s; q--) { nr[q] = nr[q - 1]; nr_d[q] = nr_d[q - 1]; }
+                            nr[s] = d; nr_d[s] = dist;
+                            break;
+                        }
+                    }
+                    fprintf(stderr, "victory_metal:   released from 50 ms before the failed command buffer's commit to the failure: %llu, %llu of them textures%s\n",
+                            n_rel, n_rel_tex, n_rel ? "; nearest the address:" : "");
+                    for (int s = 0; s < 4 && nr[s]; s++)
+                        fprintf(stderr, "victory_metal:     '%s' [%#llx, %#llx) released %.1f ms before the failure, %#llx bytes from the address\n",
+                                nr[s]->label, nr[s]->gpu, nr[s]->gpu + nr[s]->len, fm_ms_before(t_fail, nr[s]->at_ns), nr_d[s]);
+                }
+                // Textures, buffers and heaps made lately whose range held the address, newest first, timed against
+                // the residency commits and the failed command buffer's commit; then how many were made around the
+                // failure, and a call that was under way across it.
+                {
+                    u64 nm = atomic_load(&fm_mades), have_m = nm < FM_MADE ? nm : FM_MADE, nc = atomic_load(&fm_rs_commits);
+                    u64 have_c = nc < FM_COMMITS ? nc : FM_COMMITS;
+                    int shown = 0;
+                    u64 n_flight = 0, n_after = 0, span_ns = 0;
+                    const struct fm_made_rec *span = NULL;
+                    for (u64 k = 0; k < have_m; k++) {
+                        const struct fm_made_rec *m = &fm_made[(nm - 1 - k) % FM_MADE];
+                        if (!m->len) continue;
+                        if (cbc && m->at_ns >= cbc && m->at_ns <= t_fail) n_flight++;
+                        if (m->at_ns > t_fail && m->at_ns <= t_fail + 100000000ull) n_after++;
+                        if (m->t0_ns <= t_fail && m->at_ns > t_fail && m->at_ns - m->t0_ns > span_ns) { span_ns = m->at_ns - m->t0_ns; span = m; }
+                        if (shown >= 4 || addr < m->gpu || addr >= m->gpu + m->len) continue;
+                        u64 first_commit = 0;
+                        for (u64 j = 0; j < have_c; j++) {
+                            u64 c = atomic_load(&fm_commit_ring[(nc - 1 - j) % FM_COMMITS]);
+                            if (c < m->at_ns) break;
+                            first_commit = c;
+                        }
+                        char when[96];
+                        if (first_commit) snprintf(when, sizeof when, "first residency commit after it %.1f ms before the failure", fm_ms_before(t_fail, first_commit));
+                        else snprintf(when, sizeof when, "no residency commit after it");
+                        fprintf(stderr, "victory_metal:   MADE %.1f ms before the failure (its call began %.1f ms before it): '%s' [%#llx, %#llx) held the address (offset %#llx); %s; the failed command buffer %llu was committed %.1f ms before the failure (%s)\n",
+                                fm_ms_before(t_fail, m->at_ns), fm_ms_before(t_fail, m->t0_ns), m->label, m->gpu, m->gpu + m->len, addr - m->gpu, when, serial,
+                                cbc ? fm_ms_before(t_fail, cbc) : -1.0,
+                                !cbc ? "order unknown" : m->at_ns > cbc ? "it was made AFTER it" :
+                                !first_commit || first_commit > cbc ? "made before it but committed to the set AFTER it" : "made and committed before it");
+                        shown++;
+                    }
+                    if (!shown) fprintf(stderr, "victory_metal:   none of the last %llu textures, buffers and heaps made held the address\n", have_m);
+                    fprintf(stderr, "victory_metal:   made while the failed command buffer was in flight: %llu; in the 100 ms after the failure: %llu\n", n_flight, n_after);
+                    if (span)
+                        fprintf(stderr, "victory_metal:   a call making '%s' [%#llx, %#llx) was under way across the failure: it began %.1f ms before it and returned %.1f ms after it\n",
+                                span->label, span->gpu, span->gpu + span->len, fm_ms_before(t_fail, span->t0_ns), -fm_ms_before(t_fail, span->at_ns));
+                }
                 if (!hit) {
                     fprintf(stderr, "victory_metal:   none of the last %llu released buffers, textures and heaps holds the address", have);
                     if (best) fprintf(stderr, "; the closest, '%s' [%#llx, %#llx), was released %.1f s before the failure and lies %#llx bytes away", best->label, best->gpu, best->gpu + best->len,
@@ -793,10 +959,14 @@ static void *fm_thread(void *arg)
     }
     return NULL;
 }
-static void fm_start(void)
+static void fm_start(u64 serial)
 {
     pthread_t th;
-    if (pthread_create(&th, NULL, fm_thread, (void *)(uintptr_t)now_ns()) == 0) pthread_detach(th);
+    struct fm_start_args *sa = malloc(sizeof *sa);
+    if (!sa) return;
+    sa->t_fail = now_ns(); sa->serial = serial;
+    if (pthread_create(&th, NULL, fm_thread, sa) == 0) pthread_detach(th);
+    else free(sa);
 }
 
 // VICTORY_METAL_CPU_TIMES=1: time spent waiting for the residency lock and adding in make_resident, and committing the set in submit.
@@ -827,6 +997,7 @@ static void *res_worker(void *arg)
                 u64 rc0 = rs_on() ? now_ns() : 0;
                 [residency commit];
                 residency_dirty = 0;
+                fm_note_rs_commit();
                 if (rc0) { atomic_fetch_add(&rs_ns[3], now_ns() - rc0); atomic_fetch_add(&rs_n[3], 1); }
             }
             os_unfair_lock_unlock(&residency_lock);
@@ -859,6 +1030,7 @@ static void make_resident(id<MTLAllocation> allocation)
     [residency addAllocation:allocation];
     residency_dirty = 1;
     os_unfair_lock_unlock(&residency_lock);
+    if (fm_on()) objc_setAssociatedObject(allocation, &fm_added_key, [NSNumber numberWithUnsignedLongLong:now_ns()], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (t0) {
         atomic_fetch_add(&rs_ns[0], t1 - t0); atomic_fetch_add(&rs_n[0], 1);
         atomic_fetch_add(&rs_ns[1], now_ns() - t1); atomic_fetch_add(&rs_n[1], 1);
@@ -2931,7 +3103,7 @@ static void retire_buffer(id<MTLBuffer> b, const char *what)
 static void reap_retired(void)
 {
     if (!retired_n) return;
-    u64 done = event.signaledValue;
+    u64 done = done_upto();
     for (int i = 0; i < 64; i++)
         if (retired_buf[i] && retired_serial[i] <= done) { retired_buf[i] = nil; retired_n--; }
 }
@@ -3827,7 +3999,7 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial)
     fprintf(stderr, "victory_metal: command buffer %llu failed: code %ld, %s\n", serial, (long)e.code,
             e.localizedDescription.UTF8String ?: "?");
     if (enc_status_on()) report_encoders(e);
-    if (fm_on() && e.code == MTLCommandBufferErrorPageFault) fm_start();
+    if (fm_on() && e.code == MTLCommandBufferErrorPageFault) fm_start(serial);
 }
 
 // VICTORY_METAL_PASS_TRAFFIC / PASS_CEILING / PASS_DONTCARE (see pt_on): per attachment, the load and store action to
@@ -4444,7 +4616,7 @@ static NTSTATUS submit(void *p)
         int scratch_slot = -1;
         u64 *clamped_at = NULL, scratch_used = 16, indirect_seen = 0;
         u64 ahead_until = 0;  // VICTORY_METAL_CLAMP_AHEAD: the passes starting before here were clamped by an earlier one
-        u64 done_serial = (indirect || tlab_bytes) ? event.signaledValue : 0;
+        u64 done_serial = (indirect || tlab_bytes) ? done_upto() : 0;
         if (indirect) {
             for (int i = 0; i < 32; i++) {
                 if (scratch_buf[i] && scratch_serial[i] <= done_serial && scratch_buf[i].length >= scratch_bytes) {
@@ -4476,6 +4648,20 @@ static NTSTATUS submit(void *p)
         uint8_t *tlab_ptr = NULL;
         u64 tlab_cap = 0, tlab_used = 0;
         int tlab_slot = -1;
+        if ((indirect || tlab_bytes) && done_order_mode()) {  // VICTORY_METAL_DONE_ORDER: how often the race is on
+            u64 sv = event.signaledValue, hc = atomic_load(&hd_contig);
+            atomic_fetch_add(&do_checks, 1);
+            if (sv > hc) {
+                atomic_fetch_add(&do_ahead, 1);
+                u64 d = sv - hc, m = atomic_load(&do_ahead_max);
+                while (d > m && !atomic_compare_exchange_weak(&do_ahead_max, &m, d)) {}
+                for (int i = 0; i < 32; i++) {
+                    if (scratch_buf[i] && scratch_serial[i] > hc && scratch_serial[i] <= sv) atomic_fetch_add(&do_slots_early, 1);
+                    if (tlab_buf[i] && tlab_serial[i] > hc && tlab_serial[i] <= sv) atomic_fetch_add(&do_slots_early, 1);
+                }
+            }
+            done_order_report();
+        }
         if (tlab_bytes) {
             for (int i = 0; i < 32; i++) {
                 if (tlab_buf[i] && tlab_serial[i] <= done_serial && tlab_buf[i].length >= tlab_bytes) {
@@ -5433,6 +5619,7 @@ static NTSTATUS submit(void *p)
             u64 rc0 = rs_on() ? now_ns() : 0;
             [residency commit];
             residency_dirty = 0;
+            fm_note_rs_commit();
             if (rc0) { atomic_fetch_add(&rs_ns[2], now_ns() - rc0); atomic_fetch_add(&rs_n[2], 1); }
         }
         if (heap_free_after_commit.count) [heap_free_after_commit removeAllObjects];  // VICTORY_METAL_RETIRE_HEAPS
@@ -5451,6 +5638,7 @@ static NTSTATUS submit(void *p)
             else if (gt_copy[q].kind == 1) { tl_ner++; tl_ndraw += gt_copy[q].calls; }
         }
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            hd_note(serial);  // in-order completion (VICTORY_METAL_DONE_ORDER)
             // Keep pooled scratch and TLAB buffers alive until the GPU finishes.
             (void)scratch;
             (void)tlab;
@@ -5489,9 +5677,11 @@ static NTSTATUS submit(void *p)
                 }
             }
             if (!completion_word) return;
+            u64 to = done_order_mode() == 1 ? atomic_load(&hd_contig) : serial;
             u64 seen = atomic_load(completion_word);
-            while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
+            while (seen < to && !atomic_compare_exchange_weak(completion_word, &seen, to)) {}
         }];
+        if (fm_on()) atomic_store(&fm_cb_commit_ns[serial % FM_CBS], now_ns());
         [commands commit];
         pthread_mutex_unlock(&submit_lock);
         a->serial = serial;
@@ -5515,7 +5705,7 @@ static NTSTATUS wait_serial(void *p)
         // the word, sleeping in between, within the same timeout.
         static int early = -1;
         if (early < 0) { const char *e = getenv("VICTORY_METAL_COMPLETION_EARLY"); early = !(e && strcmp(e, "0") == 0); }
-        if (completion_word && early && event.signaledValue >= a->serial) {
+        if (completion_word && early && done_order_mode() != 1 && event.signaledValue >= a->serial) {
             // The event is the last thing in the buffer, signalled once its commands have run: the work up to
             // the signalled serial is done, so the word can move now instead of when the completed handler
             // gets to run (it sets it too, never lower). Saves the handler's delay on every fence the title waits for.
@@ -5525,7 +5715,7 @@ static NTSTATUS wait_serial(void *p)
             u64 limit = t0 + a->timeout_ms * 1000000ull;
             while (atomic_load(completion_word) < a->serial && now_ns() < limit) usleep(30);
         }
-        a->done = event.signaledValue;
+        a->done = done_order_mode() == 1 ? atomic_load(&hd_contig) : event.signaledValue;
     }
     return 0;
 }
@@ -5570,7 +5760,7 @@ static void reap_heaps(void)
     if (!retire_heaps_on()) return;
     os_unfair_lock_lock(&heap_grave_lock);
     if (heap_grave_n) {
-        u64 done = event.signaledValue;
+        u64 done = done_upto();
         int w = 0;
         for (int i = 0; i < heap_grave_n; i++) {
             if (heap_grave_serial[i] <= done) {
@@ -5698,8 +5888,10 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
         hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
         hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
         hd.size = sa.size > heap_bytes ? sa.size : heap_bytes;
+        u64 fm_t0 = fm_on() ? now_ns() : 0;
         id<MTLHeap> h = [device newHeapWithDescriptor:hd];
         if (h) {
+            fm_note_made(h, fm_t0);
             make_resident(h);
             [pool addObject:h];
             t = [h newTextureWithDescriptor:d];
@@ -5726,6 +5918,38 @@ static int standalone_texture(MTLTextureUsage usage)
     return (mode & (target ? 2 : 1)) != 0;
 }
 
+// VICTORY_METAL_RESIDENCY_NOW=1|2 (off by default): a new standalone texture is committed to the residency set as it
+// is made (2: and the set's residency is requested again) instead of at the next submit. Descriptor-heap slots are
+// written in place as the title writes them, so work already committed can reach a texture made after it was
+// committed (6 Dec, vb72-beach-nbgab: a page fault inside a live 1024x1024 BC7 texture, in the opening streaming
+// burst); this tests whether that work then finds it resident.
+static int residency_now(void)
+{
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = getenv("VICTORY_METAL_RESIDENCY_NOW");
+        int m = e ? atoi(e) : 0;
+        if (m < 0 || m > 2) m = 0;
+        if (m) fprintf(stderr, "victory_metal: VICTORY_METAL_RESIDENCY_NOW=%d: new textures are committed to the residency set as they are made%s\n",
+                       m, m == 2 ? ", and its residency is requested again" : "");
+        mode = m;
+    }
+    return mode;
+}
+static void commit_texture_now(void)
+{
+    int mode = residency_now();
+    if (!mode) return;
+    os_unfair_lock_lock(&residency_lock);
+    if (residency_dirty) {
+        [residency commit];
+        residency_dirty = 0;
+        fm_note_rs_commit();
+    }
+    if (mode == 2) [residency requestResidency];
+    os_unfair_lock_unlock(&residency_lock);
+}
+
 // 9: a texture, made resident. `usage` and `storage` are MTLTextureUsage and
 // MTLStorageMode values; `resource_id` is its gpuResourceID for heap entries.
 struct texture_args { u64 type, format, width, height, depth, layers, levels, samples, usage, storage, ok, handle, resource_id; };
@@ -5749,13 +5973,15 @@ static NTSTATUS make_texture(void *p)
         d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
         id<MTLTexture> t = nil;
         int pooled = 0;
+        u64 fm_t0 = fm_on() ? now_ns() : 0;
         if (a->storage == MTLStorageModePrivate && !standalone_texture(d.usage)) {
             t = alloc_private_texture(d);
             pooled = (t != nil);
         }
         if (!t) t = [device newTextureWithDescriptor:d];
         if (!t) return 0;
-        if (!pooled) { make_resident(t); atomic_fetch_add(&mem_tex, (long long)t.allocatedSize); }
+        fm_note_made(t, fm_t0);
+        if (!pooled) { make_resident(t); commit_texture_now(); atomic_fetch_add(&mem_tex, (long long)t.allocatedSize); }
         a->resource_id = t.gpuResourceID._impl;
         a->handle = hand_out(t);
         a->ok = 1;
@@ -5884,6 +6110,7 @@ static NTSTATUS make_buffer(void *p)
         MTLResourceOptions opts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
         id<MTLBuffer> b = nil;
         int pooled = 0;
+        u64 fm_t0 = fm_on() ? now_ns() : 0;
         // Suballocate 64 KiB-multiple sections up to 32 MiB from 256 MiB shared
         // heaps; verify 16 KiB page alignment required by mach_vm_remap.
         if (a->len <= BUF_HEAP_MAX_ALLOC && (a->len & 0xffffull) == 0) {
@@ -5911,8 +6138,10 @@ static NTSTATUS make_buffer(void *p)
                     hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
                     hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
                     hd.size = BUF_HEAP_BYTES;
+                    u64 fm_t0h = fm_on() ? now_ns() : 0;
                     id<MTLHeap> h = [device newHeapWithDescriptor:hd];
                     if (h) {
+                        fm_note_made(h, fm_t0h);
                         make_resident(h);
                         [buf_heaps addObject:h];
                         id<MTLBuffer> cand = [h newBufferWithLength:a->len options:opts];
@@ -5934,6 +6163,7 @@ static NTSTATUS make_buffer(void *p)
             atomic_fetch_add(&mem_buf, (long long)a->len);
             make_resident(b);
         }
+        fm_note_made(b, fm_t0);
         a->handle = hand_out(b);
         a->gpu = b.gpuAddress;
         a->cpu = (u64)(uintptr_t)b.contents;

@@ -314,6 +314,33 @@ for far more bytes than the wrap holds, or a texture or heap held the address (t
 In the kernel log a refused client-buffer wrap (`IOGPUResource::newResourceWithClientBuffer: fMemory is NULL`) came
 1-16 s before both faults checked.
 
+Which unit faults, and what it is not (6-7 December, harness `agents/claude/tools/faultlab.m`, one process per
+case, report fields read from the `.ips`): every opening-burst report has requestor `0x?4` (4, 36, 52, 84, 100,
+116: the low nibble is the unit, the high one the instance; `IAP` in Asahi's table in
+`drivers/gpu/drm/asahi/regs.rs`), sideband 0x65, level 0, a read, `guilty_dm` 3, with the 3D slot busy (16 of 24) or
+only the compute slot (7 of 24); the faulted encoder is always a render pass (1024x576 or 1024x4096). Known faults
+for comparison: sampling a released 4096x4096 texture through its resource id faults as requestor 0 (`DCMP`),
+sideband 0x41, level 1, `guilty_dm` 2. Nothing else the lab tried faults at all: device loads from a released or
+unmapped buffer (24 GiB away) read without a fault, so shader data reads cannot be these faults; 128 render or
+compute pipelines released right after the commit of the unretained command buffer that uses them; stack spilling
+work while a bigger spiller starts on another queue; 36 back-to-back passes of growing geometry (up to 8 M
+triangles, 15 float4 outputs a vertex); a stale texture resource id after its 16,384 textures were released and a
+garbage one (resource ids are small table indices: 0x2, 0x3, ... 0x4001). With `FAULT_MAP` timing (vmb76) the address
+lay, when the fault happened, in a 3.6-3.8 MiB hole between two live textures that nothing of ours ever held, about
+0x2178xx bytes below the next texture up in each of three faults (the holes differ by 64 KiB), and a new texture
+of ours was made in the hole 8-42 ms after the fault: a driver allocation, freed while a render pass still read it.
+
+Completion order (7 December): on one queue (the bridge has one), a short compute-only or blit-only command buffer
+committed after a long render one runs alongside it and can finish 30-60 ms before it; the shared event then already
+reads the later serial while the earlier one still runs (`faultlab order`: 5 of 5 later command buffers in three of
+four trials). Completed handlers still arrive in commit order. The bridge took `event.signaledValue >= serial` as
+"serial done": the indirect-argument scratch and TLAB pools reused a slot on it (the next command buffer's clamp
+kernel and argument copies overwrite arguments a running draw still reads), retired buffers and heaps were freed on
+it, and `wait_serial`'s early path (`VICTORY_METAL_COMPLETION_EARLY`, on by default) moved the completion word, and
+with it the title's fence payments, to it. `VICTORY_METAL_DONE_ORDER=1` makes all of them go by in-order completion
+(every command buffer up to the serial has run its completed handler); `=2` changes nothing and reports how often the
+signalled value ran ahead and how many pool slots it let go early. Both are off by default until measured.
+
 ## Texture garbage: recycled heap slots (5 December)
 
 Purple and green faces, a purple towel with the cell wall's cinderblock normal map on it, a green or vivid blue cell
