@@ -1197,6 +1197,11 @@ static NTSTATUS make_layer(void *p)
 // nearest texel centre for each drawable pixel (composite.rs's rule), plus
 // an optional live FPS HUD pill (disable with VICTORY_METAL_FPS_OVERLAY=0).
 static id<MTLRenderPipelineState> present_pipeline, overlay_pipeline, fps_hud_pipeline;
+// VICTORY_METAL_SHARPEN=<amount 0..1>[,<tap distance in plane texels>] (off by default): present_sharp in place of
+// present_fragment. The distance defaults to 0.4 of the upscale ratio (1 / VICTORY_RENDER_SCALE), held to 1..2.
+// VICTORY_METAL_SHARPEN_SPLIT=<0..1>: only left of that share of the width (the rest as before), to compare.
+static id<MTLRenderPipelineState> present_sharp_pipeline;
+static float sharpen_dist, sharpen_amount, sharpen_split = 1.0f;
 struct fps_hud_uniform {
     float rect[4];
     float inv_target[4];
@@ -1220,6 +1225,32 @@ static NSString *const PRESENT_SOURCE = @
     "fragment float4 overlay_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
     "    return plane.sample(s, v.uv);\n"
+    "}\n"
+    // VICTORY_METAL_SHARPEN (present_sharp_pipeline): the plane resampled bilinearly and sharpened as FidelityFX
+    // RCAS does (a cross of four taps, the negative lobe limited so that no channel leaves the taps' range: no halo,
+    // no new extremes), with the taps `tap` apart in uv: about 0.4 of the title's upscale ratio in plane texels, the
+    // scale its upscaler's blur has (a 1024x576 scene in a 3840x2160 plane is a 3.75x stretch). Right of `split`
+    // the plane is shown as present_fragment shows it, for same-frame comparisons.
+    "struct SharpenArgs { float2 tap; float amount; float split; };\n"
+    "fragment float4 present_sharp(V v [[stage_in]], texture2d<float> plane [[texture(0)]], constant SharpenArgs &a [[buffer(0)]]) {\n"
+    "    if (v.uv.x > a.split) {\n"
+    "        uint2 size = uint2(plane.get_width(), plane.get_height());\n"
+    "        uint2 at = min(uint2(v.uv * float2(size)), size - 1);\n"
+    "        return float4(plane.read(at).rgb, 1);\n"
+    "    }\n"
+    "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+    "    float3 e = saturate(plane.sample(s, v.uv).rgb);\n"
+    "    float3 b = saturate(plane.sample(s, v.uv - float2(0.0f, a.tap.y)).rgb);\n"
+    "    float3 h = saturate(plane.sample(s, v.uv + float2(0.0f, a.tap.y)).rgb);\n"
+    "    float3 d = saturate(plane.sample(s, v.uv - float2(a.tap.x, 0.0f)).rgb);\n"
+    "    float3 f = saturate(plane.sample(s, v.uv + float2(a.tap.x, 0.0f)).rgb);\n"
+    "    float3 mn4 = min(min(b, d), min(f, h));\n"
+    "    float3 mx4 = max(max(b, d), max(f, h));\n"
+    "    float3 hit_min = min(mn4, e) / max(4.0f * mx4, 1e-5f);\n"
+    "    float3 hit_max = (1.0f - max(mx4, e)) / min(4.0f * mn4 - 4.0f, -1e-5f);\n"
+    "    float3 lobe3 = max(-hit_min, hit_max);\n"
+    "    float lobe = max(-0.1875f, min(max(lobe3.x, max(lobe3.y, lobe3.z)), 0.0f)) * a.amount;\n"
+    "    return float4((lobe * (b + d + f + h) + e) / (4.0f * lobe + 1.0f), 1);\n"
     "}\n"
     "struct FpsHud {\n"
     "    float4 rect;\n"
@@ -1400,6 +1431,31 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     d.fragmentFunction = [library newFunctionWithName:@"present_fragment"];
     d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
     present_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    const char *sharpen = getenv("VICTORY_METAL_SHARPEN");
+    double amount = 0.0, dist = 0.0;
+    int given = sharpen && *sharpen ? sscanf(sharpen, "%lf,%lf", &amount, &dist) : 0;
+    if (present_pipeline && given >= 1 && amount > 0.0) {
+        if (amount > 1.0) amount = 1.0;
+        if (given < 2 || !(dist > 0.0)) {
+            const char *rs = getenv("VICTORY_RENDER_SCALE");
+            double scale = rs ? atof(rs) : 0.0;
+            dist = 0.4 * (scale > 0.05 && scale <= 1.0 ? 1.0 / scale : 1.0);
+            dist = dist < 1.0 ? 1.0 : dist > 2.0 ? 2.0 : dist;
+        }
+        const char *split = getenv("VICTORY_METAL_SHARPEN_SPLIT");
+        double at = split && *split ? atof(split) : 1.0;
+        if (!(at > 0.0 && at < 1.0)) at = 1.0;
+        NSError *se = nil;
+        d.fragmentFunction = [library newFunctionWithName:@"present_sharp"];
+        present_sharp_pipeline = d.fragmentFunction ? [device newRenderPipelineStateWithDescriptor:d error:&se] : nil;
+        sharpen_amount = (float)amount; sharpen_dist = (float)dist; sharpen_split = (float)at;
+        if (present_sharp_pipeline)
+            fprintf(stderr, "victory_metal: VICTORY_METAL_SHARPEN: amount %.2f, taps %.2f plane texels apart%s\n",
+                    amount, dist, at < 1.0 ? " (left part only: VICTORY_METAL_SHARPEN_SPLIT)" : "");
+        else
+            fprintf(stderr, "victory_metal: VICTORY_METAL_SHARPEN: no pipeline (%s); presenting unsharpened\n",
+                    se.localizedDescription.UTF8String ?: "no function");
+    }
     // The overlay plane over it: lerp by the overlay's alpha (composite.rs).
     d.fragmentFunction = [library newFunctionWithName:@"overlay_fragment"];
     d.colorAttachments[0].blendingEnabled = YES;
@@ -1467,8 +1523,16 @@ static NTSTATUS present(void *p)
         pt_present();
         mm_present();
         if (pipeline) {
-            [encoder setRenderPipelineState:pipeline];
-            [encoder setFragmentTexture:OBJ(a->texture) atIndex:0];
+            id<MTLTexture> plane = OBJ(a->texture);
+            if (present_sharp_pipeline && plane.width && plane.height) {
+                struct { float tap[2]; float amount, split; } sa = {
+                    { sharpen_dist / (float)plane.width, sharpen_dist / (float)plane.height }, sharpen_amount, sharpen_split };
+                [encoder setRenderPipelineState:present_sharp_pipeline];
+                [encoder setFragmentBytes:&sa length:sizeof(sa) atIndex:0];
+            } else {
+                [encoder setRenderPipelineState:pipeline];
+            }
+            [encoder setFragmentTexture:plane atIndex:0];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             if (a->overlay && overlay_pipeline) {
                 [encoder setRenderPipelineState:overlay_pipeline];
@@ -3470,6 +3534,7 @@ static const char *AMBIENT_SOURCE =
     "    float4 around = cells[CELLS];\n"
     "    float3 found = around.xyz * s.level;\n"
     "    float open = 1.0f;\n"
+    "    float shape = 1.0f;\n"
     "    if (s.flat == 0u) {\n"
     "        float3 c = seen(depth, p, size, s.near_z, s.tan_y);\n"
     "        float3 l = seen(depth, p + int2(-1, 0), size, s.near_z, s.tan_y);\n"
@@ -3480,6 +3545,12 @@ static const char *AMBIENT_SOURCE =
     "        float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;\n"
     "        float3 n = normalize(cross(dy, dx) + float3(0.0f, 0.0f, -1e-9f));\n"
     "        if (dot(n, c) > 0.0f) n = -n;\n"
+    // VICTORY_AMBIENT_FLOOR_SHAPE (FLOOR_SHAPE): the floor by the way the surface faces, view space y up (a level
+    // camera's up): FLOOR_UP for a face looking up, FLOOR_DOWN looking down, FLOOR_SIDE for a wall, blended by n.y.
+    "#ifdef FLOOR_SHAPE\n"
+    "        { float up = saturate(n.y), down = saturate(-n.y);\n"
+    "          shape = FLOOR_UP * up + FLOOR_DOWN * down + FLOOR_SIDE * (1.0f - up - down); }\n"
+    "#endif\n"
     "        float px = min(s.radius * size.y / (2.0f * s.tan_y * c.z), 128.0f);\n"
     "        float noise = fract(52.9829189f * fract(dot(float2(p), float2(0.06711056f, 0.00583715f))));\n"
     "        if (s.strength > 0.0f && px >= 1.5f && c.z < 400.0f) {\n"
@@ -3514,7 +3585,13 @@ static const char *AMBIENT_SOURCE =
     "        lit = clamp(lit, s.least_part * all, s.most_part * all);\n"
     "        found = mix(lit, around.xyz, s.mean_part) * s.level * open;\n"
     "    }\n"
+    // With FLOOR_SHAPE the floor (light from what is off screen) is also shut out of creases more than the light
+    // the estimate gathers (FLOOR_AO, a power of `open`) and shaped by the facing above; unset, as before.
+    "#ifdef FLOOR_SHAPE\n"
+    "    found = max(found, cells[FLOOR_AT].xyz * pow(open, FLOOR_AO) * shape);\n"
+    "#else\n"
     "    found = max(found, cells[FLOOR_AT].xyz * open);\n"
+    "#endif\n"
     "    float3 written = found;\n"
     "    if (s.most > 0.0f) {\n"
     "        float3 was = unpack9995(light.read(at).x);\n"
@@ -3673,6 +3750,32 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
                 };
                 fprintf(stderr, "victory_metal: VICTORY_AMBIENT_HOLD_CHROMA=%d: %s\n", hc, hc_desc[hc]);
             }
+        }
+        // VICTORY_AMBIENT_FLOOR_SHAPE=<up>,<side>,<down>,<ao power> (off by default; values left out: 1.25, 1, 0.6, 2):
+        // the floor is the least light a texel gets (VICTORY_AMBIENT_FLOOR) and wins wherever the on-screen estimate
+        // is weaker, which indoors is most of a room: then every surface gets the same light whichever way it faces,
+        // shaded only by `open`, and the room looks flat. Shaped, a floor or a table top gets more of it than a wall
+        // and a ceiling less (light from off screen comes more from above than from below), and creases shut it
+        // out by open^power.
+        const char *floor_shape = getenv("VICTORY_AMBIENT_FLOOR_SHAPE");
+        if (floor_shape && *floor_shape && strcmp(floor_shape, "0") && strcmp(floor_shape, "off")) {
+            float fs[4] = {1.25f, 1.0f, 0.6f, 2.0f};
+            const char *at = floor_shape;
+            for (int i = 0; i < 4 && at; i++) {
+                char *end = NULL;
+                float v = strtof(at, &end);
+                if (end != at && v >= 0.0f && v < 16.0f) fs[i] = v;
+                at = strchr(at, ',');
+                if (at) at++;
+            }
+            if (!ambient_macros) ambient_macros = [NSMutableDictionary new];
+            ambient_macros[@"FLOOR_SHAPE"] = @"1";
+            ambient_macros[@"FLOOR_UP"] = [NSString stringWithFormat:@"%.6ff", fs[0]];
+            ambient_macros[@"FLOOR_SIDE"] = [NSString stringWithFormat:@"%.6ff", fs[1]];
+            ambient_macros[@"FLOOR_DOWN"] = [NSString stringWithFormat:@"%.6ff", fs[2]];
+            ambient_macros[@"FLOOR_AO"] = [NSString stringWithFormat:@"%.6ff", fs[3]];
+            fprintf(stderr, "victory_metal: VICTORY_AMBIENT_FLOOR_SHAPE: floor x %.2f facing up, %.2f a wall, %.2f facing down, creases open^%.2f\n",
+                    fs[0], fs[1], fs[2], fs[3]);
         }
         MTLCompileOptions *ambient_options = nil;
         if (ambient_macros) {
