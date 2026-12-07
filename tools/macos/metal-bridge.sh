@@ -324,11 +324,16 @@ static _Atomic u64 *completion_word;
 // =2: nothing changes; reports how often the signalled value ran ahead and how many pool slots it let go early.
 // =3: the pools and the retired buffers and heaps go by in-order completion; the title's fences as before (the
 // early path): vbnh2 hunts measured =1 and VICTORY_METAL_COMPLETION_EARLY=0 ~10 ms of GPU time a frame slower.
+// =5: as =1, but in-order completion is read from the GPU's own signals, not from completed handlers: each command
+// buffer also signals ring_ev[serial & 255] with its serial (the queue holds at most 256), so "every serial up to N
+// has signalled" needs no handler delay and no chain (a wait for serial - 1 before each signal ordered them but kept
+// later command buffers from starting: faultlab order2, 1 of 5 overlapped instead of 5 of 5). wait_serial waits on
+// the ring events up to the serial, then moves the completion word.
 // All print a line every 10 s while pools are checked.
 static int done_order_mode(void)
 {
     static int m = -1;
-    if (m < 0) { const char *e = getenv("VICTORY_METAL_DONE_ORDER"); m = e ? atoi(e) : 0; if (m < 0 || m > 3) m = 0; }
+    if (m < 0) { const char *e = getenv("VICTORY_METAL_DONE_ORDER"); m = e ? atoi(e) : 0; if (m < 0 || m > 5 || m == 4) m = 0; }
     return m;
 }
 static _Atomic u64 hd_ring[4096];  // completed serials at serial & 4095 (at most 256 command buffers in flight)
@@ -343,11 +348,25 @@ static void hd_note(u64 serial)
         atomic_compare_exchange_weak(&hd_contig, &c, c + 1);
     }
 }
-// The last serial counted done: in-order completion under DONE_ORDER=1 or 3, else the signalled value.
+static __strong id<MTLSharedEvent> ring_ev[256];  // DONE_ORDER=5: serial s signals ring_ev[s & 255] with s
+static _Atomic u64 gpu_contig_v;                    // every serial up to here has signalled its ring event
+static u64 gpu_contig(void)
+{
+    u64 c0 = atomic_load(&gpu_contig_v), c = c0, last = __atomic_load_n(&last_serial, __ATOMIC_ACQUIRE);
+    while (c < last) {
+        id<MTLSharedEvent> e = ring_ev[(c + 1) & 255];
+        if (!e || e.signaledValue < c + 1) break;
+        c++;
+    }
+    u64 cur = c0;
+    while (cur < c && !atomic_compare_exchange_weak(&gpu_contig_v, &cur, c)) {}
+    return c > cur ? c : cur;
+}
+// The last serial counted done: in-order completion under DONE_ORDER=1, 3 or 5, else the signalled value.
 static u64 done_upto(void)
 {
     int m = done_order_mode();
-    return m == 1 || m == 3 ? atomic_load(&hd_contig) : event.signaledValue;
+    return m == 1 || m == 3 ? atomic_load(&hd_contig) : m == 5 ? gpu_contig() : event.signaledValue;
 }
 static void done_order_report(void)
 {
@@ -5631,6 +5650,10 @@ static NTSTATUS submit(void *p)
         if (scratch_slot >= 0) scratch_serial[scratch_slot] = serial;
         if (tlab_slot >= 0) tlab_serial[tlab_slot] = serial;
         [commands encodeSignalEvent:event value:serial];
+        if (done_order_mode() == 5) {
+            if (!ring_ev[0]) for (int i = 0; i < 256; i++) ring_ev[i] = [device newSharedEvent];
+            [commands encodeSignalEvent:ring_ev[serial & 255] value:serial];
+        }
         struct gt_rec *gt_copy = NULL;
         if (gt_sb && gt_n) { gt_copy = malloc(gt_n * sizeof *gt_copy); memcpy(gt_copy, gt_rec, gt_n * sizeof *gt_copy); }
         int gt_count = gt_n;
@@ -5642,6 +5665,10 @@ static NTSTATUS submit(void *p)
         }
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             hd_note(serial);  // in-order completion (VICTORY_METAL_DONE_ORDER)
+            if (done_order_mode() == 5) {  // a failed command buffer may not have reached its ring signal
+                id<MTLSharedEvent> re = ring_ev[serial & 255];
+                if (re && re.signaledValue < serial) re.signaledValue = serial;
+            }
             // Keep pooled scratch and TLAB buffers alive until the GPU finishes.
             (void)scratch;
             (void)tlab;
@@ -5681,6 +5708,7 @@ static NTSTATUS submit(void *p)
             }
             if (!completion_word) return;
             u64 to = done_order_mode() == 1 ? atomic_load(&hd_contig) : serial;
+            if (done_order_mode() == 5) { u64 hc = atomic_load(&hd_contig), gc = gpu_contig(); to = hc > gc ? hc : gc; }
             u64 seen = atomic_load(completion_word);
             while (seen < to && !atomic_compare_exchange_weak(completion_word, &seen, to)) {}
         }];
@@ -5708,7 +5736,19 @@ static NTSTATUS wait_serial(void *p)
         // the word, sleeping in between, within the same timeout.
         static int early = -1;
         if (early < 0) { const char *e = getenv("VICTORY_METAL_COMPLETION_EARLY"); early = !(e && strcmp(e, "0") == 0); }
-        if (completion_word && early && done_order_mode() != 1 && event.signaledValue >= a->serial) {
+        if (done_order_mode() == 5 && ring_ev[0]) {
+            // In-order completion from the ring events: wait for each serial not yet signalled, up to ours.
+            u64 limit = t0 + a->timeout_ms * 1000000ull;
+            for (;;) {
+                u64 c = gpu_contig(), now = now_ns();
+                if (c >= a->serial || now >= limit) break;
+                [ring_ev[(c + 1) & 255] waitUntilSignaledValue:c + 1 timeoutMS:(limit - now) / 1000000ull + 1];
+            }
+            if (completion_word) {
+                u64 c = gpu_contig(), seen = atomic_load(completion_word);
+                while (seen < c && !atomic_compare_exchange_weak(completion_word, &seen, c)) {}
+            }
+        } else if (completion_word && early && done_order_mode() != 1 && event.signaledValue >= a->serial) {
             // The event is the last thing in the buffer, signalled once its commands have run: the work up to
             // the signalled serial is done, so the word can move now instead of when the completed handler
             // gets to run (it sets it too, never lower). Saves the handler's delay on every fence the title waits for.
@@ -5718,7 +5758,7 @@ static NTSTATUS wait_serial(void *p)
             u64 limit = t0 + a->timeout_ms * 1000000ull;
             while (atomic_load(completion_word) < a->serial && now_ns() < limit) usleep(30);
         }
-        a->done = done_order_mode() == 1 ? atomic_load(&hd_contig) : event.signaledValue;
+        a->done = done_order_mode() == 1 ? atomic_load(&hd_contig) : done_order_mode() == 5 ? gpu_contig() : event.signaledValue;
     }
     return 0;
 }
