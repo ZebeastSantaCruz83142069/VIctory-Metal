@@ -3821,6 +3821,12 @@ static const char *AMBIENT_SOURCE =
     "#ifdef FALL_MS\n"
     "    if (a < b) { jumped = false; k = 1.0f - exp(-s.dt * 1000.0f / FALL_MS); }\n"
     "#endif\n"
+    // VICTORY_AMBIENT_RISE=<ms> (RISE_MS; off by default, 8 Dec): the same for rises, so turning toward a bright
+    // window and back does not pump the light around up at once and then let it sink for FALL_MS (the shade that
+    // came and went on camera turns even with VICTORY_AMBIENT_FALL).
+    "#ifdef RISE_MS\n"
+    "    if (a > b) { jumped = false; k = 1.0f - exp(-s.dt * 1000.0f / RISE_MS); }\n"
+    "#endif\n"
     "    float age = 0.001f;\n"
     "    if (was.w > 0.0f && !jumped) { age = was.w + s.dt; mean = mix(was.xyz, mean, k); }\n"
     "    cells[CELLS] = float4(mean, age);\n"
@@ -4106,6 +4112,15 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
                 if (!ambient_macros) ambient_macros = [NSMutableDictionary new];
                 ambient_macros[@"FALL_MS"] = [NSString stringWithFormat:@"%.3ff", v];
                 fprintf(stderr, "victory_metal: VICTORY_AMBIENT_FALL: the light around falls by %.0f ms, never at once\n", v);
+            }
+        }
+        const char *rise = getenv("VICTORY_AMBIENT_RISE");
+        if (rise && *rise) {
+            float v = strtof(rise, NULL);
+            if (v > 0.0f && v < 600000.0f) {
+                if (!ambient_macros) ambient_macros = [NSMutableDictionary new];
+                ambient_macros[@"RISE_MS"] = [NSString stringWithFormat:@"%.3ff", v];
+                fprintf(stderr, "victory_metal: VICTORY_AMBIENT_RISE: the light around rises by %.0f ms, never at once\n", v);
             }
         }
         // VICTORY_AMBIENT_FLOOR_SHAPE=<up>,<side>,<down>,<ao power> (off by default; values left out: 1.25, 1, 0.6, 2):
