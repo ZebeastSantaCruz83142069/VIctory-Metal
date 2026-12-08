@@ -448,6 +448,14 @@ kernel void fgd_warp(texture2d<float> prev [[texture(0)]],
                      uint2 pixel [[thread_position_in_grid]])
 {
     if (pixel.x >= out.get_width() || pixel.y >= out.get_height()) return;
+#ifdef FGD_SPLIT_B
+    // VICTORY_METAL_FRAMEGEN_SPLIT: this variant draws the right half over the main warp's frame, past a divider.
+    if (pixel.x < out.get_width() / 2) return;
+    if (pixel.x < out.get_width() / 2 + 2) {
+        out.write(half4(1, 0, 1, 1), pixel);
+        return;
+    }
+#endif
     float2 p = float2(pixel) + 0.5f, size = float2(out.get_width(), out.get_height());
     float t = a.t;
     float3 c = fgs_colour(curr.read(pixel).rgb);
@@ -612,7 +620,7 @@ static id<MTLComputePipelineState> fgs_pipeline(id<MTLDevice> d, id<MTLLibrary> 
     fgs_args _args;
     float _reach;
     // VICTORY_METAL_FRAMEGEN_DEPTH=1: the depth-ordered warp, this pair's TAA velocity and depth, and its grids.
-    id<MTLComputePipelineState> _dOrder, _dDilate, _dClear, _dSplat, _dSource, _dWarp;
+    id<MTLComputePipelineState> _dOrder, _dDilate, _dClear, _dSplat, _dSource, _dWarp, _dWarpB;
     id<MTLBuffer> _grid, _src, _order, _motion, _keys;
     BOOL _dilatePending;
     id<MTLTexture> _velocity, _depth;
@@ -689,6 +697,24 @@ static id<MTLComputePipelineState> fgs_pipeline(id<MTLDevice> d, id<MTLLibrary> 
             FG_LOG("synth: depth warp on (VICTORY_METAL_FRAMEGEN_DEPTH=%d%s)\n", depthMode,
                    depthMode == 2 ? ": motion and depth from the nearest of 3x3" :
                    depthMode == 3 ? ": colour taken off the edges of nearer surfaces" : "");
+            // VICTORY_METAL_FRAMEGEN_SPLIT=<depth>,<hole> (8 Dec, diagnostics, off by default): the right half of each
+            // generated frame comes from a second warp built as that DEPTH (1 or 3) and HOLE (0-3), past a magenta
+            // divider: the same pair, motion and splat, so two warps compare in one frame. The 3x3 dilation of
+            // DEPTH=2 happens before the warp and cannot be split.
+            const char *split = getenv("VICTORY_METAL_FRAMEGEN_SPLIT");
+            int sd = 0, sh = 0;
+            if (split && sscanf(split, "%d,%d", &sd, &sh) >= 1 && (sd == 1 || sd == 3) && sh >= 0 && sh <= 3 && depthMode != 2) {
+                NSString *bsrc = [@"#define FGD_SPLIT_B 1\n" stringByAppendingString:[fgs_source stringByAppendingString:fgd_source]];
+                if (sd == 3) bsrc = [@"#define FGD_EDGE 1\n" stringByAppendingString:bsrc];
+                if (sh & 1) bsrc = [@"#define FGD_HOLE_LAYER 1\n" stringByAppendingString:bsrc];
+                if (sh & 2) bsrc = [@"#define FGD_STILL_MV 1\n" stringByAppendingString:bsrc];
+                error = nil;
+                id<MTLLibrary> blib = [d newLibraryWithSource:bsrc options:nil error:&error];
+                _dWarpB = blib ? fgs_pipeline(d, blib, @"fgd_warp") : nil;
+                FG_LOG("synth: split (VICTORY_METAL_FRAMEGEN_SPLIT=%s): right half DEPTH=%d HOLE=%d, left half DEPTH=%d HOLE=%d%s%s\n",
+                       split, sd, sh, depthMode, holeMode, _dWarpB ? "" : "; unavailable: ",
+                       _dWarpB ? "" : (error.localizedDescription.UTF8String ?: "?"));
+            }
         }
     }
     return self;
@@ -776,6 +802,11 @@ static id<MTLComputePipelineState> fgs_pipeline(id<MTLDevice> d, id<MTLLibrary> 
     NSUInteger groupWidth = _dWarp.threadExecutionWidth;
     NSUInteger groupHeight = MIN((NSUInteger)8, _dWarp.maxTotalThreadsPerThreadgroup / groupWidth);
     [enc dispatchThreads:MTLSizeMake(_width, _height, 1) threadsPerThreadgroup:MTLSizeMake(groupWidth, groupHeight, 1)];
+    if (_dWarpB) {
+        NSUInteger bw = _dWarpB.threadExecutionWidth, bh = MIN((NSUInteger)8, _dWarpB.maxTotalThreadsPerThreadgroup / bw);
+        [enc setComputePipelineState:_dWarpB];
+        [enc dispatchThreads:MTLSizeMake(_width, _height, 1) threadsPerThreadgroup:MTLSizeMake(bw, bh, 1)];
+    }
     [enc endEncoding];
     return YES;
 }
