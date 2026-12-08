@@ -108,13 +108,29 @@ static int residency_dirty;
 // vbfgd-on3 (7-8 Dec). Under residency_lock.
 static NSMutableArray *free_after_commit;
 static _Atomic u64 free_after_commit_held;
+// VICTORY_METAL_FREE_AFTER_COMMIT=2 (8 Dec): as 1, and a released allocation leaves the residency set only once every
+// command buffer submitted before the release has completed (=3: and 64 more command buffers, a few frames, as a
+// quarantine against stale descriptors). Command buffers here hold unretained references, so removing an allocation
+// at the release took it out of residency while work already sent could still read it: the title's "render #7
+// 1024x576" page faults kept coming with =1 (vbfg30-flow 8 Dec), and after one macOS ignores every submission.
+static int free_after_commit_mode;
+static NSMutableArray *release_wait;       // waiting for the GPU, under residency_lock
+static u64 *release_wait_serial;           // the serial each one waits for, same order
+static NSUInteger release_wait_cap;
+static _Atomic u64 release_waited;
 static int free_after_commit_on(void)
 {
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("VICTORY_METAL_FREE_AFTER_COMMIT");
         on = e && strcmp(e, "0") != 0;
-        if (on) fprintf(stderr, "victory_metal: VICTORY_METAL_FREE_AFTER_COMMIT=1: allocations taken out of the residency set are freed after the commit that removes them\n");
+        if (on) {
+            int m = atoi(e);
+            free_after_commit_mode = m >= 2 && m <= 3 ? m : 1;
+            fprintf(stderr, "victory_metal: VICTORY_METAL_FREE_AFTER_COMMIT=%d: allocations taken out of the residency set are freed after the commit that removes them%s\n",
+                    free_after_commit_mode, free_after_commit_mode == 2 ? "; released ones leave it once the work submitted before the release is done" :
+                    free_after_commit_mode == 3 ? "; released ones leave it 64 command buffers after the work submitted before the release is done" : "");
+        }
     }
     return on;
 }
@@ -399,6 +415,47 @@ static u64 done_upto(void)
 {
     int m = done_order_mode;
     return m == 1 || m == 3 ? atomic_load(&hd_contig) : m == 5 ? gpu_contig() : event.signaledValue;
+}
+// release_handle, under residency_lock: YES if the allocation now waits for the GPU (FREE_AFTER_COMMIT=2 or 3).
+static BOOL release_wait_locked(id object)
+{
+    if (!object || !free_after_commit_on() || free_after_commit_mode < 2) return NO;
+    if (!release_wait) release_wait = [NSMutableArray new];
+    NSUInteger n = release_wait.count;
+    if (n == release_wait_cap) {
+        NSUInteger cap = release_wait_cap ? 2 * release_wait_cap : 256;
+        u64 *grown = realloc(release_wait_serial, cap * sizeof(u64));
+        if (!grown) return NO;
+        release_wait_serial = grown;
+        release_wait_cap = cap;
+    }
+    release_wait_serial[n] = atomic_load(&last_serial) + 1 + (free_after_commit_mode == 3 ? 64 : 0);
+    [release_wait addObject:object];
+    atomic_fetch_add(&release_waited, 1);
+    return YES;
+}
+// submit, under residency_lock before its commit: the waiting allocations whose work is done leave the residency set
+// (and are freed after that commit, as under =1).
+static void release_wait_reap_locked(void)
+{
+    NSUInteger n = release_wait.count;
+    if (!n) return;
+    u64 done = done_upto();
+    NSMutableIndexSet *gone = nil;
+    for (NSUInteger i = 0; i < n; i++) {
+        if (release_wait_serial[i] > done) continue;
+        id object = release_wait[i];
+        [residency removeAllocation:object];
+        hold_until_commit_locked(object);
+        if (!gone) gone = [NSMutableIndexSet new];
+        [gone addIndex:i];
+    }
+    if (!gone) return;
+    residency_dirty = 1;
+    NSUInteger k = 0;
+    for (NSUInteger i = 0; i < n; i++)
+        if (![gone containsIndex:i]) release_wait_serial[k++] = release_wait_serial[i];
+    [release_wait removeObjectsAtIndexes:gone];
 }
 static void done_order_report(void)
 {
@@ -740,11 +797,12 @@ static void say_memory(const char *when)
             mem_wrap / 1073741824.0, mem_buf / 1073741824.0, mem_tex / 1073741824.0, nt, gt, ut, nr, gr, ur, nb, gb, ub);
     os_unfair_lock_lock(&residency_lock);
     u64 resident = residency.allocatedSize, count = residency.allocationCount;
-    u64 waiting = free_after_commit.count;
+    u64 waiting = free_after_commit.count, gpu_waiting = release_wait.count;
     os_unfair_lock_unlock(&residency_lock);
     if (free_after_commit_on())
-        fprintf(stderr, "victory_metal: free after commit: %llu waiting for the next residency commit, %llu held in all\n",
-                waiting, (unsigned long long)atomic_load(&free_after_commit_held));
+        fprintf(stderr, "victory_metal: free after commit: %llu waiting for the next residency commit, %llu held in all; %llu waiting for the GPU, %llu in all\n",
+                waiting, (unsigned long long)atomic_load(&free_after_commit_held), gpu_waiting,
+                (unsigned long long)atomic_load(&release_waited));
     fprintf(stderr, "victory_metal: memory at %s: device %.1f GiB allocated of %.1f GiB working set; residency set %.1f GiB in %llu allocations\n",
             when, device.currentAllocatedSize / 1073741824.0, device.recommendedMaxWorkingSetSize / 1073741824.0,
             resident / 1073741824.0, count);
@@ -1941,9 +1999,11 @@ static NTSTATUS release_handle(void *p)
         int from_heap = [object conformsToProtocol:@protocol(MTLResource)] && [(id<MTLResource>)object heap] != nil;
         if (!from_heap && [object conformsToProtocol:@protocol(MTLAllocation)]) {
             os_unfair_lock_lock(&residency_lock);
-            [residency removeAllocation:object];
-            residency_dirty = 1;
-            hold_until_commit_locked(object);
+            if (!release_wait_locked(object)) {
+                [residency removeAllocation:object];
+                residency_dirty = 1;
+                hold_until_commit_locked(object);
+            }
             os_unfair_lock_unlock(&residency_lock);
         }
         if (!from_heap) {
@@ -6849,6 +6909,7 @@ static NTSTATUS submit(void *p)
         }
         if (reused_args) atomic_fetch_add(&render_args_reused, reused_args);
         os_unfair_lock_lock(&residency_lock);
+        release_wait_reap_locked();  // VICTORY_METAL_FREE_AFTER_COMMIT=2/3
         if (residency_dirty) {
             u64 rc0 = rs_on() ? now_ns() : 0;
             [residency commit];
