@@ -101,6 +101,36 @@ static u64 rf_pass_bar, rf_relaxed_rc, rf_rc_ended;
 static id<MTLResidencySet> residency;
 static os_unfair_lock residency_lock = OS_UNFAIR_LOCK_INIT;
 static int residency_dirty;
+// VICTORY_METAL_FREE_AFTER_COMMIT=1 (8 Dec, off by default): a standalone buffer or texture taken out of the residency
+// set stays alive until the commit that removes it. Freed at once, its range can go to the next allocation of its
+// size (the frame generation snapshots, made and freed every frame) before that commit, and the commit then unmaps the
+// new one: the "render 1024x576" page faults inside a 1024x576 snapshot of vbfg99, vbctaa-midpoints, vbqp-def and
+// vbfgd-on3 (7-8 Dec). Under residency_lock.
+static NSMutableArray *free_after_commit;
+static _Atomic u64 free_after_commit_held;
+static int free_after_commit_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("VICTORY_METAL_FREE_AFTER_COMMIT");
+        on = e && strcmp(e, "0") != 0;
+        if (on) fprintf(stderr, "victory_metal: VICTORY_METAL_FREE_AFTER_COMMIT=1: allocations taken out of the residency set are freed after the commit that removes them\n");
+    }
+    return on;
+}
+// After removeAllocation, under residency_lock.
+static void hold_until_commit_locked(id object)
+{
+    if (!object || !free_after_commit_on()) return;
+    if (!free_after_commit) free_after_commit = [NSMutableArray new];
+    [free_after_commit addObject:object];
+    atomic_fetch_add(&free_after_commit_held, 1);
+}
+// After [residency commit], under residency_lock.
+static void free_committed_locked(void)
+{
+    if (free_after_commit.count) [free_after_commit removeAllObjects];
+}
 // Metal IR (converted MTLLibrary + reflection) and MTLBinaryArchive disk cache.
 static NSString *ir_cache_dir;
 static NSString *archive_path;
@@ -710,7 +740,11 @@ static void say_memory(const char *when)
             mem_wrap / 1073741824.0, mem_buf / 1073741824.0, mem_tex / 1073741824.0, nt, gt, ut, nr, gr, ur, nb, gb, ub);
     os_unfair_lock_lock(&residency_lock);
     u64 resident = residency.allocatedSize, count = residency.allocationCount;
+    u64 waiting = free_after_commit.count;
     os_unfair_lock_unlock(&residency_lock);
+    if (free_after_commit_on())
+        fprintf(stderr, "victory_metal: free after commit: %llu waiting for the next residency commit, %llu held in all\n",
+                waiting, (unsigned long long)atomic_load(&free_after_commit_held));
     fprintf(stderr, "victory_metal: memory at %s: device %.1f GiB allocated of %.1f GiB working set; residency set %.1f GiB in %llu allocations\n",
             when, device.currentAllocatedSize / 1073741824.0, device.recommendedMaxWorkingSetSize / 1073741824.0,
             resident / 1073741824.0, count);
@@ -1029,6 +1063,7 @@ static void *res_worker(void *arg)
                 u64 rc0 = rs_on() ? now_ns() : 0;
                 [residency commit];
                 residency_dirty = 0;
+                free_committed_locked();
                 fm_note_rs_commit();
                 if (rc0) { atomic_fetch_add(&rs_ns[3], now_ns() - rc0); atomic_fetch_add(&rs_n[3], 1); }
             }
@@ -1908,6 +1943,7 @@ static NTSTATUS release_handle(void *p)
             os_unfair_lock_lock(&residency_lock);
             [residency removeAllocation:object];
             residency_dirty = 1;
+            hold_until_commit_locked(object);
             os_unfair_lock_unlock(&residency_lock);
         }
         if (!from_heap) {
@@ -4376,6 +4412,7 @@ static int cv_pool_get(u64 done_serial)
                         os_unfair_lock_lock(&residency_lock);
                         [residency removeAllocation:cv_pool[i]];
                         residency_dirty = 1;
+                        hold_until_commit_locked(cv_pool[i]);
                         os_unfair_lock_unlock(&residency_lock);
                         cv_pool[i] = bigger;
                         atomic_fetch_add(&cv_grown, 1);
@@ -6816,6 +6853,7 @@ static NTSTATUS submit(void *p)
             u64 rc0 = rs_on() ? now_ns() : 0;
             [residency commit];
             residency_dirty = 0;
+            free_committed_locked();
             fm_note_rs_commit();
             if (rc0) { atomic_fetch_add(&rs_ns[2], now_ns() - rc0); atomic_fetch_add(&rs_n[2], 1); }
         }
@@ -7023,6 +7061,7 @@ static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger
             os_unfair_lock_lock(&residency_lock);
             [residency removeAllocation:eh];
             residency_dirty = 1;
+            hold_until_commit_locked(eh);
             os_unfair_lock_unlock(&residency_lock);
             [pool removeObjectAtIndex:(NSUInteger)k];
         }
@@ -7160,6 +7199,7 @@ static void commit_texture_now(void)
     if (residency_dirty) {
         [residency commit];
         residency_dirty = 0;
+        free_committed_locked();
         fm_note_rs_commit();
     }
     if (mode == 2) [residency requestResidency];

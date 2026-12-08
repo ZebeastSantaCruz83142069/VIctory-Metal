@@ -369,7 +369,8 @@ kernel void fgd_source_of(texture2d<float, access::read> vel [[texture(0)]],
 inline float2 fgd_cell_motion(texture2d<float, access::read> vel, device const uint *src, uint cell, uint w,
                               constant fgd_args &a)
 {
-    uint s = src[cell];
+    // src is written for every cell whose key is set; the clamp keeps a stray index on the texture anyway.
+    uint s = min(src[cell], a.cells - 1u);
     return fgd_motion(vel, uint2(s % w, s / w), a);
 }
 
