@@ -52,14 +52,20 @@ fn plain_depth(format: u64) -> bool {
     matches!(format, 250 | 252)
 }
 
-/// `VICTORY_METAL_FRAMEGEN_DEPTH=1` (8 Dec, off by default): with fixed texel motion, also snapshot the TAA
-/// pass's depth SRV (register 130, Depth32Float_Stencil8, copied whole) so frame generation can put the nearest
-/// surface in front where the character and the background cross.
+/// `VICTORY_METAL_FRAMEGEN_DEPTH=1`, `2` or `3` (8 Dec, off by default): with fixed texel motion, also snapshot
+/// the TAA pass's depth SRV (register 130, Depth32Float_Stencil8, copied whole) so frame generation can put the
+/// nearest surface in front where the character and the background cross. The bridge's modes 2 (dilated) and 3
+/// (edge) need the same snapshot; until 8 Dec 09:00 only "1" took it, so 2 and 3 ran the flow warp.
 const TAA_DEPTH_REGISTER: u32 = 130;
 
 fn depth_wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_METAL_FRAMEGEN_DEPTH").as_deref() == Ok("1"))
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("VICTORY_METAL_FRAMEGEN_DEPTH").as_deref(),
+            Ok("1" | "2" | "3")
+        )
+    })
 }
 
 pub(crate) struct Binding {
