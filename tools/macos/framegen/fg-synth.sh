@@ -411,6 +411,31 @@ inline float2 fgd_motion_at(device const float2 *motion, float2 pos, constant fg
     return motion[v.y * uint(a.vsize.x) + v.x];
 }
 
+#ifdef FGD_EDGE
+// VICTORY_METAL_FRAMEGEN_DEPTH=3: where curr's colour is taken for a surface. The velocity is coarser than the plane,
+// so next to a nearer surface that moves otherwise curr's pixel can be partly that surface (its anti-aliased edge):
+// left there it is a thin outline of the moved object on every generated frame. Take the colour one texel further
+// away from it instead.
+inline float2 fgd_edge_source(device const float2 *motion, device const uint *keys, float2 from,
+                              constant fgd_args &a)
+{
+    uint w = uint(a.vsize.x);
+    int2 v = int2(fgd_texel(from, a)), limit = int2(a.vsize);
+    uint i = uint(v.y) * w + uint(v.x);
+    float self = float(keys[i]);
+    float2 own = motion[i], away = 0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            int2 q = v + int2(dx, dy);
+            if ((dx == 0 && dy == 0) || any(q < 0) || any(q >= limit)) continue;
+            uint j = uint(q.y) * w + uint(q.x);
+            if (float(keys[j]) > 1.1f * self && length(motion[j] - own) > 1.0f) away -= float2(dx, dy);
+        }
+    }
+    return all(away == 0) ? from : from + normalize(away) * (a.plane / a.vsize);
+}
+#endif
+
 kernel void fgd_warp(texture2d<float> prev [[texture(0)]],
                      texture2d<float> curr [[texture(1)]],
                      texture2d<half, access::write> out [[texture(5)]],
@@ -419,6 +444,7 @@ kernel void fgd_warp(texture2d<float> prev [[texture(0)]],
                      device const float *stats [[buffer(2)]],
                      device const uint *src [[buffer(3)]],
                      device const float2 *motion [[buffer(4)]],
+                     device const uint *keys [[buffer(5)]],
                      uint2 pixel [[thread_position_in_grid]])
 {
     if (pixel.x >= out.get_width() || pixel.y >= out.get_height()) return;
@@ -478,14 +504,18 @@ kernel void fgd_warp(texture2d<float> prev [[texture(0)]],
         float2 from = p + t * best;
         if (farKey != ~0u && fgs_inside(from, size)) result = fgs_warped_colour(prev, from, a.quality);
     } else {
-        float3 wc = fgs_warped_colour(curr, p - (1.0f - t) * best, a.quality);
+        float2 source = p - (1.0f - t) * best;
+#ifdef FGD_EDGE
+        source = fgd_edge_source(motion, keys, source, a);
+#endif
+        float3 wc = fgs_warped_colour(curr, source, a.quality);
         float2 from = p + t * best;
         float wp = 0;
         float3 pc = 0;
         if (fgs_inside(from, size)) {
             // Prev agrees only where the same surface was visible then; otherwise curr alone has it.
             pc = fgs_warped_colour(prev, from, a.quality);
-#ifdef FGD_DILATE
+#if defined(FGD_DILATE) || defined(FGD_EDGE)
             // Tighter: a partly agreeing prev pixel is mostly an anti-aliased edge of what has moved on.
             wp = (1.0f - t) * (1.0f - smoothstep(0.02f, 0.06f, fgs_difference(pc, wc)));
 #else
@@ -573,11 +603,12 @@ static id<MTLComputePipelineState> fgs_pipeline(id<MTLDevice> d, id<MTLLibrary> 
     _parts = [d newBufferWithLength:9 * 5 * sizeof(float) options:MTLResourceStorageModePrivate];
     _parts.label = @"framegen synthesis regional histograms";
     if (!_regions || _regions.maxTotalThreadsPerThreadgroup < 64 || !_decide || !_warp || !_parts) return nil;
-    int depthMode = fg_env_int("VICTORY_METAL_FRAMEGEN_DEPTH", 0, 0, 2);
+    int depthMode = fg_env_int("VICTORY_METAL_FRAMEGEN_DEPTH", 0, 0, 3);
     if (depthMode) {
         error = nil;
         NSString *dsrc = [fgs_source stringByAppendingString:fgd_source];
         if (depthMode == 2) dsrc = [@"#define FGD_DILATE 1\n" stringByAppendingString:dsrc];
+        if (depthMode == 3) dsrc = [@"#define FGD_EDGE 1\n" stringByAppendingString:dsrc];
         id<MTLLibrary> dlib = [d newLibraryWithSource:dsrc options:nil error:&error];
         if (!dlib) FG_LOG("synth: depth warp compilation: %s\n", error.localizedDescription.UTF8String ?: "?");
         _dOrder = dlib ? fgs_pipeline(d, dlib, @"fgd_order") : nil;
@@ -594,7 +625,8 @@ static id<MTLComputePipelineState> fgs_pipeline(id<MTLDevice> d, id<MTLLibrary> 
         } else {
             memset(_order.contents, 0, 4 * sizeof(uint32_t));
             FG_LOG("synth: depth warp on (VICTORY_METAL_FRAMEGEN_DEPTH=%d%s)\n", depthMode,
-                   depthMode == 2 ? ": motion and depth from the nearest of 3x3" : "");
+                   depthMode == 2 ? ": motion and depth from the nearest of 3x3" :
+                   depthMode == 3 ? ": colour taken off the edges of nearer surfaces" : "");
         }
     }
     return self;
