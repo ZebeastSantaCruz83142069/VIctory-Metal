@@ -457,10 +457,12 @@ kernel void fgd_warp(texture2d<float> prev [[texture(0)]],
         out.write(half4(half3(result), 1), pixel);
         return;
     }
+#ifndef FGD_STILL_MV
     if (fgs_still(prev, curr, p, fgs_difference(old, c))) {
         out.write(half4(half3(c), 1), pixel);
         return;
     }
+#endif
     uint w = uint(a.vsize.x);
     int2 g = int2(fgd_texel(p, a)), limit = int2(a.vsize);
     // The nearest of curr's surfaces that are here at time t. A neighbouring cell's surface counts only where curr
@@ -483,9 +485,58 @@ kernel void fgd_warp(texture2d<float> prev [[texture(0)]],
         }
     }
     bool hole = bestKey == 0;
+#ifdef FGD_STILL_MV
+    // VICTORY_METAL_FRAMEGEN_HOLE=2 or 3: the still shortcut only where the surface found here does not move. A pixel
+    // whose colour happens to match in prev and curr (a blown-out window, a black corner) is not still when the
+    // title's velocity moves the surface over it: taking curr's pixel there left specks of the wrong surface beside
+    // moving edges.
+    if (!hole && length(best) < 0.5f && fgs_still(prev, curr, p, fgs_difference(old, c))) {
+        out.write(half4(half3(c), 1), pixel);
+        return;
+    }
+#endif
     if (hole) {
-        // Nothing curr shows is here at time t, so curr hides it: it is behind, and prev has it. Its motion is the
-        // farthest surface met first along eight directions.
+        // Nothing curr shows is here at time t, so curr hides it: it is behind, and prev has it.
+#ifdef FGD_HOLE_LAYER
+        // VICTORY_METAL_FRAMEGEN_HOLE=1 or 3: it moves like the surface right behind the one that uncovered it, not
+        // like the farthest surface in sight. Under a turning, orbiting camera a window's view moves less than the
+        // wall beside it, and taking its motion shifted whole strips of wall beside the character. Of the first hits
+        // along eight directions the nearest is the occluder; the nearest of those clearly behind it is the layer it
+        // uncovers, and the motion is the mean over the hits on that layer, nearer hits counting more.
+        uint hitKey[8];
+        float2 hitMotion[8];
+        float hitWeight[8];
+        uint hits = 0, nearKey = 0;
+        for (uint d = 0; d < 8; d++) {
+            float2 dir = float2(cos(float(d) * M_PI_F / 4), sin(float(d) * M_PI_F / 4));
+            for (float r = 1; r <= 64; r *= 2) {
+                int2 q = g + int2(round(dir * r));
+                if (any(q < 0) || any(q >= limit)) break;
+                uint cell = uint(q.y) * w + uint(q.x), key = grid[cell];
+                if (!key) continue;
+                hitKey[hits] = key;
+                hitMotion[hits] = fgd_cell_motion(motion, src, cell, a);
+                hitWeight[hits] = 1.0f / r;
+                hits++;
+                nearKey = max(nearKey, key);
+                break;
+            }
+        }
+        uint layer = 0;
+        for (uint i = 0; i < hits; i++)
+            if (float(hitKey[i]) < 0.97f * float(nearKey) && hitKey[i] > layer) layer = hitKey[i];
+        if (!layer) layer = nearKey;
+        float2 sum = 0;
+        float weight = 0;
+        for (uint i = 0; i < hits; i++) {
+            if (abs(float(hitKey[i]) - float(layer)) > 0.03f * float(layer)) continue;
+            sum += hitWeight[i] * hitMotion[i];
+            weight += hitWeight[i];
+        }
+        uint farKey = weight > 0.0f ? layer : ~0u;
+        if (weight > 0.0f) best = sum / weight;
+#else
+        // Its motion is the farthest surface met first along eight directions.
         uint farKey = ~0u;
         for (uint d = 0; d < 8; d++) {
             float2 dir = float2(cos(float(d) * M_PI_F / 4), sin(float(d) * M_PI_F / 4));
@@ -501,6 +552,7 @@ kernel void fgd_warp(texture2d<float> prev [[texture(0)]],
                 break;
             }
         }
+#endif
         float2 from = p + t * best;
         if (farKey != ~0u && fgs_inside(from, size)) result = fgs_warped_colour(prev, from, a.quality);
     } else {
@@ -609,6 +661,16 @@ static id<MTLComputePipelineState> fgs_pipeline(id<MTLDevice> d, id<MTLLibrary> 
         NSString *dsrc = [fgs_source stringByAppendingString:fgd_source];
         if (depthMode == 2) dsrc = [@"#define FGD_DILATE 1\n" stringByAppendingString:dsrc];
         if (depthMode == 3) dsrc = [@"#define FGD_EDGE 1\n" stringByAppendingString:dsrc];
+        // VICTORY_METAL_FRAMEGEN_HOLE (8 Dec, off by default): 1 fills uncovered background with the motion of the
+        // layer right behind its occluder (not the farthest surface met); 2 takes the still shortcut only where the
+        // surface found has no motion; 3 both.
+        int holeMode = fg_env_int("VICTORY_METAL_FRAMEGEN_HOLE", 0, 0, 3);
+        if (holeMode & 1) dsrc = [@"#define FGD_HOLE_LAYER 1\n" stringByAppendingString:dsrc];
+        if (holeMode & 2) dsrc = [@"#define FGD_STILL_MV 1\n" stringByAppendingString:dsrc];
+        if (holeMode)
+            FG_LOG("synth: depth warp holes (VICTORY_METAL_FRAMEGEN_HOLE=%d):%s%s\n", holeMode,
+                   holeMode & 1 ? " the layer behind the occluder moves them" : "",
+                   holeMode & 2 ? "; still only where the surface does not move" : "");
         id<MTLLibrary> dlib = [d newLibraryWithSource:dsrc options:nil error:&error];
         if (!dlib) FG_LOG("synth: depth warp compilation: %s\n", error.localizedDescription.UTF8String ?: "?");
         _dOrder = dlib ? fgs_pipeline(d, dlib, @"fgd_order") : nil;
