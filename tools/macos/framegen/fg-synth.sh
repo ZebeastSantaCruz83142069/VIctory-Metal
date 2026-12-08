@@ -300,6 +300,40 @@ inline uint fgd_key(depth2d<float, access::read> dep, uint2 v, constant fgd_args
     return uint(near * 16777215.0f) + 1u;
 }
 
+// Each curr texel's motion and depth key, read once per pair. VICTORY_METAL_FRAMEGEN_DEPTH=2 (FGD_DILATE) takes them from
+// the nearest surface in the texel's 3x3 neighbourhood: the velocity is coarser than the plane, so the anti-aliased
+// edge of a moving object sits partly in texels the velocity calls background, and without this that edge stays where
+// curr has it, a thin outline of the object left behind on every generated frame.
+kernel void fgd_dilate(texture2d<float, access::read> vel [[texture(0)]],
+                       depth2d<float, access::read> dep [[texture(1)]],
+                       device const uint *order [[buffer(2)]],
+                       device float2 *motion [[buffer(4)]],
+                       device uint *keys [[buffer(5)]],
+                       constant fgd_args &a [[buffer(0)]],
+                       uint2 v [[thread_position_in_grid]])
+{
+    uint w = uint(a.vsize.x), h = uint(a.vsize.y);
+    if (v.x >= w || v.y >= h) return;
+    uint bestKey = fgd_key(dep, v, a, order[0]);
+    uint2 best = v;
+#ifdef FGD_DILATE
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            int2 q = int2(v) + int2(dx, dy);
+            if ((dx == 0 && dy == 0) || q.x < 0 || q.y < 0 || q.x >= int(w) || q.y >= int(h)) continue;
+            uint key = fgd_key(dep, uint2(q), a, order[0]);
+            if (key > bestKey) {
+                bestKey = key;
+                best = uint2(q);
+            }
+        }
+    }
+#endif
+    uint i = v.y * w + v.x;
+    motion[i] = fgd_motion(vel, best, a);
+    keys[i] = bestKey;
+}
+
 // One group of 256: which way the title's depth runs. Most of a scene is far, so under reversed Z (near = 1) most
 // samples are below 0.5 and under conventional Z above it. Cleared samples (exactly 0 or 1) do not vote.
 kernel void fgd_order(depth2d<float, access::read> dep [[texture(1)]],
@@ -330,58 +364,61 @@ kernel void fgd_clear(device uint *grid [[buffer(1)]],
     if (i < a.cells) grid[i] = 0;
 }
 
-// The grid cell where curr's texel v is at time t (curr -> prev is k * velocity), or -1 off the image.
-inline int fgd_landing(texture2d<float, access::read> vel, uint2 v, constant fgd_args &a)
+// The grid cell where curr's texel v is at time t (curr -> prev is its motion), or -1 off the image.
+inline int fgd_landing(device const float2 *motion, uint2 v, constant fgd_args &a)
 {
     float2 x = (float2(v) + 0.5f) * a.plane / a.vsize;
-    float2 y = x + (1.0f - a.t) * fgd_motion(vel, v, a);
+    float2 y = x + (1.0f - a.t) * motion[v.y * uint(a.vsize.x) + v.x];
     float2 g = floor(y * a.vsize / a.plane);
     if (any(g < 0) || any(g >= a.vsize)) return -1;
     return int(g.y) * int(a.vsize.x) + int(g.x);
 }
 
-kernel void fgd_splat(texture2d<float, access::read> vel [[texture(0)]],
-                      depth2d<float, access::read> dep [[texture(1)]],
-                      device atomic_uint *grid [[buffer(1)]],
-                      device const uint *order [[buffer(2)]],
+kernel void fgd_splat(device atomic_uint *grid [[buffer(1)]],
+                      device const float2 *motion [[buffer(4)]],
+                      device const uint *keys [[buffer(5)]],
                       constant fgd_args &a [[buffer(0)]],
                       uint2 v [[thread_position_in_grid]])
 {
     if (v.x >= uint(a.vsize.x) || v.y >= uint(a.vsize.y)) return;
-    int cell = fgd_landing(vel, v, a);
-    if (cell >= 0) atomic_fetch_max_explicit(&grid[cell], fgd_key(dep, v, a, order[0]), memory_order_relaxed);
+    int cell = fgd_landing(motion, v, a);
+    if (cell >= 0) atomic_fetch_max_explicit(&grid[cell], keys[v.y * uint(a.vsize.x) + v.x], memory_order_relaxed);
 }
 
 // Each cell's winner records which curr texel it is (on a tie any of them: they are at one depth).
-kernel void fgd_source_of(texture2d<float, access::read> vel [[texture(0)]],
-                          depth2d<float, access::read> dep [[texture(1)]],
-                          device const uint *grid [[buffer(1)]],
-                          device const uint *order [[buffer(2)]],
+kernel void fgd_source_of(device const uint *grid [[buffer(1)]],
                           device uint *src [[buffer(3)]],
+                          device const float2 *motion [[buffer(4)]],
+                          device const uint *keys [[buffer(5)]],
                           constant fgd_args &a [[buffer(0)]],
                           uint2 v [[thread_position_in_grid]])
 {
     if (v.x >= uint(a.vsize.x) || v.y >= uint(a.vsize.y)) return;
-    int cell = fgd_landing(vel, v, a);
-    if (cell >= 0 && grid[cell] == fgd_key(dep, v, a, order[0])) src[cell] = v.y * uint(a.vsize.x) + v.x;
+    uint i = v.y * uint(a.vsize.x) + v.x;
+    int cell = fgd_landing(motion, v, a);
+    if (cell >= 0 && grid[cell] == keys[i]) src[cell] = i;
 }
 
-inline float2 fgd_cell_motion(texture2d<float, access::read> vel, device const uint *src, uint cell, uint w,
-                              constant fgd_args &a)
+inline float2 fgd_cell_motion(device const float2 *motion, device const uint *src, uint cell, constant fgd_args &a)
 {
-    // src is written for every cell whose key is set; the clamp keeps a stray index on the texture anyway.
-    uint s = min(src[cell], a.cells - 1u);
-    return fgd_motion(vel, uint2(s % w, s / w), a);
+    // src is written for every cell whose key is set; the clamp keeps a stray index in the buffer anyway.
+    return motion[min(src[cell], a.cells - 1u)];
+}
+
+inline float2 fgd_motion_at(device const float2 *motion, float2 pos, constant fgd_args &a)
+{
+    uint2 v = fgd_texel(pos, a);
+    return motion[v.y * uint(a.vsize.x) + v.x];
 }
 
 kernel void fgd_warp(texture2d<float> prev [[texture(0)]],
                      texture2d<float> curr [[texture(1)]],
-                     texture2d<float, access::read> vel [[texture(2)]],
                      texture2d<half, access::write> out [[texture(5)]],
                      constant fgd_args &a [[buffer(0)]],
                      device const uint *grid [[buffer(1)]],
                      device const float *stats [[buffer(2)]],
                      device const uint *src [[buffer(3)]],
+                     device const float2 *motion [[buffer(4)]],
                      uint2 pixel [[thread_position_in_grid]])
 {
     if (pixel.x >= out.get_width() || pixel.y >= out.get_height()) return;
@@ -411,10 +448,10 @@ kernel void fgd_warp(texture2d<float> prev [[texture(0)]],
             if (any(q < 0) || any(q >= limit)) continue;
             uint cell = uint(q.y) * w + uint(q.x), key = grid[cell];
             if (key <= bestKey) continue;
-            float2 b = fgd_cell_motion(vel, src, cell, w, a);
+            float2 b = fgd_cell_motion(motion, src, cell, a);
             float2 from = p - (1.0f - t) * b;
             if (!fgs_inside(from, size)) continue;
-            if (length(fgd_motion(vel, fgd_texel(from, a), a) - b) > 1.0f + 0.05f * length(b)) continue;
+            if (length(fgd_motion_at(motion, from, a) - b) > 1.0f + 0.05f * length(b)) continue;
             bestKey = key;
             best = b;
         }
@@ -433,7 +470,7 @@ kernel void fgd_warp(texture2d<float> prev [[texture(0)]],
                 if (!key) continue;
                 if (key < farKey) {
                     farKey = key;
-                    best = fgd_cell_motion(vel, src, cell, w, a);
+                    best = fgd_cell_motion(motion, src, cell, a);
                 }
                 break;
             }
@@ -448,7 +485,12 @@ kernel void fgd_warp(texture2d<float> prev [[texture(0)]],
         if (fgs_inside(from, size)) {
             // Prev agrees only where the same surface was visible then; otherwise curr alone has it.
             pc = fgs_warped_colour(prev, from, a.quality);
+#ifdef FGD_DILATE
+            // Tighter: a partly agreeing prev pixel is mostly an anti-aliased edge of what has moved on.
+            wp = (1.0f - t) * (1.0f - smoothstep(0.02f, 0.06f, fgs_difference(pc, wc)));
+#else
             wp = (1.0f - t) * (1.0f - smoothstep(0.04f, 0.14f, fgs_difference(pc, wc)));
+#endif
         }
         result = (wp * pc + t * wc) / (wp + t);
     }
@@ -488,8 +530,9 @@ static id<MTLComputePipelineState> fgs_pipeline(id<MTLDevice> d, id<MTLLibrary> 
     fgs_args _args;
     float _reach;
     // VICTORY_METAL_FRAMEGEN_DEPTH=1: the depth-ordered warp, this pair's TAA velocity and depth, and its grids.
-    id<MTLComputePipelineState> _dOrder, _dClear, _dSplat, _dSource, _dWarp;
-    id<MTLBuffer> _grid, _src, _order;
+    id<MTLComputePipelineState> _dOrder, _dDilate, _dClear, _dSplat, _dSource, _dWarp;
+    id<MTLBuffer> _grid, _src, _order, _motion, _keys;
+    BOOL _dilatePending;
     id<MTLTexture> _velocity, _depth;
     NSUInteger _gridW, _gridH;
     BOOL _orderPending;
@@ -530,24 +573,28 @@ static id<MTLComputePipelineState> fgs_pipeline(id<MTLDevice> d, id<MTLLibrary> 
     _parts = [d newBufferWithLength:9 * 5 * sizeof(float) options:MTLResourceStorageModePrivate];
     _parts.label = @"framegen synthesis regional histograms";
     if (!_regions || _regions.maxTotalThreadsPerThreadgroup < 64 || !_decide || !_warp || !_parts) return nil;
-    if (fg_env_int("VICTORY_METAL_FRAMEGEN_DEPTH", 0, 0, 1)) {
+    int depthMode = fg_env_int("VICTORY_METAL_FRAMEGEN_DEPTH", 0, 0, 2);
+    if (depthMode) {
         error = nil;
-        id<MTLLibrary> dlib = [d newLibraryWithSource:[fgs_source stringByAppendingString:fgd_source] options:nil
-                                                error:&error];
+        NSString *dsrc = [fgs_source stringByAppendingString:fgd_source];
+        if (depthMode == 2) dsrc = [@"#define FGD_DILATE 1\n" stringByAppendingString:dsrc];
+        id<MTLLibrary> dlib = [d newLibraryWithSource:dsrc options:nil error:&error];
         if (!dlib) FG_LOG("synth: depth warp compilation: %s\n", error.localizedDescription.UTF8String ?: "?");
         _dOrder = dlib ? fgs_pipeline(d, dlib, @"fgd_order") : nil;
+        _dDilate = dlib ? fgs_pipeline(d, dlib, @"fgd_dilate") : nil;
         _dClear = dlib ? fgs_pipeline(d, dlib, @"fgd_clear") : nil;
         _dSplat = dlib ? fgs_pipeline(d, dlib, @"fgd_splat") : nil;
         _dSource = dlib ? fgs_pipeline(d, dlib, @"fgd_source_of") : nil;
         _dWarp = dlib ? fgs_pipeline(d, dlib, @"fgd_warp") : nil;
         _order = [d newBufferWithLength:4 * sizeof(uint32_t) options:MTLResourceStorageModeShared];
-        if (!_dOrder || _dOrder.maxTotalThreadsPerThreadgroup < 256 || !_dClear || !_dSplat || !_dSource || !_dWarp
-            || !_order) {
+        if (!_dOrder || _dOrder.maxTotalThreadsPerThreadgroup < 256 || !_dDilate || !_dClear || !_dSplat || !_dSource
+            || !_dWarp || !_order) {
             _dWarp = nil;
             FG_LOG("synth: depth warp unavailable; every pair keeps the flow warp\n");
         } else {
             memset(_order.contents, 0, 4 * sizeof(uint32_t));
-            FG_LOG("synth: depth warp on (VICTORY_METAL_FRAMEGEN_DEPTH=1)\n");
+            FG_LOG("synth: depth warp on (VICTORY_METAL_FRAMEGEN_DEPTH=%d%s)\n", depthMode,
+                   depthMode == 2 ? ": motion and depth from the nearest of 3x3" : "");
         }
     }
     return self;
@@ -562,14 +609,19 @@ static id<MTLComputePipelineState> fgs_pipeline(id<MTLDevice> d, id<MTLLibrary> 
     MTLPixelFormat f = depth.pixelFormat;
     if (f != MTLPixelFormatDepth32Float_Stencil8 && f != MTLPixelFormatDepth32Float && f != MTLPixelFormatDepth16Unorm)
         return NO;
-    if (velocity.width != _gridW || velocity.height != _gridH || !_grid || !_src) {
+    if (velocity.width != _gridW || velocity.height != _gridH || !_grid || !_src || !_motion || !_keys) {
         NSUInteger cells = velocity.width * velocity.height;
         _grid = [_device newBufferWithLength:cells * sizeof(uint32_t) options:MTLResourceStorageModePrivate];
         _src = [_device newBufferWithLength:cells * sizeof(uint32_t) options:MTLResourceStorageModePrivate];
+        _motion = [_device newBufferWithLength:cells * 2 * sizeof(float) options:MTLResourceStorageModePrivate];
+        _keys = [_device newBufferWithLength:cells * sizeof(uint32_t) options:MTLResourceStorageModePrivate];
         _grid.label = @"framegen depth splat";
         _src.label = @"framegen depth splat source";
-        _gridW = _grid && _src ? velocity.width : 0;
-        _gridH = _grid && _src ? velocity.height : 0;
+        _motion.label = @"framegen depth warp motion";
+        _keys.label = @"framegen depth warp keys";
+        BOOL made = _grid && _src && _motion && _keys;
+        _gridW = made ? velocity.width : 0;
+        _gridH = made ? velocity.height : 0;
         if (!_gridW) return NO;
         FG_LOG("synth: depth warp grid %lux%lu for a %lux%lu plane, depth %lux%lu format %lu\n",
                (unsigned long)_gridW, (unsigned long)_gridH, (unsigned long)_width, (unsigned long)_height,
@@ -583,6 +635,7 @@ static id<MTLComputePipelineState> fgs_pipeline(id<MTLDevice> d, id<MTLLibrary> 
     _velocity = velocity;
     _depth = depth;
     _orderPending = YES;
+    _dilatePending = YES;
     return YES;
 }
 
@@ -600,23 +653,30 @@ static id<MTLComputePipelineState> fgs_pipeline(id<MTLDevice> d, id<MTLLibrary> 
     [enc setTexture:_depth atIndex:1];
     [enc setBuffer:_grid offset:0 atIndex:1];
     [enc setBuffer:_order offset:0 atIndex:2];
+    [enc setBuffer:_src offset:0 atIndex:3];
+    [enc setBuffer:_motion offset:0 atIndex:4];
+    [enc setBuffer:_keys offset:0 atIndex:5];
     if (_orderPending) {
         [enc setComputePipelineState:_dOrder];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         _orderPending = NO;
     }
     MTLSize grid = MTLSizeMake(_gridW, _gridH, 1), group = MTLSizeMake(16, 16, 1);
+    // Once a pair: every t of it splats the same motion and keys.
+    if (_dilatePending) {
+        [enc setComputePipelineState:_dDilate];
+        [enc dispatchThreads:grid threadsPerThreadgroup:group];
+        _dilatePending = NO;
+    }
     [enc setComputePipelineState:_dClear];
     [enc dispatchThreads:MTLSizeMake(_gridW * _gridH, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     [enc setComputePipelineState:_dSplat];
     [enc dispatchThreads:grid threadsPerThreadgroup:group];
     [enc setComputePipelineState:_dSource];
-    [enc setBuffer:_src offset:0 atIndex:3];
     [enc dispatchThreads:grid threadsPerThreadgroup:group];
     [enc setComputePipelineState:_dWarp];
     [enc setTexture:_prev atIndex:0];
     [enc setTexture:_curr atIndex:1];
-    [enc setTexture:_velocity atIndex:2];
     [enc setTexture:out atIndex:5];
     [enc setBuffer:_stats offset:0 atIndex:2];
     NSUInteger groupWidth = _dWarp.threadExecutionWidth;

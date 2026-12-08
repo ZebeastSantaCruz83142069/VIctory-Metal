@@ -370,12 +370,40 @@ static void fg_drop_pending_locked(void)
     pthread_cond_signal(&fg_wake);
 }
 
+// VICTORY_METAL_FRAMEGEN_RECOVER=1 (8 Dec, off by default): an error macOS gives every submission of the process for a
+// while after a fault elsewhere (code 4, "Ignored (for causing prior/excessive GPU errors)", e.g. after the title's own
+// "render 1024x576" page faults) pauses frame generation for 2 s and then starts it again on a new context, instead of
+// turning it off for the run. Any other error, or a ninth pause, still turns it off.
+static _Atomic u64 fg_paused_until;
+static _Atomic unsigned fg_pauses;
+static _Atomic BOOL fg_recover_context;
+static BOOL fg_recover_on(void)
+{
+    static int on = -1;
+    if (on < 0) on = fg_env_int("VICTORY_METAL_FRAMEGEN_RECOVER", 0, 0, 1);
+    return on == 1;
+}
+
 static void fg_account_gpu(id<MTLCommandBuffer> cb)
 {
     if (cb.GPUEndTime > cb.GPUStartTime && cb.GPUStartTime > 0)
         atomic_fetch_add(&fg_gpu_ns, (u64)(1e9 * (cb.GPUEndTime - cb.GPUStartTime)));
     if (cb.status == MTLCommandBufferStatusError) {
         if (error_word) atomic_fetch_add(error_word, 1);
+        // 4: MTLCommandBufferErrorAccessRevoked, refused for the process's earlier errors, not for this work.
+        if (cb.error.code == 4 && fg_recover_on() && !atomic_load(&fg_killed) && atomic_load(&fg_pauses) < 8) {
+            u64 now = now_ns();
+            if (atomic_exchange(&fg_paused_until, now + 2000000000ull) < now) {
+                unsigned n = atomic_fetch_add(&fg_pauses, 1) + 1;
+                atomic_store(&fg_recover_context, YES);
+                pthread_mutex_lock(&fg_lock);
+                fg_drop_pending_locked();
+                pthread_mutex_unlock(&fg_lock);
+                FG_LOG("paused for 2 s after a GPU error in %s that came from the process's earlier errors (%s); pause %u of 8\n",
+                       cb.label.UTF8String ?: "FG", cb.error.localizedDescription.UTF8String ?: "unknown", n);
+            }
+            return;
+        }
         if (!atomic_exchange(&fg_killed, YES)) {
             pthread_mutex_lock(&fg_lock);
             fg_drop_pending_locked();
@@ -830,10 +858,13 @@ static int fg_present(struct present_args *a, double arrival)
     const FGSettings *s = fg_settings();
     u64 start = now_ns();
     fg_report(arrival);
-    if (atomic_load(&fg_killed) || !fg_start()) return 0;
+    if (atomic_load(&fg_killed) || now_ns() < atomic_load(&fg_paused_until) || !fg_start()) return 0;
     id<MTLTexture> plane = OBJ(a->texture), overlay = OBJ(a->overlay);
     fg_context *c = fg_current; // only the PE's serialized present call changes this pointer
-    if (!c || c->w != plane.width || c->h != plane.height) {
+    // VICTORY_METAL_FRAMEGEN_RECOVER: after a pause, a new context (the old one is marked faulted, its history stale).
+    BOOL renew = atomic_exchange(&fg_recover_context, NO);
+    if (renew) FG_LOG("resuming after the pause on a new context\n");
+    if (!c || renew || c->w != plane.width || c->h != plane.height) {
         fg_cancel();
         c = [fg_context new];
         c->w = plane.width; c->h = plane.height;
