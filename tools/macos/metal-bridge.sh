@@ -777,6 +777,21 @@ static u64 hand_out(id object) { return (u64)(uintptr_t)(__bridge_retained void 
 // Bytes held outside the heap pools, by kind: wrapped title memory, standalone
 // buffers and standalone textures. Printed by say_memory.
 static _Atomic long long mem_wrap, mem_buf, mem_tex;
+
+// VICTORY_METAL_TEXTURE_IDS (8 Dec, set or not: off by default): the texture resource ids handed out to the title are
+// Metal's descriptor-table indices (consecutive, freed ones reused lowest first, 24 bytes a descriptor). Set to any
+// value, the periodic memory line reports the highest id handed out; a number n > 0 also reserves ids at start
+// (id_reserve, below init).
+static int id_track = -1;
+static _Atomic u64 id_high, id_made, id_reserved;
+static inline void note_texture_id(u64 v)
+{
+    if (id_track < 0) id_track = getenv("VICTORY_METAL_TEXTURE_IDS") != NULL;
+    if (!id_track) return;
+    atomic_fetch_add_explicit(&id_made, 1, memory_order_relaxed);
+    u64 cur = atomic_load_explicit(&id_high, memory_order_relaxed);
+    while (v > cur && !atomic_compare_exchange_weak_explicit(&id_high, &cur, v, memory_order_relaxed, memory_order_relaxed)) {}
+}
 static NSMutableArray<id<MTLHeap>> *tex_heaps, *rt_heaps, *buf_heaps;
 static double pool_used;
 static double pool_gib(NSMutableArray<id<MTLHeap>> *pool, int *n)
@@ -806,6 +821,10 @@ static void say_memory(const char *when)
     fprintf(stderr, "victory_metal: memory at %s: device %.1f GiB allocated of %.1f GiB working set; residency set %.1f GiB in %llu allocations\n",
             when, device.currentAllocatedSize / 1073741824.0, device.recommendedMaxWorkingSetSize / 1073741824.0,
             resident / 1073741824.0, count);
+    if (id_track > 0)
+        fprintf(stderr, "victory_metal: texture ids: highest handed out %llu (%#llx), %llu textures and views made; reserved up to %llu\n",
+                (unsigned long long)atomic_load(&id_high), (unsigned long long)atomic_load(&id_high),
+                (unsigned long long)atomic_load(&id_made), (unsigned long long)atomic_load(&id_reserved));
 }
 
 // VICTORY_METAL_FAULT_MAP=1 (diagnostics, off by default): macOS writes a report for every GPU fault,
@@ -1166,6 +1185,43 @@ static void make_resident(id<MTLAllocation> allocation)
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
 struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char name[64]; char err[128]; };
+// VICTORY_METAL_TEXTURE_IDS=<n> (8 Dec, off by default): grow Metal's texture descriptor table to n ids once, at start,
+// with no GPU work in flight. The opening-burst GPU address faults (gpuEvent requestor 0x?4 "IAP", sideband 0x65, level
+// 0, fragment phase; an address 1.52-1.54 MiB into a ~3.6 MiB hole no allocation of ours holds; two of them close
+// together get every later submission ignored: the frozen picture) are texture-descriptor reads past the table's mapped
+// end. Harness tools/tablab.m: sampling an id a few thousand past the highest handed out faults with exactly that
+// signature, an id one past it does not, and the descriptors are 24 bytes apart; at 24 bytes the game's faulting reads
+// are ids of about 66,200-66,900, just past 65,536, as the burst of streamed textures takes the live count over it.
+// Making n tiny textures and keeping only the last one (the table cannot shrink below a live id; the title's textures
+// then reuse the freed ids, lowest first) moves that growth to here. About 8 us a texture.
+static id<MTLTexture> id_reserve_top;
+static void id_reserve(void)
+{
+    const char *e = getenv("VICTORY_METAL_TEXTURE_IDS");
+    long n = e ? strtol(e, NULL, 10) : 0;
+    if (n <= 0) return;
+    if (n > 1000000) n = 1000000;
+    u64 t0 = now_ns();
+    @autoreleasepool {
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:1 height:1 mipmapped:NO];
+        d.storageMode = MTLStorageModePrivate;
+        d.usage = MTLTextureUsageShaderRead;
+        NSMutableArray *made = [NSMutableArray arrayWithCapacity:(NSUInteger)n];
+        for (long i = 0; i < n; i++) {
+            id<MTLTexture> t = [device newTextureWithDescriptor:d];
+            if (!t) break;
+            [made addObject:t];
+        }
+        NSUInteger count = made.count;
+        id_reserve_top = made.lastObject;
+        u64 top = id_reserve_top ? id_reserve_top.gpuResourceID._impl : 0;
+        atomic_store(&id_reserved, top);
+        [made removeAllObjects];
+        fprintf(stderr, "victory_metal: texture ids reserved (VICTORY_METAL_TEXTURE_IDS=%ld): %lu made and freed in %.0f ms, the last kept (id %llu)\n",
+                n, (unsigned long)count, (now_ns() - t0) / 1e6, (unsigned long long)top);
+    }
+}
+
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -1211,6 +1267,7 @@ static NTSTATUS init(void *p)
                 [queue addResidencySet:residency];
             }
             init_cache();
+            id_reserve();
         }
         if (!device || !queue || !event || !fence || !residency) {
             SAY(a->err, "no Metal device, queue, event or residency set");
@@ -7300,6 +7357,7 @@ static NTSTATUS make_texture(void *p)
         fm_note_made(t, fm_t0);
         if (!pooled) { make_resident(t); commit_texture_now(); atomic_fetch_add(&mem_tex, (long long)t.allocatedSize); }
         a->resource_id = t.gpuResourceID._impl;
+        note_texture_id(a->resource_id);
         a->handle = hand_out(t);
         a->ok = 1;
     }
@@ -7380,6 +7438,7 @@ static NTSTATUS make_view(void *p)
                                                     swizzle:s];
         if (!v) return 0;
         a->resource_id = v.gpuResourceID._impl;
+        note_texture_id(a->resource_id);
         a->handle = hand_out(v);
         a->ok = 1;
     }
@@ -7404,6 +7463,7 @@ static NTSTATUS make_buffer_view(void *p)
         id<MTLTexture> t = [b newTextureWithDescriptor:d offset:a->offset bytesPerRow:a->width * a->bytes_per_texel];
         if (!t) return 0;
         a->resource_id = t.gpuResourceID._impl;
+        note_texture_id(a->resource_id);
         a->handle = hand_out(t);
         a->ok = 1;
     }
