@@ -1750,11 +1750,11 @@ static void ambient_report_present(void)
     u64 t = now_ns();
     if (!at) at = t;
     if (t - at >= 5000000000ull) {
-        // With VICTORY_AMBIENT_SKYVIS the sky term's dome (wide clamp) and the clamped dome the outdoors test
-        // divides the light around by (FLOOR_AT + 1; zeros without it).
-        const float *d = c + (2 * 2304 + 2) * 4;
-        fprintf(stderr, "victory_metal: ambient (5 s, %llu frames): light around %.4f..%.4f (now %.4f), floor %.4f, sky dome %.4f (clamped %.4f)\n",
-                (unsigned long long)n, lo, hi, m, floor_l, 0.2126f * d[0] + 0.7152f * d[1] + 0.0722f * d[2], d[3]);
+        // With VICTORY_AMBIENT_SKYVIS the sky term's dome (wide clamp) and the clamped dome (FLOOR_AT + 1), and the
+        // share of the picture that is sky, slow and now (FLOOR_AT + 2; zeros without it).
+        const float *d = c + (2 * 2304 + 2) * 4, *sk = c + (2 * 2304 + 3) * 4;
+        fprintf(stderr, "victory_metal: ambient (5 s, %llu frames): light around %.4f..%.4f (now %.4f), floor %.4f, sky dome %.4f (clamped %.4f), sky share %.3f (now %.3f)\n",
+                (unsigned long long)n, lo, hi, m, floor_l, 0.2126f * d[0] + 0.7152f * d[1] + 0.0722f * d[2], d[3], sk[0], sk[1]);
         at = t; n = 0; lo = 1e30f; hi = 0.0f;
     }
 }
@@ -4018,6 +4018,15 @@ static const char *AMBIENT_SOURCE =
     "#ifdef SKY_VIS\n"
     "    dome_wide /= 64.0f;\n"
     "    cells[FLOOR_AT + 1u] = float4(dome_wide, dome_narrow);\n"
+    "    {\n"
+    "        uint far_cells = 0u;\n"
+    "        for (uint i = 0; i < CELLS; i++) far_cells += cells[CELLS + 1u + i].z >= 900.0f ? 1u : 0u;\n"
+    "        float share = float(far_cells) / float(CELLS);\n"
+    "        float4 had = cells[FLOOR_AT + 2u];\n"
+    "        float ms = share > had.x ? 1000.0f : 4000.0f;\n"
+    "        float ks = had.w > 0.0f ? 1.0f - exp(-s.dt * 1000.0f / ms) : 1.0f;\n"
+    "        cells[FLOOR_AT + 2u] = float4(mix(had.x, share, ks), share, 0.0f, 1.0f);\n"
+    "    }\n"
     "#endif\n"
     "}\n"
     "kernel void ambient_place(device float4 *cells [[buffer(0)]], constant AmbientSet &s [[buffer(2)]],\n"
@@ -4117,12 +4126,14 @@ static const char *AMBIENT_SOURCE =
     // SKY_GAIN, times how much of the sky the texel sees (a horizon search up the screen in 4 jittered directions,
     // 8 steps each out to SKY_REACH of the picture's height; only what stands in front of the surface's own plane
     // blocks it, so a wall sees half of it and its own face does not shut it), times its facing (1 up, 0.5 a wall,
-    // 0 down), times the crease shade, times how outdoors the picture is (the light around over the dome's mean,
-    // from SKY_LO to SKY_HI: a room's light around is a small part of the sky's, so rooms keep what they had).
+    // 0 down), times the crease shade, times how outdoors the picture is: the share of the picture that is sky or
+    // lies farther than 900 (the cells placed at the depth's far end, kept by ambient_mean at FLOOR_AT + 2, rising
+    // by 1 s and falling by 4 s), from SKY_LO to SKY_HI. Not the light around over the dome: that took the term's
+    // own light back in (the beach house's room held 3.6 with the term, 0.14 without), so it stayed on indoors.
     "#ifdef SKY_VIS\n"
     "        {\n"
     "            float4 dome = cells[FLOOR_AT + 1u];\n"
-    "            float outdoors = saturate((luma(around.xyz) / max(dome.w, 1e-4f) - SKY_LO) / max(SKY_HI - SKY_LO, 1e-4f));\n"
+    "            float outdoors = saturate((cells[FLOOR_AT + 2u].x - SKY_LO) / max(SKY_HI - SKY_LO, 1e-4f));\n"
     "            float facing = saturate(0.5f + 0.5f * n.y);\n"
     "            if (dome.w > 1e-4f && outdoors > 0.0f && facing > 0.0f) {\n"
     "                float reach = size.y * SKY_REACH;\n"
@@ -4273,7 +4284,7 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
     static id<MTLComputePipelineState> made[7];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        ambient_cells = [device newBufferWithLength:(2 * 2304 + 3) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        ambient_cells = [device newBufferWithLength:(2 * 2304 + 4) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         ambient_points = [device newBufferWithLength:160 * 90 * 48 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         if (ambient_cells) memset(ambient_cells.contents, 0, ambient_cells.length);
         if (ambient_points) memset(ambient_points.contents, 0, ambient_points.length);
@@ -4357,16 +4368,14 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
             fprintf(stderr, "victory_metal: VICTORY_AMBIENT_FLOOR_SHAPE: floor x %.2f facing up, %.2f a wall, %.2f facing down, creases open^%.2f\n",
                     fs[0], fs[1], fs[2], fs[3]);
         }
-        // VICTORY_AMBIENT_SKYVIS=<gain>[,<lo>,<hi>,<reach>] (off by default; values left out: 0.5, 0.12, 0.4, 0.5;
+        // VICTORY_AMBIENT_SKYVIS=<gain>[,<lo>,<hi>,<reach>] (off by default; values left out: 0.5, 0.03, 0.12, 0.5;
         // 8 Dec): adds the sky's own light to what the estimate gives (SKY_VIS in ambient_raise): the dome's mean
-        // times <gain>, by how much sky the texel sees, its facing and how outdoors the picture is (the light around
-        // over the dome's mean, from <lo> to <hi>); <reach>: how far up the screen the horizon search goes, as a part
-        // of the picture's height. For outdoor shade by day, black without the title's rays. The bounds: the beach
-        // house's rooms hold the light around at 0.2..0.9 under a dome of 8 (0.03..0.11 of it), outdoors by day it
-        // is 4..8 (0.5..1), dipping to 1..1.5 on shaded streets.
+        // times <gain>, by how much sky the texel sees, its facing and how outdoors the picture is (the share of the
+        // picture that is sky or farther than 900, from <lo> to <hi>); <reach>: how far up the screen the horizon
+        // search goes, as a part of the picture's height. For outdoor shade by day, black without the title's rays.
         const char *sky_vis = getenv("VICTORY_AMBIENT_SKYVIS");
         if (sky_vis && *sky_vis && strcmp(sky_vis, "0") && strcmp(sky_vis, "off")) {
-            float sv[4] = {0.5f, 0.12f, 0.4f, 0.5f};
+            float sv[4] = {0.5f, 0.03f, 0.12f, 0.5f};
             const char *at = sky_vis;
             for (int i = 0; i < 4 && at; i++) {
                 char *end = NULL;
@@ -4383,7 +4392,7 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
             ambient_macros[@"SKY_LO"] = [NSString stringWithFormat:@"%.6ff", sv[1]];
             ambient_macros[@"SKY_HI"] = [NSString stringWithFormat:@"%.6ff", sv[2]];
             ambient_macros[@"SKY_REACH"] = [NSString stringWithFormat:@"%.6ff", sv[3]];
-            fprintf(stderr, "victory_metal: VICTORY_AMBIENT_SKYVIS: sky light added, %.2f of the dome's mean, outdoors from %.2f to %.2f of it in the light around, horizon search %.2f of the height\n",
+            fprintf(stderr, "victory_metal: VICTORY_AMBIENT_SKYVIS: sky light added, %.2f of the dome's mean, outdoors from %.2f to %.2f of the picture sky, horizon search %.2f of the height\n",
                     sv[0], sv[1], sv[2], sv[3]);
         }
         MTLCompileOptions *ambient_options = nil;
