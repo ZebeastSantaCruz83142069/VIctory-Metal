@@ -34,6 +34,7 @@ cat <<'OBJC'
     FGSynth *synth;
     FGMetalFX *fx;
     FGQuality *qa;
+    FGGameMotion *mv;
     CGSize drawableExtent;
     id<MTLComputePipelineState> copy;
     FGPace pace;
@@ -409,6 +410,10 @@ static void fg_prepare(fg_context *c)
         fg_warn(fg_warn_init, e.localizedDescription ?: @"could not initialize frame generation; using ordinary present");
         atomic_store(&c->fault, 1);
         return;
+    }
+    if (fgm_mode() != FGMOff) {
+        c->mv = [[FGGameMotion alloc] initWithDevice:device width:c->w height:c->h];
+        if (!c->mv) fg_warn(fg_warn_init, @"could not set up the title's motion vectors");
     }
     if (fg_env_int("VICTORY_METAL_FRAMEGEN_QA", 0, 0, 1))
         c->qa = [[FGQuality alloc] initWithDevice:device width:c->w height:c->h settings:s];
@@ -887,9 +892,12 @@ static int fg_present(struct present_args *a, double arrival)
         return 1;
     }
 
+    id<MTLTexture> velocity = OBJ(a->velocity);
+    BOOL fixedMotion = fgm_mode() == FGMTaaTexels;
+    BOOL missingMotion = fixedMotion && (!c->mv || velocity.pixelFormat != MTLPixelFormatRG16Float);
     if (reset) fg_reset(c);
-    BOOL debugPair = s->debug == 3 && c->previous && !reset;
-    if (reset || debugPair) {
+    BOOL debugPair = s->debug == 3 && c->previous && !reset && !missingMotion;
+    if (reset || debugPair || missingMotion) {
         n = 1; when[0] = 0.; ts[0] = debugPair ? 0.5f : 1.f;
     }
     if (overlay && (slot->overlay.width != overlay.width || slot->overlay.height != overlay.height))
@@ -945,7 +953,10 @@ static int fg_present(struct present_args *a, double arrival)
     BOOL ok = YES;
     if (outputs) {
         id<MTLTexture> prev = c->previous->history, curr = slot->history;
-        ok = [c->flow encodeTo:cb prev:prev curr:curr] &&
+        atomic_store(&fg_mv_fields, 0);
+        if (c->mv) fg_use_snapshot(cb, velocity);
+        ok = ([c->mv encodeTo:cb prev:prev curr:curr velocity:velocity flow:c->flow] ||
+              (!fixedMotion && [c->flow encodeTo:cb prev:prev curr:curr])) &&
              [c->synth encodePairTo:cb prev:prev curr:curr flow:c->flow];
         if (ok) stats = c->synth.stats;
         BOOL fxReady = NO;

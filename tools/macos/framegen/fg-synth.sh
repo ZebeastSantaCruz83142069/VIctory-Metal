@@ -291,6 +291,7 @@ static id<MTLComputePipelineState> fgs_pipeline(id<MTLDevice> d, id<MTLLibrary> 
     id<MTLTexture> _prev, _curr, _forward, _backward, _confidence;
     NSUInteger _width, _height;
     fgs_args _args;
+    float _reach;
 }
 
 - (nullable instancetype)initWithDevice:(id<MTLDevice>)d width:(NSUInteger)w height:(NSUInteger)h
@@ -313,6 +314,7 @@ static id<MTLComputePipelineState> fgs_pipeline(id<MTLDevice> d, id<MTLLibrary> 
         levels++;
     }
     _args.reach = 0.95f * s->search * (1u << levels);
+    _reach = _args.reach;
 
     NSError *error = nil;
     id<MTLLibrary> lib = [d newLibraryWithSource:fgs_source options:nil error:&error];
@@ -368,6 +370,7 @@ static id<MTLComputePipelineState> fgs_pipeline(id<MTLDevice> d, id<MTLLibrary> 
     _backward = flow.backward;
     _confidence = flow.confidence;
     _args.scale = (float)flow.flowScale;
+    _args.reach = atomic_load(&fg_mv_fields) ? 1e9f : _reach;
     _args.has_confidence = _confidence != nil;
     enc.label = @"framegen region statistics";
     [enc setComputePipelineState:_regions];

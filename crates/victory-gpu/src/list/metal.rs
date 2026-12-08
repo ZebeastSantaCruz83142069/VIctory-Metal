@@ -2635,7 +2635,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         r.arg_fixes = arg_fixes;
         if crate::metal::gamemv::enabled()
             && let Some((shader, _)) = p.stages.first()
-            && shader.hash == "57618bcd8cc9101e"
+            && crate::metal::gamemv::tapped(&shader.hash)
             && let Some(translated) = shader.translated()
         {
             use victory_shader::native::ResourceType;

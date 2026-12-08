@@ -172,6 +172,8 @@ static void fg_mv_probe(struct present_args *a)
     // The diagnostic join supersedes the prior untracked encoder's fence
     // history. The actual present still owns ab_present and all frame stats.
     rf_unjoined_n = 0; rf_last_kind = -1; rf_present_since = 1; rf_last_split = 0;
+    if (vl.name) fg_use_snapshot(cb, velocity);
+    if (dl.name) fg_use_snapshot(cb, depth);
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
         if (done.status == MTLCommandBufferStatusError) {
             fg_account_gpu(done);

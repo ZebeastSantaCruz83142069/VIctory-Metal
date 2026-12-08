@@ -10,8 +10,46 @@ use crate::descriptor::View;
 use crate::object::This;
 
 pub(crate) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_METAL_FRAMEGEN_GAMEMV").as_deref() == Ok("diag"))
+    mode() != Mode::Off
+}
+
+/// `VICTORY_METAL_FRAMEGEN_GAMEMV`: `diag` taps `CS_CombineVelocityTextures` (its UAV is a 192x108 tile
+/// velocity, 7 Dec); `taa` taps `CS_TAA2_Resolve` and takes its per-pixel velocity input (the largest
+/// two-channel float SRV) and a plain depth SRV, for frame generation's motion (`VICTORY_METAL_FRAMEGEN_MV`).
+/// Fixed texel motion takes the identified TAA input at register 133.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Mode {
+    Off,
+    Combine,
+    Taa,
+}
+
+pub(crate) fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_METAL_FRAMEGEN_GAMEMV").as_deref() {
+        Ok("diag") => Mode::Combine,
+        Ok("taa") => Mode::Taa,
+        _ => Mode::Off,
+    })
+}
+
+/// Whether a dispatch of the compute shader `hash` is the one the mode taps.
+pub(crate) fn tapped(hash: &str) -> bool {
+    match mode() {
+        Mode::Off => false,
+        Mode::Combine => hash == "57618bcd8cc9101e",
+        Mode::Taa => matches!(hash, "22f4971293b8fdcc" | "df11dcd012cd7382"),
+    }
+}
+
+/// Metal's two-channel float or snorm formats (RG16Snorm 62, RG16Float 65, RG32Float 105): a velocity target.
+fn two_channel(format: u64) -> bool {
+    matches!(format, 62 | 65 | 105)
+}
+
+/// Depth formats a blit copies as they are (Depth16Unorm 250, Depth32Float 252); no combined depth-stencil.
+fn plain_depth(format: u64) -> bool {
+    matches!(format, 250 | 252)
 }
 
 pub(crate) struct Binding {
@@ -135,13 +173,22 @@ fn snapshot(source: Source, s: &mut Stream) -> Option<Copy> {
 
 fn capture(tap: &Tap, stream: &mut Stream) -> Arc<Pair> {
     static SEEN: AtomicU64 = AtomicU64::new(0);
+    static TEXEL_MOTION: OnceLock<bool> = OnceLock::new();
     let n = SEEN.fetch_add(1, Ordering::Relaxed);
     let report = n < 4 || n % 300 == 0;
+    let taa = mode() == Mode::Taa;
+    let fixed = taa
+        && *TEXEL_MOTION.get_or_init(|| {
+            std::env::var("VICTORY_METAL_FRAMEGEN_MV").as_deref() == Ok("texels")
+        });
     let mut velocities = Vec::<Source>::new();
     let mut depths = Vec::<Source>::new();
     let mut unresolved_uav = false;
     let mut unresolved_srv = false;
     for b in &tap.bindings {
+        if fixed && (b.uav || b.register != 133) {
+            continue;
+        }
         let Some(v) = binding(tap, b, report) else {
             unresolved_uav |= b.uav;
             unresolved_srv |= !b.uav;
@@ -157,7 +204,23 @@ fn capture(tap: &Tap, stream: &mut Stream) -> Arc<Pair> {
             continue;
         };
         let Some(v) = v else { continue };
-        let set = if b.uav {
+        let set = if fixed {
+            if v.format != format::mtl::RG16_FLOAT {
+                unresolved_srv = true;
+                continue;
+            }
+            &mut velocities
+        } else if taa {
+            if b.uav {
+                continue;
+            } else if two_channel(v.format) {
+                &mut velocities
+            } else if plain_depth(v.format) {
+                &mut depths
+            } else {
+                continue;
+            }
+        } else if b.uav {
             &mut velocities
         } else if format::has_depth(v.format) {
             &mut depths
@@ -178,7 +241,17 @@ fn capture(tap: &Tap, stream: &mut Stream) -> Arc<Pair> {
         );
     }
     let mut pair = Pair::default();
-    if velocities.len() == 1 && !unresolved_uav {
+    if taa && !fixed {
+        // The TAA pass reads several inputs: the per-pixel velocity is the largest two-channel float one.
+        velocities.sort_by_key(|v| std::cmp::Reverse(u64::from(v.width) * u64::from(v.height)));
+        velocities.truncate(1);
+        depths.sort_by_key(|v| std::cmp::Reverse(u64::from(v.width) * u64::from(v.height)));
+        depths.truncate(1);
+        unresolved_uav = false;
+        unresolved_srv = false;
+    }
+    let velocity_resolved = if fixed { !unresolved_srv } else { !unresolved_uav };
+    if velocities.len() == 1 && velocity_resolved {
         pair.velocity = velocities.pop().and_then(|v| snapshot(v, stream));
     }
     if depths.len() == 1 && !unresolved_srv {

@@ -1622,7 +1622,7 @@ static NTSTATUS present(void *p)
     struct present_args *a = p;
     @autoreleasepool {
         if (!layer) return 0;
-        if (a->velocity || a->depth) fg_mv_probe(a);
+        if ((a->velocity || a->depth) && fgm_mode() != FGMTaaTexels) fg_mv_probe(a);
         if (fg_active) {
             if (a->texture) {
                 if (fg_present(a, entry)) { a->cpu_ns = now_ns() - active_start; return 0; }
@@ -1839,11 +1839,66 @@ static void prune_empty_tex_heaps(void);
 static void keep_heaps(NSUInteger out[3]);
 struct release_args { u64 handle; };
 static void conc_drop(u64 handle);
+static NTSTATUS release_handle(void *p);
+
+// Present's retained command buffers hold the Metal object but do not delay
+// release_handle's explicit removal from the queue's residency set.
+@interface FGSnapshotUse : NSObject {
+@public
+    unsigned pending;
+    u64 deferred;
+}
+@end
+@implementation FGSnapshotUse
+@end
+
+static char fg_snapshot_key;
+static _Atomic BOOL fg_snapshot_started;
+static os_unfair_lock fg_snapshot_lock = OS_UNFAIR_LOCK_INIT;
+
+static void fg_use_snapshot(id<MTLCommandBuffer> cb, id<MTLTexture> texture)
+{
+    if (!texture) return;
+    os_unfair_lock_lock(&fg_snapshot_lock);
+    FGSnapshotUse *use = objc_getAssociatedObject(texture, &fg_snapshot_key);
+    if (!use) {
+        use = [FGSnapshotUse new];
+        objc_setAssociatedObject(texture, &fg_snapshot_key, use, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        atomic_store(&fg_snapshot_started, YES);
+    }
+    use->pending++;
+    os_unfair_lock_unlock(&fg_snapshot_lock);
+
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        struct release_args release = {0};
+        os_unfair_lock_lock(&fg_snapshot_lock);
+        if (--use->pending == 0) {
+            release.handle = use->deferred;
+            use->deferred = 0;
+        }
+        os_unfair_lock_unlock(&fg_snapshot_lock);
+        if (release.handle) release_handle(&release);
+    }];
+}
+
+static BOOL fg_defer_snapshot_release(u64 handle)
+{
+    if (!atomic_load(&fg_snapshot_started)) return NO;
+    FGSnapshotUse *use = objc_getAssociatedObject(OBJ(handle), &fg_snapshot_key);
+    if (!use) return NO;
+    os_unfair_lock_lock(&fg_snapshot_lock);
+    BOOL defer = use->pending != 0;
+    if (defer) use->deferred = handle;
+    os_unfair_lock_unlock(&fg_snapshot_lock);
+    return defer;
+}
+
 static NTSTATUS release_handle(void *p)
 {
     struct release_args *a = p;
-    conc_drop(a->handle);
     @autoreleasepool {
+        if (fg_defer_snapshot_release(a->handle)) return 0;
+        conc_drop(a->handle);
         id object = (__bridge_transfer id)(void *)(uintptr_t)a->handle;
         fm_note_release(object);
         // Heap-backed resources stay resident via their owning MTLHeap and are

@@ -18,8 +18,8 @@ For each real frame, at the bridge's `present()` of the title's frame:
    `FLOW_SCALE=4` gives 320x180). It works coarse to fine over a pyramid, searching `SEARCH` pixels at the coarsest
    level. The output is a forward field (prev to curr), a backward field (curr to prev), both in full-resolution
    pixels, and a confidence field that is low where a match failed (occlusion, disocclusion, flat areas). Each
-   frame's pyramid is kept for the next pair. Motion is estimated from colour alone: the title's own depth and
-   motion vectors are not used.
+   frame's pyramid is kept for the next pair. The optional TAA motion path uses the title's per-pixel velocity
+   to build the same fields.
 3. **Scene cuts** (FGSynth, on the GPU). For each pair, the mean luma change between `prev` and `curr` is computed.
    A cut requires both mean change above `CUT` (0.15) and a change in the regional luminance histograms. The GPU decides this with no CPU wait and writes the result to a small
    stats buffer that is read after the command buffer completes. On a cut, each generated frame is a copy of the
@@ -47,6 +47,7 @@ and depth and 1280x720 colour. On an idle GPU it took 2.0-2.3 ms per interpolate
 | Declarations | `tools/macos/framegen/fg-api.sh` | `FGSettings` (the switches), the parts' interfaces, the `victory_metal: framegen:` log prefix |
 | FGPace | `fg-pace.sh` | show times (plain C, no Metal) |
 | FGFlow | `fg-flow.sh` | flow fields and confidence |
+| FGGameMotion | `fg-mv.sh` | Flow fields from the title's motion vectors |
 | FGSynth | `fg-synth.sh` | scene-cut test and generated frames |
 | FGQuality | `fg-qa.sh` | Compares held-out real frames with predictions, saves the highest-error samples for private review |
 | FGMetalFX | `fg-metalfx.sh` | MetalFX frame interpolation, when the device supports it |
@@ -80,7 +81,12 @@ overrides the file, so `VICTORY_METAL_FRAMEGEN=0` turns it off for one start.
 
 The MetalFX midpoint accepts `VICTORY_METAL_FRAMEGEN_MFX_DEPTH=flat|motion` (default `flat`) and `VICTORY_METAL_FRAMEGEN_MFX_KEEP=0|1|2` (default `1`). The depth mode derives approximate foreground depth from relative motion. Keep mode 1 restores matching static pixels near the interpolator’s result, mode 2 always restores them, and mode 0 uses the interpolator’s result.
 
-### Game motion diagnostic (ABI 15)
+### Game motion (ABI 15)
+
+`VICTORY_METAL_FRAMEGEN_GAMEMV=taa VICTORY_METAL_FRAMEGEN_MV=texels` uses the known TAA2 resolve shaders'
+RG16Float velocity input. The vectors point from the current frame to the previous frame in velocity-texture pixels.
+The bridge uses them from the first valid pair and shows a genuine frame when the input is missing or ambiguous.
+Use a matched executable and bridge. `VICTORY_METAL_FRAMEGEN_MV=1` retains automatic calibration and its block-matching fallback.
 
 `VICTORY_METAL_FRAMEGEN_GAMEMV=diag` enables texture snapshots following the title’s combine-velocity dispatch. The PE records the bound descriptor heap and resolves the submitted texture view. A missing or ambiguous input produces a zero handle. The native bridge reads a 3×3 grid on three successive frame IDs every 120 frames and records the Metal format, dimensions, decoded values and raw bits. The callback reads its private buffer after GPU completion. These values have no assigned motion convention until a still view and a known pan establish their units, sign and jitter. This diagnostic needs a matching PE executable and bridge.
 

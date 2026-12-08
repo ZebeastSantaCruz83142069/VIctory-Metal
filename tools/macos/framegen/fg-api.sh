@@ -14,6 +14,7 @@ cat <<'OBJC'
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #include <math.h>
+#include <os/lock.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -40,6 +41,10 @@ typedef struct {
     int debug;        // VICTORY_METAL_FRAMEGEN_DEBUG: 0 (default); 1 stats line every 5 s; 2 show the flow as
                       // colour in generated frames; 3 show generated frames only (real ones replaced by t = 0.5)
 } FGSettings;
+
+// 1 while FGGameMotion (fg-mv.sh) writes this pair's fields from the title's motion vectors: FGSynth then drops
+// its search-reach fallback (block matching cannot reach far; the title's vectors can).
+static _Atomic int fg_mv_fields;
 
 static int fg_env_int(const char *name, int fallback, int lo, int hi)
 {
