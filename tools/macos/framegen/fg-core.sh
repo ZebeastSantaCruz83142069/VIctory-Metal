@@ -959,6 +959,9 @@ static int fg_present(struct present_args *a, double arrival)
               (!fixedMotion && [c->flow encodeTo:cb prev:prev curr:curr])) &&
              [c->synth encodePairTo:cb prev:prev curr:curr flow:c->flow];
         if (ok) stats = c->synth.stats;
+        // VICTORY_METAL_FRAMEGEN_DEPTH=1: the depth-ordered warp needs curr's velocity and depth in this buffer.
+        if (ok && fixedMotion && a->depth && [c->synth setVelocity:velocity depth:OBJ(a->depth)])
+            fg_use_snapshot(cb, OBJ(a->depth));
         BOOL fxReady = NO;
         for (int i = 0; i < n && ok; i++) {
             if (ts[i] == 1.f) continue;

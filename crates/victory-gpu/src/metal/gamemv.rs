@@ -52,6 +52,16 @@ fn plain_depth(format: u64) -> bool {
     matches!(format, 250 | 252)
 }
 
+/// `VICTORY_METAL_FRAMEGEN_DEPTH=1` (8 Dec, off by default): with fixed texel motion, also snapshot the TAA
+/// pass's depth SRV (register 130, Depth32Float_Stencil8, copied whole) so frame generation can put the nearest
+/// surface in front where the character and the background cross.
+const TAA_DEPTH_REGISTER: u32 = 130;
+
+fn depth_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_METAL_FRAMEGEN_DEPTH").as_deref() == Ok("1"))
+}
+
 pub(crate) struct Binding {
     pub(crate) uav: bool,
     pub(crate) table: bool,
@@ -185,13 +195,21 @@ fn capture(tap: &Tap, stream: &mut Stream) -> Arc<Pair> {
     let mut depths = Vec::<Source>::new();
     let mut unresolved_uav = false;
     let mut unresolved_srv = false;
+    // A missing or odd depth binding must never cost the velocity snapshot.
+    let mut unresolved_depth = false;
+    let fixed_depth = fixed && depth_wanted();
     for b in &tap.bindings {
-        if fixed && (b.uav || b.register != 133) {
+        let depth_register = fixed_depth && !b.uav && b.register == TAA_DEPTH_REGISTER;
+        if fixed && (b.uav || (b.register != 133 && !depth_register)) {
             continue;
         }
         let Some(v) = binding(tap, b, report) else {
-            unresolved_uav |= b.uav;
-            unresolved_srv |= !b.uav;
+            if depth_register {
+                unresolved_depth = true;
+            } else {
+                unresolved_uav |= b.uav;
+                unresolved_srv |= !b.uav;
+            }
             if report {
                 tracing::info!(
                     uav = b.uav,
@@ -204,7 +222,13 @@ fn capture(tap: &Tap, stream: &mut Stream) -> Arc<Pair> {
             continue;
         };
         let Some(v) = v else { continue };
-        let set = if fixed {
+        let set = if depth_register {
+            if !format::has_depth(v.format) {
+                unresolved_depth = true;
+                continue;
+            }
+            &mut depths
+        } else if fixed {
             if v.format != format::mtl::RG16_FLOAT {
                 unresolved_srv = true;
                 continue;
@@ -254,7 +278,8 @@ fn capture(tap: &Tap, stream: &mut Stream) -> Arc<Pair> {
     if velocities.len() == 1 && velocity_resolved {
         pair.velocity = velocities.pop().and_then(|v| snapshot(v, stream));
     }
-    if depths.len() == 1 && !unresolved_srv {
+    let depth_resolved = if fixed { !unresolved_depth } else { !unresolved_srv };
+    if depths.len() == 1 && depth_resolved {
         pair.depth = depths.pop().and_then(|v| snapshot(v, stream));
     }
     if report {

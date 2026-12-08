@@ -154,6 +154,11 @@ static void fgp_presented(FGPace *p, double arrival, double target, double prese
                 prev:(id<MTLTexture>)prev
                 curr:(id<MTLTexture>)curr
                 flow:(FGFlow *)flow;
+// After encodePairTo, VICTORY_METAL_FRAMEGEN_DEPTH=1 only (8 Dec): curr's TAA velocity (RG16Float, texels, curr ->
+// prev) and depth. Frames at 0 < t < 1 then splat curr's surfaces to time t and keep the nearest one per pixel
+// (depth test), filling what curr hides from prev, instead of blending two inverted flows at an occlusion.
+// NO when the switch is off or a texture is unusable: that pair keeps the flow warp.
+- (BOOL)setVelocity:(nullable id<MTLTexture>)velocity depth:(nullable id<MTLTexture>)depth;
 // The frame at time t (0 = prev, 1 = curr; t > 1 extrapolates past curr, up
 // to 2) into `output` (w x h, MTLPixelFormatRGBA16Float, usage ShaderWrite
 // and ShaderRead). On a scene cut it copies the nearer real frame (curr when
