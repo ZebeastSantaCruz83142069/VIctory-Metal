@@ -473,7 +473,7 @@ static os_unfair_lock gap_lock = OS_UNFAIR_LOCK_INIT;
 static double gap_last_end;
 static _Atomic u64 gap_busy_ns, gap_idle_ns, gap_big_ns, gap_big_n, gap_cbs;
 // Barriers the title asked for inside compute encoders: sent / left out (VICTORY_METAL_SERIAL_NO_BARRIER), and dispatches.
-static _Atomic u64 bar_sent, bar_skipped, disp_n;
+static _Atomic u64 bar_sent, bar_skipped, disp_n, rbar_sent;  // rbar_sent: title barriers sent inside a render pass
 static _Atomic u64 render_args_reused;
 // Render passes that follow one another with nothing between: all / same targets / same targets and no clear (one pass would do).
 static _Atomic u64 bp_pairs, bp_same, bp_merge, bp_bar, bp_passes;
@@ -1750,8 +1750,11 @@ static void ambient_report_present(void)
     u64 t = now_ns();
     if (!at) at = t;
     if (t - at >= 5000000000ull) {
-        fprintf(stderr, "victory_metal: ambient (5 s, %llu frames): light around %.4f..%.4f (now %.4f), floor %.4f\n",
-                (unsigned long long)n, lo, hi, m, floor_l);
+        // With VICTORY_AMBIENT_SKYVIS the sky term's dome (wide clamp) and the clamped dome the outdoors test
+        // divides the light around by (FLOOR_AT + 1; zeros without it).
+        const float *d = c + (2 * 2304 + 2) * 4;
+        fprintf(stderr, "victory_metal: ambient (5 s, %llu frames): light around %.4f..%.4f (now %.4f), floor %.4f, sky dome %.4f (clamped %.4f)\n",
+                (unsigned long long)n, lo, hi, m, floor_l, 0.2126f * d[0] + 0.7152f * d[1] + 0.0722f * d[2], d[3]);
         at = t; n = 0; lo = 1e30f; hi = 0.0f;
     }
 }
@@ -3984,6 +3987,13 @@ static const char *AMBIENT_SOURCE =
     "    if (was.w > 0.0f && !jumped) { age = was.w + s.dt; mean = mix(was.xyz, mean, k); }\n"
     "    cells[CELLS] = float4(mean, age);\n"
     "    float3 least_light = float3(s.floor_r, s.floor_g, s.floor_b);\n"
+    // VICTORY_AMBIENT_SKYVIS (SKY_VIS): the sky dome's mean again, clamped at 32 instead of 8 (a noon dome sits at
+    // the 8 the floor's clamp allows), kept at FLOOR_AT + 1 for the sky term of ambient_raise, with the luminance
+    // of the floor's own (clamped) mean beside it, which the outdoors test compares the light around with.
+    "#ifdef SKY_VIS\n"
+    "    float3 dome_wide = float3(0.0f);\n"
+    "    float dome_narrow = 0.0f;\n"
+    "#endif\n"
     "    if (s.sky_gain > 0.0f && s.sky_width > 0 && s.sky_height > 0) {\n"
     "        float3 all = float3(0.0f);\n"
     "        const uint N = 8u;\n"
@@ -3991,14 +4001,24 @@ static const char *AMBIENT_SOURCE =
     "            for (uint x = 0; x < N; x++) {\n"
     "                uint2 sp = uint2((x * 2u + 1u) * s.sky_width / (N * 2u), (y * 2u + 1u) * s.sky_height / (N * 2u));\n"
     "                all += clamp(sky.read(sp).xyz, 0.0f, 8.0f);\n"
+    "#ifdef SKY_VIS\n"
+    "                dome_wide += clamp(sky.read(sp).xyz, 0.0f, 32.0f);\n"
+    "#endif\n"
     "            }\n"
     "        float3 dome = all / float(N * N);\n"
     "        float m = luma(dome);\n"
     "        const float3 NIGHT = float3(0.6f, 0.75f, 1.0f);\n"
     "        float3 hue = mix(NIGHT, mix(float3(1.0f), dome / max(m, 1e-6f), 0.5f), saturate(m / 0.05f));\n"
+    "#ifdef SKY_VIS\n"
+    "        dome_narrow = m;\n"
+    "#endif\n"
     "        least_light = hue * (s.sky_gain * pow(max(m, 0.0f), s.sky_power) + s.sky_least);\n"
     "    }\n"
     "    cells[FLOOR_AT] = float4(least_light, 1.0f);\n"
+    "#ifdef SKY_VIS\n"
+    "    dome_wide /= 64.0f;\n"
+    "    cells[FLOOR_AT + 1u] = float4(dome_wide, dome_narrow);\n"
+    "#endif\n"
     "}\n"
     "kernel void ambient_place(device float4 *cells [[buffer(0)]], constant AmbientSet &s [[buffer(2)]],\n"
     "                          texture2d<float, access::read> depth [[texture(1)]], uint2 at [[thread_position_in_grid]]) {\n"
@@ -4091,6 +4111,41 @@ static const char *AMBIENT_SOURCE =
     "        float3 lit = all + s.turn * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;\n"
     "        lit = clamp(lit, s.least_part * all, s.most_part * all);\n"
     "        found = mix(lit, around.xyz, s.mean_part) * s.level * open;\n"
+    // VICTORY_AMBIENT_SKYVIS (SKY_VIS, off by default, 8 Dec): the sky's own light, which the title's rays bring
+    // to outdoor shade and the estimate cannot (the sky's cells lie far along the view and weigh next to nothing),
+    // so shade outdoors by day sat near black under a blown-out sky. Added: the dome's mean (wide clamp) times
+    // SKY_GAIN, times how much of the sky the texel sees (a horizon search up the screen in 4 jittered directions,
+    // 8 steps each out to SKY_REACH of the picture's height; only what stands in front of the surface's own plane
+    // blocks it, so a wall sees half of it and its own face does not shut it), times its facing (1 up, 0.5 a wall,
+    // 0 down), times the crease shade, times how outdoors the picture is (the light around over the dome's mean,
+    // from SKY_LO to SKY_HI: a room's light around is a small part of the sky's, so rooms keep what they had).
+    "#ifdef SKY_VIS\n"
+    "        {\n"
+    "            float4 dome = cells[FLOOR_AT + 1u];\n"
+    "            float outdoors = saturate((luma(around.xyz) / max(dome.w, 1e-4f) - SKY_LO) / max(SKY_HI - SKY_LO, 1e-4f));\n"
+    "            float facing = saturate(0.5f + 0.5f * n.y);\n"
+    "            if (dome.w > 1e-4f && outdoors > 0.0f && facing > 0.0f) {\n"
+    "                float reach = size.y * SKY_REACH;\n"
+    "                float seen_sky = 0.0f;\n"
+    "                for (int k = 0; k < 4; k++) {\n"
+    "                    float a = ((float(k) + noise) / 4.0f - 0.5f) * 2.4f;\n"
+    "                    float2 dir = float2(sin(a), -cos(a));\n"
+    "                    float h = 0.0f;\n"
+    "                    for (int i = 1; i <= 8; i++) {\n"
+    "                        int2 q = p + int2(round(dir * (reach * exp2(float(i - 8)))));\n"
+    "                        if (q.y < 0 || q.x < 0 || q.x >= int(size.x)) break;\n"
+    "                        float3 v = seen(depth, q, size, s.near_z, s.tan_y);\n"
+    "                        if (v.z >= 900.0f) break;\n"
+    "                        float3 w = v - c;\n"
+    "                        float len = sqrt(dot(w, w) + 1e-6f);\n"
+    "                        if (dot(w, n) > 0.05f * len + 0.004f * c.z) h = max(h, w.y / len);\n"
+    "                    }\n"
+    "                    seen_sky += 1.0f - saturate(h);\n"
+    "                }\n"
+    "                found += dome.xyz * (SKY_GAIN * 0.25f * seen_sky * facing * open * outdoors);\n"
+    "            }\n"
+    "        }\n"
+    "#endif\n"
     "    }\n"
     // With FLOOR_SHAPE the floor (light from what is off screen) is also shut out of creases more than the light
     // the estimate gathers (FLOOR_AO, a power of `open`) and shaped by the facing above; unset, as before.
@@ -4218,7 +4273,7 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
     static id<MTLComputePipelineState> made[7];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        ambient_cells = [device newBufferWithLength:(2 * 2304 + 2) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        ambient_cells = [device newBufferWithLength:(2 * 2304 + 3) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         ambient_points = [device newBufferWithLength:160 * 90 * 48 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         if (ambient_cells) memset(ambient_cells.contents, 0, ambient_cells.length);
         if (ambient_points) memset(ambient_points.contents, 0, ambient_points.length);
@@ -4301,6 +4356,35 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
             ambient_macros[@"FLOOR_AO"] = [NSString stringWithFormat:@"%.6ff", fs[3]];
             fprintf(stderr, "victory_metal: VICTORY_AMBIENT_FLOOR_SHAPE: floor x %.2f facing up, %.2f a wall, %.2f facing down, creases open^%.2f\n",
                     fs[0], fs[1], fs[2], fs[3]);
+        }
+        // VICTORY_AMBIENT_SKYVIS=<gain>[,<lo>,<hi>,<reach>] (off by default; values left out: 0.5, 0.12, 0.4, 0.5;
+        // 8 Dec): adds the sky's own light to what the estimate gives (SKY_VIS in ambient_raise): the dome's mean
+        // times <gain>, by how much sky the texel sees, its facing and how outdoors the picture is (the light around
+        // over the dome's mean, from <lo> to <hi>); <reach>: how far up the screen the horizon search goes, as a part
+        // of the picture's height. For outdoor shade by day, black without the title's rays. The bounds: the beach
+        // house's rooms hold the light around at 0.2..0.9 under a dome of 8 (0.03..0.11 of it), outdoors by day it
+        // is 4..8 (0.5..1), dipping to 1..1.5 on shaded streets.
+        const char *sky_vis = getenv("VICTORY_AMBIENT_SKYVIS");
+        if (sky_vis && *sky_vis && strcmp(sky_vis, "0") && strcmp(sky_vis, "off")) {
+            float sv[4] = {0.5f, 0.12f, 0.4f, 0.5f};
+            const char *at = sky_vis;
+            for (int i = 0; i < 4 && at; i++) {
+                char *end = NULL;
+                float v = strtof(at, &end);
+                if (end != at && v >= 0.0f && v < 16.0f) sv[i] = v;
+                at = strchr(at, ',');
+                if (at) at++;
+            }
+            if (sv[2] <= sv[1]) sv[2] = sv[1] + 0.01f;
+            if (sv[3] <= 0.0f || sv[3] > 1.0f) sv[3] = 0.5f;
+            if (!ambient_macros) ambient_macros = [NSMutableDictionary new];
+            ambient_macros[@"SKY_VIS"] = @"1";
+            ambient_macros[@"SKY_GAIN"] = [NSString stringWithFormat:@"%.6ff", sv[0]];
+            ambient_macros[@"SKY_LO"] = [NSString stringWithFormat:@"%.6ff", sv[1]];
+            ambient_macros[@"SKY_HI"] = [NSString stringWithFormat:@"%.6ff", sv[2]];
+            ambient_macros[@"SKY_REACH"] = [NSString stringWithFormat:@"%.6ff", sv[3]];
+            fprintf(stderr, "victory_metal: VICTORY_AMBIENT_SKYVIS: sky light added, %.2f of the dome's mean, outdoors from %.2f to %.2f of it in the light around, horizon search %.2f of the height\n",
+                    sv[0], sv[1], sv[2], sv[3]);
         }
         MTLCompileOptions *ambient_options = nil;
         if (ambient_macros) {
@@ -6042,6 +6126,7 @@ static NTSTATUS submit(void *p)
                     compute_dirty = 0;
                 }
                 if (render && render_dirty) {
+                    atomic_fetch_add(&rbar_sent, 1);
                     [render memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
                                        afterStages:ALL_RENDER
                                       beforeStages:ALL_RENDER];
@@ -7581,8 +7666,9 @@ static void ct_note(int i, u64 ns)
                   atomic_exchange(&rs_ns[0], 0) / 1000000, atomic_exchange(&rs_n[0], 0), atomic_exchange(&rs_ns[1], 0) / 1000000, atomic_exchange(&rs_n[1], 0),
                   atomic_exchange(&rs_ns[2], 0) / 1000000, atomic_exchange(&rs_n[2], 0),
                   atomic_exchange(&rs_ns[3], 0) / 1000000, atomic_exchange(&rs_n[3], 0));
-    n += snprintf(line + n, sizeof line - n, " | dispatches %llu barriers sent %llu skipped %llu",
-                  atomic_exchange(&disp_n, 0), atomic_exchange(&bar_sent, 0), atomic_exchange(&bar_skipped, 0));
+    n += snprintf(line + n, sizeof line - n, " | dispatches %llu barriers sent %llu skipped %llu render barriers %llu",
+                  atomic_exchange(&disp_n, 0), atomic_exchange(&bar_sent, 0), atomic_exchange(&bar_skipped, 0),
+                  atomic_exchange(&rbar_sent, 0));
     u64 reused_args = atomic_exchange(&render_args_reused, 0);
     if (reused_args)
         n += snprintf(line + n, sizeof line - n, " | reused render args %llu", reused_args);
