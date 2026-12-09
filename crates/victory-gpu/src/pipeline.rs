@@ -284,7 +284,8 @@ impl Shader {
                                 && victory_shader::emit::mesh_outputs(&t.host.dxil)
                                     .is_some_and(|o| o.bytes() > link_mesh_over()))
                     }) || (self.stage == "mesh" && mesh_cv_pipeline(false))
-                        || (self.stage == "vertex" && rect_vs_on());
+                        || (self.stage == "vertex" && rect_vs_on())
+                        || (matches!(self.stage, "mesh" | "pixel") && mesh_merge_on());
                     if !keep {
                         *container = Vec::new();
                     }
@@ -698,6 +699,90 @@ pub(crate) fn translate_cv(
                 None
             }
         }
+    })
+    .clone()
+}
+
+/// `VICTORY_METAL_MESH_MERGE=1` (off by default; `report` is the bridge's
+/// diagnostics only): mesh pipelines get a merged-draw twin
+/// (`pipeline::metal::MergeTwin`), and each one-record mesh ExecuteIndirect
+/// of one tells the bridge so (`metal::stream::Kind::MeshMerge`), which draws
+/// runs of neighbours that differ only in their user data as one draw.
+#[cfg(windows)]
+pub(crate) fn mesh_merge_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_METAL_MESH_MERGE").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+        if on {
+            tracing::info!("VICTORY_METAL_MESH_MERGE=1: mesh pipelines get merged-draw twins");
+        }
+        on
+    })
+}
+
+/// A shader's console container, from memory or its spill file (empty when gone).
+#[cfg(windows)]
+fn shader_bytes(s: &Shader) -> Vec<u8> {
+    let mut bytes = s.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if bytes.is_empty()
+        && let (Some(full), Some(dir)) = (s.spilled.get(), SPILL_DIR.get())
+    {
+        bytes = crate::read_file(&spill_path(dir, full)).unwrap_or_default();
+    }
+    bytes
+}
+
+/// A mesh program and its pixel program translated as merged-draw twins
+/// ([`mesh_merge_on`]).
+#[cfg(windows)]
+pub(crate) struct MergedPair {
+    pub(crate) mesh: Arc<Shader>,
+    pub(crate) pixel: Option<Arc<Shader>>,
+}
+
+/// The merged twins of `ms` and `ps` (translated together as
+/// `translate_linked` does with `link`, else apart), made once per pair and
+/// kept on disk (`cv_cache::load_pair`); `None` where they do not translate.
+#[cfg(windows)]
+pub(crate) fn translate_merged(ms: &Shader, ps: Option<&Shader>, link: Option<u8>) -> Option<Arc<MergedPair>> {
+    type Cell = Arc<OnceLock<Option<Arc<MergedPair>>>>;
+    static MADE: Mutex<Option<HashMap<[u8; 32], Cell>>> = Mutex::new(None);
+    let options = ms.options.unwrap_or_else(crate::shader_cache::runtime_options);
+    let key = crate::cv_cache::pair_key(&ms.full_hash, ps.map(|p| &p.full_hash), options, link);
+    let cell = MADE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).entry(key).or_default().clone();
+    cell.get_or_init(|| {
+        let wrap = |s: &Shader, host| -> Option<Arc<Shader>> {
+            let t = s.translated()?;
+            Some(s.with_translation(Translated { host, used: t.used.clone(), format: t.format }))
+        };
+        let pair = match crate::cv_cache::load_pair(&key) {
+            Some(pair) => pair,
+            None => {
+                let mesh_bytes = shader_bytes(ms);
+                let pixel_bytes = ps.map(shader_bytes);
+                if mesh_bytes.is_empty() || pixel_bytes.as_ref().is_some_and(Vec::is_empty) {
+                    tracing::info!(mesh = %ms.hash, "mesh merge: the programs' bytes are gone");
+                    return None;
+                }
+                match victory_shader::emit::translate_merged_pair(&mesh_bytes, pixel_bytes.as_deref(), options, link) {
+                    Ok(pair) => {
+                        crate::cv_cache::store_pair(&key, &pair.0, pair.1.as_ref());
+                        pair
+                    }
+                    Err(e) => {
+                        tracing::info!(mesh = %ms.hash, pixel = ps.map_or("none", |p| p.hash.as_str()), error = %e, "mesh merge: no twin");
+                        return None;
+                    }
+                }
+            }
+        };
+        let mesh = wrap(ms, pair.0)?;
+        let pixel = match (ps, pair.1) {
+            (Some(p), Some(host)) => Some(wrap(p, host)?),
+            (None, None) => None,
+            _ => return None,
+        };
+        Some(Arc::new(MergedPair { mesh, pixel }))
     })
     .clone()
 }

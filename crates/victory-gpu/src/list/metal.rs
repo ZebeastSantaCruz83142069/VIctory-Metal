@@ -3299,6 +3299,11 @@ impl Recording {
                 self.current.stream.mesh_cv_hold();
             }
         }
+        // `VICTORY_METAL_MESH_MERGE=1`: the bridge may draw it with its
+        // neighbours as one draw of the twin.
+        if kind == 3 && max == 1 && let Some(t) = p.merge.as_ref().and_then(|s| s.twin()) {
+            self.current.stream.mesh_merge(t.handle, t.user_bytes, t.table_at);
+        }
         self.current.stream.indirect(what, at, stride, max, counted, widest);
         fix_indirect(&mut self.current.stream);
         // An indexed one's index buffer: operands 10 and 11 (plain) or operand 12 (geometry GPU address).

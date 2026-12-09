@@ -73,6 +73,12 @@ pub(crate) enum Kind {
     /// per group, byte of the output address in the compute arguments (the
     /// stage 4 [`Kind::Args`] before it).
     MeshCv = 28,
+    /// `VICTORY_METAL_MESH_MERGE=1`: the mesh ExecuteIndirect right after it
+    /// may be drawn with its neighbours as one draw of the pipeline's merged
+    /// twin ([`Stream::mesh_merge`]): twin pipeline, bytes of user data in the
+    /// mesh and pixel stages' arguments, and the byte in each stage's twin
+    /// arguments where the merge table's address goes (`u32::MAX`: none).
+    MeshMerge = 29,
 }
 
 /// What an indirect execution runs per record ([`Stream::indirect`]).
@@ -465,6 +471,16 @@ impl Stream {
         self.push(
             Kind::MeshCv,
             &[compute, render, u64::from(threads), u64::from(block), u64::from(group_vertices), u64::from(out_at), indexed_pack],
+        );
+    }
+
+    /// `VICTORY_METAL_MESH_MERGE=1`: the next mesh ExecuteIndirect may be
+    /// merged with its neighbours ([`Kind::MeshMerge`];
+    /// `crate::pipeline::metal::MergeTwin`).
+    pub(crate) fn mesh_merge(&mut self, twin: Handle, user_bytes: [u32; 2], table_at: [u32; 2]) {
+        self.push(
+            Kind::MeshMerge,
+            &[twin, u64::from(user_bytes[0]), u64::from(user_bytes[1]), u64::from(table_at[0]), u64::from(table_at[1])],
         );
     }
 

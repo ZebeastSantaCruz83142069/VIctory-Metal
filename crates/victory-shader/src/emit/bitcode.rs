@@ -446,6 +446,13 @@ impl Module {
         self.push(block, to, Op::Cast(op, v))
     }
     pub fn cmp(&mut self, block: usize, pred: u8, a: V, b: V) -> V {
+        // An integer compare with a float predicate (`pred::ULT` for
+        // `pred::IULT`) is invalid IR that Apple's converter crashes or
+        // spins on (vbo-mmg1, 8 December): catch it in the tests.
+        debug_assert!(
+            matches!(self.types[self.type_of(a).0 as usize], TypeDef::Int(_) | TypeDef::Ptr(..)) == (pred >= pred::EQ),
+            "compare predicate {pred} does not fit its operands"
+        );
         let t = self.int(1);
         self.push(block, t, Op::Cmp(pred, a, b))
     }

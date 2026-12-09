@@ -418,6 +418,9 @@ struct Lower<'a> {
     params: Map<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
+    /// Mac (`VICTORY_METAL_MESH_MERGE`, [`super::mesh_merge`]): the merge
+    /// table's state, made on the first user-data or group-id read.
+    merge: Option<super::mesh_merge::Merge>,
     /// Mac (prep115, with `Mac::host_read_marks`): the read marks written
     /// last, by heap index, and the block the code went on in after each
     /// ([`Lower::mark_view_read`]): a read of the same index while the code
@@ -1109,6 +1112,7 @@ impl<'a> Lower<'a> {
             user_data: None,
             read_marked: Vec::new(),
             user_reads: BTreeMap::new(),
+            merge: None,
             root_views: Map::default(),
             root_srv_reads: BTreeMap::new(),
             samplers: Vec::new(),
@@ -2602,7 +2606,68 @@ impl<'a> Lower<'a> {
     }
 
     /// A component of a compute thread or group id, read in the entry block.
+    /// The merge table's state ([`super::mesh_merge::begin`]), made once.
+    fn merge_state(&mut self) -> super::mesh_merge::Merge {
+        if let Some(m) = self.merge {
+            return m;
+        }
+        let m = if self.s.pixel {
+            // The record, a flat input from the mesh twin (`mesh_merge`),
+            // in a row after the others.
+            let row = self.s.inputs.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
+            self.s.inputs.push(SigElement {
+                name: super::mesh_merge::RECORD_NAME.into(),
+                index: 0,
+                kind: 0,
+                comp: 5,
+                interp: 1,
+                row: Some(row),
+                col: 0,
+                cols: 1,
+                usage: 0,
+                half: false,
+            });
+            let id = self.s.inputs.len() - 1;
+            let Val::I32(record) = self.load_any_input(id, 0) else {
+                unreachable!("a 32-bit integer input loads as one")
+            };
+            super::mesh_merge::note_pixel_record();
+            super::mesh_merge::begin_pixel(&mut self.s, record)
+        } else {
+            super::mesh_merge::begin(&mut self.s)
+        };
+        self.merge = Some(m);
+        m
+    }
+
+    /// A merged mesh twin whose pixel twin reads its record: the record's
+    /// output element (`mesh_merge`), made once, in a row after the others.
+    fn merge_record_output(&mut self) -> usize {
+        if let Some(id) = self.s.outputs.iter().position(|e| e.name == super::mesh_merge::RECORD_NAME) {
+            return id;
+        }
+        let row = self.s.outputs.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
+        self.s.outputs.push(SigElement {
+            name: super::mesh_merge::RECORD_NAME.into(),
+            index: 0,
+            kind: 0,
+            comp: 5,
+            interp: 1,
+            row: Some(row),
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: false,
+        });
+        self.s.outputs.len() - 1
+    }
+
     fn compute_id(&mut self, name: &str, opcode: u32, c: u8) -> Val {
+        // A merged mesh twin's group id is its id within its record; the
+        // host clamps mesh dispatches to one dimension.
+        if opcode == 94 && super::mesh_merge::active() {
+            return Val::I32(if c == 0 { self.merge_state().local } else { self.s.m.i32(0) });
+        }
         let (entry, c) = (self.s.entry, self.s.m.i32(u32::from(c)));
         Val::I32(
             self.s
@@ -2788,6 +2853,10 @@ impl<'a> Lower<'a> {
     fn user_at(&mut self, u: UserData) -> V {
         let index = u.index;
         self.user_reads.insert(index, u);
+        if super::mesh_merge::active() {
+            let m = self.merge_state();
+            return super::mesh_merge::user_dword(&mut self.s, m, index);
+        }
         self.s.user_data = self.s.user_data.max(index + 1);
         let h = match self.user_data {
             Some(h) => h,
@@ -11399,6 +11468,21 @@ impl<'a> Lower<'a> {
         let thread = (mesh && !ready.is_empty()).then(|| self.mesh_thread());
         // Stable: two stores of one channel keep their order.
         ready.sort_by_key(|&(id, col, ..)| (id, col));
+        // Mac (`mesh_merge`): a merged mesh twin stores its record with each
+        // vertex position, for its pixel twin.
+        if mesh
+            && !primitive
+            && self.cv.is_none()
+            && self.rect_capture.is_none()
+            && super::mesh_merge::active()
+            && super::mesh_merge::pixel_record()
+            && ready.iter().any(|&(id, col, ..)| col == 0 && self.s.outputs.get(id).is_some_and(|o| o.kind == 3))
+        {
+            let record = self.merge_state().record;
+            let id = self.merge_record_output();
+            ready.push((id, 0, ".i32", record));
+            super::mesh_merge::note_mesh_record();
+        }
         // Mac (`Mac::mesh_cv`): the lane's vertex or primitive in memory.
         if self.cv.is_some() {
             self.cv_store_outputs(primitive, &ready);

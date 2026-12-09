@@ -77,6 +77,245 @@ pub(crate) struct MetalPipeline {
     /// populated asynchronously by background workers so `MetalPipeline::new`
     /// never blocks a frame on twin translation or compilation.
     pub(crate) cv: Option<Arc<CvTwin>>,
+    /// A mesh pipeline's merged-draw twin (`VICTORY_METAL_MESH_MERGE=1`),
+    /// made off the pipeline workers ([`MergeSlot`]).
+    pub(crate) merge: Option<Arc<MergeSlot>>,
+}
+
+/// Mac (`VICTORY_METAL_MESH_MERGE=1`): a mesh pipeline whose programs read
+/// their user data and group id from a table (`victory_shader::emit::
+/// mesh_merge`), so that the bridge can draw a run of the title's one-record
+/// mesh ExecuteIndirects as one draw: on the M1 Max each mesh draw costs
+/// about 4 us whatever it draws, merged records about 0.2 us. Its root
+/// arguments are the pipeline's own with the table's address put in.
+pub(crate) struct MergeTwin {
+    pub(crate) handle: Handle,
+    /// Bytes of user data at the start of the mesh and pixel stages' root
+    /// arguments (the rows the bridge copies into the table).
+    pub(crate) user_bytes: [u32; 2],
+    /// Where in each stage's root arguments the table's address goes
+    /// (`u32::MAX`: that stage reads no table).
+    pub(crate) table_at: [u32; 2],
+}
+
+/// The merged twin of mesh pipeline `pipeline` (programs `ms` and `ps`, laid
+/// out as `layout`), or `None` (said why, once per pair at most).
+#[allow(clippy::too_many_arguments)]
+fn merge_twin(
+    m: &crate::metal::Metal,
+    ms: &Arc<Shader>,
+    ps: Option<&Arc<Shader>>,
+    stages: &[(Arc<Shader>, Visibility)],
+    layout: &Layout,
+    targets: &RenderTargets,
+    keep_bits: u64,
+    threads: [u64; 3],
+) -> Option<MergeTwin> {
+    use victory_shader::emit::root::{Param, ParamKind};
+    // A pair the pipeline linked (mesh outputs over Metal's budget) is
+    // linked again for its twin.
+    let link = (!Arc::ptr_eq(&stages[0].0, ms)).then(super::merge_mesh_rows);
+    let pair = super::translate_merged(ms, ps.map(Arc::as_ref), link)?;
+    let mut host = vec![(&pair.mesh.translated()?.host, Visibility::Mesh)];
+    if let Some(p) = &pair.pixel {
+        host.push((&p.translated()?.host, Visibility::Pixel));
+    }
+    if host.len() != stages.len() {
+        return None;
+    }
+    let tl = layout_of(&host);
+    let table = Param {
+        kind: ParamKind::Srv,
+        register: u32::from(victory_shader::emit::MERGE_SLOT),
+        space: victory_shader::emit::ROOT_CBV_SPACE,
+        visibility: Visibility::Mesh,
+    };
+    let mut user_bytes = [0u32; 2];
+    let mut table_at = [u32::MAX; 2];
+    for (i, &(_, v)) in host.iter().enumerate() {
+        let (orig, twin) = (layout.root.for_stage(v), tl.root.for_stage(v));
+        if orig.samplers != twin.samplers {
+            tracing::info!(mesh = %ms.hash, stage = i, "mesh merge: the twin's static samplers differ");
+            return None;
+        }
+        let found = twin.params.iter().position(|p| Param { visibility: p.visibility, ..table } == *p);
+        let mut rest = twin.params.clone();
+        if let Some(k) = found {
+            rest.remove(k);
+        }
+        if rest != orig.params {
+            tracing::info!(mesh = %ms.hash, stage = i, "mesh merge: the twin's root parameters are not the pipeline's");
+            return None;
+        }
+        // Constants 4 bytes a dword, views 8 bytes at 8-byte offsets
+        // (`list::metal` lays the arguments out so).
+        let mut at = 0u32;
+        for (k, p) in twin.params.iter().enumerate() {
+            match p.kind {
+                ParamKind::Constants { dwords } => {
+                    if k == 0 {
+                        user_bytes[i] = 4 * dwords;
+                    }
+                    at += 4 * dwords;
+                }
+                _ => {
+                    at = at.next_multiple_of(8);
+                    if Some(k) == found {
+                        table_at[i] = at;
+                    }
+                    at += 8;
+                }
+            }
+        }
+        // A stage whose user data is not first has none the table holds.
+        if layout.stages[i].user_data.is_some_and(|(param, _)| orig.params.first() != layout.root.params.get(param as usize)) {
+            return None;
+        }
+    }
+    if table_at[0] == u32::MAX {
+        return None;
+    }
+    if table_at[1] == u32::MAX {
+        user_bytes[1] = 0;  // the pixel program reads none: rows need not hold it
+    }
+    let containers: Option<Vec<Vec<u8>>> =
+        host.iter().map(|&(h, v)| with_root_signature(&h.dxil, &tl.root.for_stage(v).serialize()).ok()).collect();
+    let containers = containers?;
+    let fragment = containers.get(1).map(Vec::as_slice);
+    match m.render_pipeline(Program::Mesh(&containers[0]), fragment, targets, &[], keep_bits) {
+        Ok(p) if p.threads == threads => Some(MergeTwin { handle: p.handle, user_bytes, table_at }),
+        Ok(p) => {
+            tracing::info!(mesh = %ms.hash, ?threads, twin = ?p.threads, "mesh merge: the twin's group size differs");
+            crate::metal::memory::bury(p.handle);
+            None
+        }
+        Err(e) => {
+            tracing::info!(mesh = %ms.hash, error = %e, "mesh merge: twin pipeline refused");
+            None
+        }
+    }
+}
+
+/// A mesh pipeline's merged twin as it is being made: on its own
+/// lowest-priority worker (`victory-mesh-merge`), never on the pipeline
+/// workers. Apple's converter takes minutes over some twins (vbo-mmg1, 8 Dec:
+/// six pipeline workers waited in `convert_as` on twins, the title's mesh
+/// pipelines stopped being made, and the world never drew).
+pub(crate) struct MergeSlot {
+    made: OnceLock<Option<MergeTwin>>,
+    job: Mutex<Option<MergeJob>>,
+    /// The first `CV_FRAME` (presents) it may draw in: two after it was
+    /// made, so that the passes of one frame agree.
+    ready_frame: AtomicU64,
+    /// Put at the front of the queue already (a frame drew the pipeline).
+    urgent: AtomicBool,
+}
+
+struct MergeJob {
+    ms: Arc<Shader>,
+    ps: Option<Arc<Shader>>,
+    stages: Vec<(Arc<Shader>, Visibility)>,
+    layout: Layout,
+    targets: RenderTargets,
+    keep_bits: u64,
+    threads: [u64; 3],
+}
+
+impl MergeSlot {
+    /// The twin, once made and past the frames it was made in; a pipeline
+    /// drawn before its twin is made moves to the front of the queue.
+    pub(crate) fn twin(self: &Arc<Self>) -> Option<&MergeTwin> {
+        let Some(made) = self.made.get() else {
+            if !self.urgent.swap(true, Ordering::AcqRel) {
+                let (lock, cv) = merge_queue();
+                lock.lock().unwrap_or_else(|e| e.into_inner()).push_front(self.clone());
+                cv.notify_one();
+            }
+            return None;
+        };
+        let t = made.as_ref()?;
+        (self.ready_frame.load(Ordering::Acquire) <= CV_FRAME.load(Ordering::Acquire)).then_some(t)
+    }
+}
+
+/// Twins queued, made, and not made (logged every 25 done).
+static MERGE_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+static MERGE_Q: OnceLock<(Mutex<VecDeque<Arc<MergeSlot>>>, Condvar)> = OnceLock::new();
+
+fn merge_queue() -> &'static (Mutex<VecDeque<Arc<MergeSlot>>>, Condvar) {
+    MERGE_Q.get_or_init(|| {
+        // One worker by default (VICTORY_METAL_MESH_MERGE_WORKERS): the
+        // converter is slow over twins and the title's threads come first.
+        let workers = std::env::var("VICTORY_METAL_MESH_MERGE_WORKERS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1usize).clamp(1, 4);
+        for i in 0..workers {
+            let _ = std::thread::Builder::new().name(format!("victory-mesh-merge-{i}")).spawn(merge_worker);
+        }
+        (Mutex::new(VecDeque::new()), Condvar::new())
+    })
+}
+
+fn merge_worker() {
+    // SAFETY: a plain call on our own thread.
+    unsafe {
+        use windows::Win32::System::Threading::*;
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+    }
+    let (lock, cv) = merge_queue();
+    loop {
+        let slot = {
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(t) = q.pop_front() {
+                    break t;
+                }
+                q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let Some(job) = slot.job.lock().unwrap_or_else(|e| e.into_inner()).take() else { continue };
+        // The pipeline is gone already: nothing to make.
+        if Arc::strong_count(&slot) == 1 {
+            continue;
+        }
+        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let m = crate::metal::metal()?;
+            merge_twin(m, &job.ms, job.ps.as_ref(), &job.stages, &job.layout, &job.targets, job.keep_bits, job.threads)
+        }))
+        .unwrap_or(None);
+        MERGE_COUNTS[if made.is_some() { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
+        let [queued, ok, not] = [0, 1, 2].map(|i| MERGE_COUNTS[i].load(Ordering::Relaxed));
+        if (ok + not) % 25 == 0 || ok + not == queued {
+            tracing::info!(queued, made = ok, not_made = not, "mesh merge: twins so far");
+        }
+        slot.ready_frame.store(CV_FRAME.load(Ordering::Acquire).saturating_add(2), Ordering::Release);
+        if let Err(Some(t)) = slot.made.set(made) {
+            crate::metal::memory::bury(t.handle);
+        }
+        if Arc::strong_count(&slot) == 1
+            && let Some(Some(t)) = slot.made.get()
+        {
+            // Dropped while it was being made: its Drop saw no twin.
+            crate::metal::memory::bury(t.handle);
+        }
+    }
+}
+
+fn enqueue_merge(job: MergeJob) -> Arc<MergeSlot> {
+    let slot = Arc::new(MergeSlot {
+        made: OnceLock::new(),
+        job: Mutex::new(Some(job)),
+        ready_frame: AtomicU64::new(u64::MAX),
+        urgent: AtomicBool::new(false),
+    });
+    MERGE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    let (lock, cv) = merge_queue();
+    lock.lock().unwrap_or_else(|e| e.into_inner()).push_back(slot.clone());
+    cv.notify_one();
+    slot
+}
+
+fn layout_of(host: &[(&victory_shader::emit::HostShader, Visibility)]) -> Layout {
+    layout(host, false, true)
 }
 
 /// A mesh pipeline's twin as it is being made ([`MetalPipeline::cv`]).
@@ -219,6 +458,7 @@ fn cv_compute(m: &crate::metal::Metal, ms: &Arc<Shader>, keep_checks: bool, dept
             rect_vs: false,
             static_samplers: vec![samplers],
             cv: None,
+            merge: None,
         });
         Some(Arc::new(CvCompute { pipe, out_at, cv }))
     })
@@ -711,7 +951,7 @@ impl Drop for MetalPipeline {
     // Lists recorded or running may still use it (command buffers keep no
     // references): released frames on (`metal::memory::bury`).
     fn drop(&mut self) {
-        for h in [self.handle, self.depth] {
+        for h in [self.handle, self.depth, self.merge.as_ref().and_then(|s| s.made.get().and_then(Option::as_ref)).map_or(0, |t| t.handle)] {
             if h != 0 {
                 crate::metal::memory::bury(h);
             }
@@ -939,6 +1179,7 @@ impl MetalPipeline {
                     rect_vs: false,
                     static_samplers: compute_samplers,
                     cv: None,
+                    merge: None,
                 })),
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "metal: compute pipeline refused");
@@ -1071,6 +1312,18 @@ impl MetalPipeline {
             }
             _ => None,
         };
+        let merge = match mesh {
+            Some(ms) if is_mesh && geometry.is_none() && super::mesh_merge_on() => Some(enqueue_merge(MergeJob {
+                ms: ms.clone(),
+                ps: find("pixel").cloned(),
+                stages: stages.to_vec(),
+                layout: layout.clone(),
+                targets,
+                keep_bits,
+                threads: pipeline.threads,
+            })),
+            _ => None,
+        };
         Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, shaders, MetalPipeline {
             compute: false,
             mesh: is_mesh,
@@ -1086,6 +1339,7 @@ impl MetalPipeline {
             rect_vs,
             static_samplers,
             cv,
+            merge,
         }))
     }
 }

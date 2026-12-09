@@ -322,10 +322,12 @@ mod mask_flag_tests;
 mod mask_join_tests;
 mod deltas;
 pub mod mesh_cv;
+pub mod mesh_merge;
 mod rect;
 pub use container::sign as sign_container;
 pub use deltas::{VERTEX_DELTA_TOP, VERTEX_DELTAS, needs_vertex_deltas, vertex_delta_gs};
 pub use mesh_cv::{CV_SLOT, CvShape, cv_vertex_shader, translate_cv, translate_cv_depth_only};
+pub use mesh_merge::{MERGE_SLOT, MERGE_VERSION, RECORD_NAME, translate_merged, translate_merged_pair};
 pub use rect::{rectangle_gs, right_angle, translate_rect_vs};
 #[cfg(all(test, windows))]
 mod memory_tests;

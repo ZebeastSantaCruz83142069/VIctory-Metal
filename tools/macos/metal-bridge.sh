@@ -527,6 +527,7 @@ static _Atomic u64 *gpu_word;
 // between runs of one setting) hides.
 static int ab_state = 1;
 static int ab_render_args_only;
+static int ab_twins_only;  // VICTORY_METAL_AB=<s>:twins: only the twin switches (NOBOUNDS_AB=1, NOBOUNDS_GFX_AB=1, MESH_MERGE) turn
 static u64 ab_t0, ab_presents, ab_gpu0, ab_phase;
 static _Atomic u64 ab_gpu_ns;  // GPU time of the completed title command buffers (gpu_word is read and reset elsewhere)
 // VICTORY_METAL_NOBOUNDS_AB (defined below): ab_present reports its twin counts each phase.
@@ -542,13 +543,16 @@ static int ab_period(void)
         const char *e = getenv("VICTORY_METAL_AB");
         const char *target = e ? strchr(e, ':') : NULL;
         ab_render_args_only = target && !strcmp(target, ":render_args");
+        ab_twins_only = target && !strcmp(target, ":twins");
         v = e ? atoi(e) : 0;
         if (v < 0) v = 0;
     }
     return v;
 }
 // Whether an A/B switch keeps the value it was set to now (1) or is off for this phase (0).
-static int ab_keep(void) { return !ab_period() || ab_render_args_only || ab_state; }
+static int ab_keep(void) { return !ab_period() || ab_render_args_only || ab_twins_only || ab_state; }
+// The same for the twin switches, which also turn under VICTORY_METAL_AB=<s>:twins (the others keep their values there).
+static int ab_twin_keep(void) { return !ab_period() || ab_render_args_only || ab_state; }
 static void ab_present(void)
 {
     if (!ab_period()) return;
@@ -761,6 +765,7 @@ static void pt_present(void)
     pt_report();
 }
 static void mm_present(void);  // VICTORY_METAL_MESH_MERGE=report (mm_note, below the command kinds)
+static void mmg_present(void);  // VICTORY_METAL_MESH_MERGE=1 (below the command kinds)
 
 static u64 now_ns(void)
 {
@@ -1826,6 +1831,7 @@ static NTSTATUS present(void *p)
         ab_present();
         pt_present();
         mm_present();
+        mmg_present();
         if (pipeline) {
             id<MTLTexture> plane = OBJ(a->texture);
             if (present_sharp_pipeline && plane.width && plane.height) {
@@ -2376,10 +2382,28 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
         IRObject *in = ir.ObjectCreateFromDXIL((const uint8_t *)(uintptr_t)dxil, len, 0);
         __block IRError *e = NULL;
         __block IRObject *out = NULL;
+        // VICTORY_METAL_SLOW_CONVERT_DUMP=<mac folder>: the container goes there before the converter runs and is
+        // removed again unless the converter took over 10 s (or never came back): the slow ones stay, to study.
+        static const char *slow_dir;
+        static dispatch_once_t slow_once;
+        dispatch_once(&slow_once, ^{ slow_dir = getenv("VICTORY_METAL_SLOW_CONVERT_DUMP"); });
+        char slow_path[1100] = {0};
+        if (slow_dir && slow_dir[0] == '/') {
+            snprintf(slow_path, sizeof(slow_path), "%s/%s.dxil", slow_dir, key.UTF8String);
+            FILE *f = fopen(slow_path, "wb");
+            if (f) { fwrite((const void *)(uintptr_t)dxil, 1, len, f); fclose(f); } else slow_path[0] = 0;
+        }
+        u64 convert_t0 = now_ns();
         if (in) {
             on_big_stack(^{
                 out = ir.CompileAndLink(compiler, NULL, in, &e);
             });
+        }
+        u64 convert_ms = (now_ns() - convert_t0) / 1000000;
+        if (convert_ms > 10000) {
+            fprintf(stderr, "victory_metal: the converter took %llu ms over %llu bytes (%s)\n", convert_ms, len, key.UTF8String);
+        } else if (slow_path[0]) {
+            unlink(slow_path);
         }
         if (!out) {
             snprintf(err, errlen, "the converter refused it (error %u)", e ? ir.ErrorCode(e) : 0);
@@ -2583,7 +2607,7 @@ static int tg_hints_on(void)
 static inline u64 nb_pick(u64 handle)
 {
     int on = nb_on();
-    if (!on || (on == 1 && (!ab_period() || !ab_keep()))) return handle;
+    if (!on || (on == 1 && (!ab_period() || !ab_twin_keep()))) return handle;
     u64 t = nb_twin(handle);
     if (t) { atomic_fetch_add(&nb_used, 1); return t; }
     return handle;
@@ -2631,7 +2655,7 @@ static inline id<MTLRenderPipelineState> nbg_pick(u64 handle)
     id<MTLRenderPipelineState> p = OBJ(handle);
     int on = nbg_on();
     if (!on || !p) return p;
-    if ((on == 1 || on == 3) && (!ab_period() || !ab_keep())) return p;
+    if ((on == 1 || on == 3) && (!ab_period() || !ab_twin_keep())) return p;
     id<MTLRenderPipelineState> t = objc_getAssociatedObject(p, &nbg_key);
     if (t) { atomic_fetch_add(&nbg_used, 1); return t; }
     return p;
@@ -3370,6 +3394,10 @@ enum {
     K_MESH_CV = 28,  // VICTORY_METAL_MESH_CV: the mesh K_INDIRECT after it may run as its pipeline's twin: compute
                      // pipeline, vertex + pixel pipeline, threads per group, bytes per group, vertices per group, byte of
                      // the output address in the compute arguments (the K_ARGS of stage 4 before it)
+    K_MESH_MERGE = 29, // VICTORY_METAL_MESH_MERGE=1: the mesh K_INDIRECT after it may be drawn with its neighbours as one
+                     // draw of the pipeline's merged twin: twin pipeline, bytes of user data at the start of the mesh and
+                     // pixel stages' K_ARGS, the byte in each stage's twin arguments where the table's address goes
+                     // (0xffffffff: that stage reads no table)
 };
 
 // VICTORY_METAL_MESH_MERGE=report (diagnostics, off by default): what the title's mesh ExecuteIndirects look like in the
@@ -3395,7 +3423,24 @@ static struct mm_stats {
     u64 frames, total, starts, first, other, pipe, dstate, margs, fargs, same, same_contig, contig, many, counted;
     u64 other_kind[32];
     u64 run_hist[7], wdiff_hist[7], runs;
+    u64 combo[4], fwdiff_hist[7];  // same pipeline/depth state/nothing between: [mesh args differ | pixel args differ << 1]
+    u64 wkind[2][2];               // changed words, [mesh, pixel][constant, in an 8-byte slot holding an address both times]
+    u64 delta_hist[2][5];          // changed addresses' distance (bytes): < 64 KiB, < 16 MiB, < 2 GiB, more, went down
 } mm;
+static void mm_kinds(int st, const uint8_t *a, const uint8_t *b, u64 n)
+{
+    for (u64 i = 0; i + 4 <= n; i += 4) {
+        if (!memcmp(a + i, b + i, 4)) continue;
+        u64 s = i & ~7ull, x = 0, y = 0;
+        if (s + 8 <= n) { memcpy(&x, a + s, 8); memcpy(&y, b + s, 8); }
+        int addr = x >> 32 && y >> 32 && x >> 48 == 0 && y >> 48 == 0 && !(x & 3) && !(y & 3);  // 48-bit, 4-aligned
+        mm.wkind[st][addr]++;
+        if (addr && (i & 7) == 0) {
+            u64 d = x - y;  // a is this command's, b the previous one's
+            mm.delta_hist[st][x < y ? 4 : d < 65536 ? 0 : d < (16ull << 20) ? 1 : d < (2ull << 30) ? 2 : 3]++;
+        }
+    }
+}
 static struct mm_track {
     int have; u64 pipe, dstate; u64 other_kind;
     uint8_t margs[MM_ARGS_MAX], fargs[MM_ARGS_MAX], pmargs[MM_ARGS_MAX], pfargs[MM_ARGS_MAX];
@@ -3421,7 +3466,7 @@ static void mm_note(u64 kind, u64 len, const u64 *o, u64 cur_pipe, u64 cur_dstat
             return;
         }
         break;
-    case K_RENDER_PIPELINE:
+    case K_RENDER_PIPELINE: case K_MESH_MERGE:
         return;
     case K_PASS: case K_END_PASS:
         mm_run_end();
@@ -3436,6 +3481,18 @@ static void mm_note(u64 kind, u64 len, const u64 *o, u64 cur_pipe, u64 cur_dstat
             if (cont) mm.contig++;
             u64 mn = mmt.mlen < MM_ARGS_MAX ? mmt.mlen : MM_ARGS_MAX, fn = mmt.flen < MM_ARGS_MAX ? mmt.flen : MM_ARGS_MAX;
             int new_run = 1;
+            if (mmt.have && !mmt.other_kind && cur_pipe == mmt.pipe && cur_dstate == mmt.dstate) {
+                int md = mmt.mlen != mmt.pmlen || mmt.mheap[0] != mmt.pmheap[0] || mmt.mheap[1] != mmt.pmheap[1] || memcmp(mmt.margs, mmt.pmargs, mn);
+                int fd = mmt.flen != mmt.pflen || mmt.fheap[0] != mmt.pfheap[0] || mmt.fheap[1] != mmt.pfheap[1] || memcmp(mmt.fargs, mmt.pfargs, fn);
+                mm.combo[md | fd << 1]++;
+                if (md && mmt.mlen == mmt.pmlen) mm_kinds(0, mmt.margs, mmt.pmargs, mn);
+                if (fd && mmt.flen == mmt.pflen) mm_kinds(1, mmt.fargs, mmt.pfargs, fn);
+                if (fd && mmt.flen == mmt.pflen) {
+                    u64 w = 0;
+                    for (u64 i = 0; i + 4 <= fn; i += 4) w += memcmp(mmt.fargs + i, mmt.pfargs + i, 4) != 0;
+                    mm.fwdiff_hist[w == 0 ? 0 : w == 1 ? 1 : w == 2 ? 2 : w <= 4 ? 3 : w <= 8 ? 4 : w <= 16 ? 5 : 6]++;
+                }
+            }
             if (!mmt.have) mm.first++;
             else if (mmt.other_kind) { mm.other++; mm.other_kind[mmt.other_kind & 31]++; }
             else if (cur_pipe != mmt.pipe) mm.pipe++;
@@ -3482,10 +3539,105 @@ static void mm_present(void)
             mm.run_hist[0], mm.run_hist[1], mm.run_hist[2], mm.run_hist[3], mm.run_hist[4], mm.run_hist[5], mm.run_hist[6]);
     fprintf(stderr, "victory_metal: mesh ExecuteIndirect runs: mesh args changed by 32-bit words (same length): 0: %llu; 1: %llu; 2: %llu; 3-4: %llu; 5-8: %llu; 9-16: %llu; 17+: %llu\n",
             mm.wdiff_hist[0], mm.wdiff_hist[1], mm.wdiff_hist[2], mm.wdiff_hist[3], mm.wdiff_hist[4], mm.wdiff_hist[5], mm.wdiff_hist[6]);
+    fprintf(stderr, "victory_metal: mesh ExecuteIndirect runs: same pipeline and depth state, nothing between: both args same %llu, mesh args only %llu, pixel args only %llu, both differ %llu; pixel args changed by 32-bit words: 0: %llu; 1: %llu; 2: %llu; 3-4: %llu; 5-8: %llu; 9-16: %llu; 17+: %llu\n",
+            mm.combo[0], mm.combo[1], mm.combo[2], mm.combo[3], mm.fwdiff_hist[0], mm.fwdiff_hist[1], mm.fwdiff_hist[2], mm.fwdiff_hist[3], mm.fwdiff_hist[4], mm.fwdiff_hist[5], mm.fwdiff_hist[6]);
+    fprintf(stderr, "victory_metal: mesh ExecuteIndirect runs: changed words (same pipeline/depth state): mesh constants %llu, mesh addresses %llu (up < 64 KiB %llu, < 16 MiB %llu, < 2 GiB %llu, more %llu, down %llu); pixel constants %llu, pixel addresses %llu (up < 64 KiB %llu, < 16 MiB %llu, < 2 GiB %llu, more %llu, down %llu)\n",
+            mm.wkind[0][0], mm.wkind[0][1], mm.delta_hist[0][0], mm.delta_hist[0][1], mm.delta_hist[0][2], mm.delta_hist[0][3], mm.delta_hist[0][4],
+            mm.wkind[1][0], mm.wkind[1][1], mm.delta_hist[1][0], mm.delta_hist[1][1], mm.delta_hist[1][2], mm.delta_hist[1][3], mm.delta_hist[1][4]);
     char line[400]; int n = snprintf(line, sizeof line, "victory_metal: mesh ExecuteIndirect runs: runs ended by another command, by its kind:");
     for (int k = 0; k < 32; k++) if (mm.other_kind[k] && n < (int)sizeof line - 40) n += snprintf(line + n, sizeof line - n, " %d: %llu;", k, mm.other_kind[k]);
     fprintf(stderr, "%s\n", line);
     memset(&mm, 0, sizeof mm);
+}
+
+// VICTORY_METAL_MESH_MERGE=1 (off by default): runs of the title's one-record mesh ExecuteIndirects (K_MESH_MERGE before
+// each, from Rust) drawn as one draw of their pipeline's merged twin, whose programs read their user data and group id
+// from a table (crates/victory-shader/src/emit/mesh_merge.rs). A run is neighbours in a pass with nothing between them
+// but their own K_ARGS, the same pipeline, depth state, twin, group size and heaps, and the same argument bytes past the
+// user data (root views, tables) in both stages. Before the pass (after its indirect clamp) the table goes to scratch:
+// 16 bytes (records, row bytes, rows at, pixel user data at), the records' first groups (written on the GPU by
+// mmg_prep from the clamped records, with the merged draw's arguments), and per record its rows of user data, copied
+// here from its K_ARGS. The run's first draw draws the twin; the others draw nothing. VICTORY_METAL_AB=<s>:twins turns
+// it off in "off" phases. VICTORY_METAL_MESH_MERGE_MAX=<n> (default 64, 2..256): the longest run.
+static int mmg_env(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("VICTORY_METAL_MESH_MERGE");
+        on = e && (!strcmp(e, "1") || !strcmp(e, "on") || !strcmp(e, "true"));
+        if (on) fprintf(stderr, "victory_metal: VICTORY_METAL_MESH_MERGE=1: runs of one-record mesh ExecuteIndirects draw as one draw of the pipeline's merged twin\n");
+    }
+    return on;
+}
+static int mmg_now(void) { return mmg_env() && ab_twin_keep(); }
+static u64 mmg_max(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("VICTORY_METAL_MESH_MERGE_MAX");
+        v = e ? atoi(e) : 64;
+        if (v < 2) v = 2;
+        if (v > 256) v = 256;
+    }
+    return (u64)v;
+}
+static const char *MMG_SOURCE =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct MergeJob { uint table, n, args, offs; };\n"
+    "kernel void mmg_prep(device const MergeJob *jobs [[buffer(0)]], device uchar *base [[buffer(1)]],\n"
+    "                     uint id [[thread_position_in_grid]]) {\n"
+    "    MergeJob j = jobs[id];\n"
+    "    device uint *first = (device uint *)(base + j.table + 16u);\n"
+    "    device const uint *offs = (device const uint *)(base + j.offs);\n"
+    "    uint sum = 0u;\n"
+    "    for (uint k = 0u; k < j.n; ++k) {\n"
+    "        first[k] = sum;\n"
+    "        device const uint *d = (device const uint *)(base + offs[k]);\n"
+    "        sum += d[0] * min(d[1], 1u) * min(d[2], 1u);\n"
+    "    }\n"
+    "    device uint *a = (device uint *)(base + j.args);\n"
+    "    a[0] = sum; a[1] = 1u; a[2] = 1u;\n"
+    "}\n";
+struct mmg_job { uint32_t table, n, args, offs; };
+struct mmg_run { u64 twin, args_off, tm_off, tp_off, tp_len, n; };
+static id<MTLComputePipelineState> mmg_prep_pipeline(void)
+{
+    static id<MTLComputePipelineState> p;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSError *e = nil;
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:MMG_SOURCE] options:nil error:&e];
+        id<MTLFunction> f = [l newFunctionWithName:@"mmg_prep"];
+        p = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+        if (!p) fprintf(stderr, "victory_metal: mesh merge prep did not build: %s\n", e.localizedDescription.UTF8String ?: "?");
+    });
+    return p;
+}
+static _Atomic u64 mmg_cands, mmg_runs_n, mmg_recs_n, mmg_drawn, mmg_short[4];  // short: no room in scratch, tlab, jobs; table byte
+// Where mesh ExecuteIndirects drop out of the merge (5 s line): submissions with K_MESH_MERGE, with the run table, scans with the
+// prep pipeline; then per mesh K_INDIRECT met in a scan: with a K_MESH_MERGE before it, a twin, one record, clamped, mesh
+// arguments, a pipeline, pixel arguments if the twin wants them.
+static _Atomic u64 mmg_funnel[11];
+static void mmg_present(void)
+{
+    if (!mmg_env()) return;
+    static u64 last, frames;
+    frames++;
+    u64 now = now_ns();
+    if (!last) { last = now; return; }
+    if (now - last < 5000000000ull) return;
+    last = now;
+    const double F = frames ? (double)frames : 1.0;
+    u64 c = atomic_exchange(&mmg_cands, 0), r = atomic_exchange(&mmg_runs_n, 0), n = atomic_exchange(&mmg_recs_n, 0), d = atomic_exchange(&mmg_drawn, 0);
+    fprintf(stderr, "victory_metal: mesh merge (5 s, %llu frames): %llu candidate draws (%.0f a frame), %llu runs drawn as one (%llu planned) holding %llu records (%.0f draws a frame saved); short of scratch %llu, tlab %llu, jobs %llu, bad table byte %llu\n",
+            frames, c, c / F, d, r, n, (n - r) / F, atomic_exchange(&mmg_short[0], 0), atomic_exchange(&mmg_short[1], 0),
+            atomic_exchange(&mmg_short[2], 0), atomic_exchange(&mmg_short[3], 0));
+    u64 fu[11];
+    for (int q = 0; q < 11; q++) fu[q] = atomic_exchange(&mmg_funnel[q], 0);
+    fprintf(stderr, "victory_metal: mesh merge funnel: submissions with K_MESH_MERGE %llu, with a run table %llu, scans with prep %llu; mesh indirects in scans %llu, after a K_MESH_MERGE %llu, with a twin %llu, one record %llu, clamped %llu, mesh args %llu, pipeline %llu, pixel args %llu\n",
+            fu[0], fu[1], fu[2], fu[3], fu[4], fu[5], fu[6], fu[7], fu[8], fu[9], fu[10]);
+    frames = 0;
 }
 
 // Indirect records are clamped on the GPU before they run, as the D3D12
@@ -4854,7 +5006,7 @@ static int clamp_ahead_op(u64 op, const u64 *cmd)
     switch (op) {
     case K_RENDER_PIPELINE: case K_RASTER: case K_VIEWPORTS: case K_SCISSORS: case K_BLEND_COLOR: case K_STENCIL_REF:
     case K_ARGS: case K_DRAW: case K_DRAW_INDEXED: case K_DRAW_MESH: case K_DRAW_GEOMETRY: case K_VERTEX_BUFFERS:
-    case K_EXPAND_RECTS_INDIRECT: case K_MESH_CV:
+    case K_EXPAND_RECTS_INDIRECT: case K_MESH_CV: case K_MESH_MERGE:
         return 1;
     case K_INDIRECT:
         return cmd[1] != 2;  // a draw, not a dispatch
@@ -5634,6 +5786,9 @@ static NTSTATUS submit(void *p)
         const u64 *pending_mesh_args = NULL;
         const int cv_lean = cv_lean_on();
         u64 cv_bound = 0; int cv_used_in_pass = 0;  // VICTORY_METAL_MESH_CV: the twin pipeline set (0: none); its pool is in use
+        int mmg_used_in_pass = 0;                   // VICTORY_METAL_MESH_MERGE: scratch made resident for the twins' table reads
+        u64 rargs_toff[4] = {0, 0, 0, 0};           // where the bound K_ARGS of each render stage went in the tlab (~0: set as bytes)
+        const u64 *rargs_src[4] = {0, 0, 0, 0};     // and its operands
         u64 cv_next = 0;                         // the K_MESH_CV just seen: the twin's vertex + pixel pipeline
         int cv_next_indexed = 0;                 // whether cv_next draws indexed triangles
         u64 cur_raster[7] = {0}, cur_blend[2] = {0}, cur_sref[2] = {0};
@@ -5661,7 +5816,7 @@ static NTSTATUS submit(void *p)
         const int reuse_render_args = reuse_render_args_on();
         const u64 *cur_rargs[4] = {0};
         u64 reused_args = 0;
-#define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rpipe_bound = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); memset(cur_rargs, 0, sizeof(cur_rargs)); cur_rvbuf_scratch = 0; pending_mesh_args = NULL; cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cv_bound = 0; cv_used_in_pass = 0; } while (0)
+#define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rpipe_bound = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); memset(cur_rargs, 0, sizeof(cur_rargs)); cur_rvbuf_scratch = 0; pending_mesh_args = NULL; cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cv_bound = 0; cv_used_in_pass = 0; mmg_used_in_pass = 0; } while (0)
 // VICTORY_METAL_MESH_CV: the title's pipeline (and any deferred mesh args under MESH_CV_LEAN) back after a twin's draws.
 #define CV_RESTORE { \
     if (render && cur_rpipe && (cv_bound || (cv_lean && cur_rpipe_bound != cur_rpipe))) { \
@@ -5728,6 +5883,7 @@ static NTSTATUS submit(void *p)
         // instead of per-call `setBytes:`.
         u64 indirect = 0, scratch_bytes = 16, tlab_bytes = 0;
         u64 rect_expands = 0, rect_scratch_bytes = 0, cv_records = 0, draw_mesh_total = 0;
+        u64 mmg_records = 0, mmg_last_args[3] = {0, 0, 0};  // VICTORY_METAL_MESH_MERGE: K_MESH_MERGEs, the last K_ARGS lengths
         // A hold anywhere in this submission selects native draws for the whole submission.
         // Depth and colour draws in it may otherwise disagree before the next present closes the gate.
         int cv_live_now = atomic_load(&cv_gate_live);
@@ -5738,6 +5894,13 @@ static NTSTATUS submit(void *p)
                 tlab_bytes += (w[i + 5] + 15) & ~15ull;
             } else if (k == K_ARGS && l == 6) {
                 tlab_bytes += (w[i + 3] + 15) & ~15ull;
+                if (w[i + 1] == 1 || w[i + 1] == 2) mmg_last_args[w[i + 1]] = w[i + 3];
+            } else if (k == K_MESH_MERGE && l == 6) {
+                // A run's table (rows, first-group and clamped-offset words, header, arguments, its job) and the twin's
+                // arguments, at most once a record.
+                mmg_records++;
+                scratch_bytes += ((w[i + 2] + w[i + 3] + 3) & ~3ull) + 8 + 64 + sizeof(struct mmg_job);
+                tlab_bytes += mmg_last_args[1] + mmg_last_args[2] + 48;
             } else if (k == K_INDIRECT && l == 17) {
                 indirect++;
                 u64 rec_bytes = (w[i + 1] == 4 || w[i + 1] == 5) ? 32 : 20;
@@ -5765,6 +5928,9 @@ static NTSTATUS submit(void *p)
         id<MTLBuffer> scratch = nil;
         int scratch_slot = -1;
         u64 *clamped_at = NULL, scratch_used = 16, indirect_seen = 0, draw_mesh_seen = 0;
+        u64 *mmg_at = NULL;    // VICTORY_METAL_MESH_MERGE: per K_INDIRECT, 1 + its run (the head), ~0 (a member), 0 (none)
+        struct mmg_run *mmg_runs = NULL;
+        u64 mmg_nruns = 0;
         u64 *cv_at = NULL;     // VICTORY_METAL_MESH_CV: per K_INDIRECT, its twin job's 64 bytes in scratch (0: none)
         u64 *cv_dm_at = NULL;  // VICTORY_METAL_MESH_CV: per K_DRAW_MESH, its twin job's 64 bytes in scratch (0: none)
         int cv_slot = -1;      // and the command buffer's pool
@@ -5796,6 +5962,12 @@ static NTSTATUS submit(void *p)
             }
             if (scratch) memset(scratch.contents, 0, 16);
             if (indirect) clamped_at = calloc(indirect, sizeof(u64));
+            if (mmg_records && mmg_env()) atomic_fetch_add(&mmg_funnel[0], 1);
+            if (indirect && mmg_records && !cv_records && mmg_env()) {
+                atomic_fetch_add(&mmg_funnel[1], 1);
+                mmg_at = calloc(indirect, sizeof(u64));
+                mmg_runs = calloc(mmg_records / 2 + 1, sizeof(struct mmg_run));
+            }
             if (cv_records && indirect) cv_at = calloc(indirect, sizeof(u64));
             if (cv_records && draw_mesh_total) cv_dm_at = calloc(draw_mesh_total, sizeof(u64));
         }
@@ -5985,6 +6157,43 @@ static NTSTATUS submit(void *p)
                 off = clamped_at ? clamped_at[k] : 0;
                 if (!off || off == ~0ull) break;
                 render_dirty = 1;
+                if (mmg_at && o[0] == 3 && mmg_at[k]) {
+                    // VICTORY_METAL_MESH_MERGE: a run's first draw draws the whole run as the twin; the others nothing.
+                    if (mmg_at[k] == ~0ull) break;
+                    struct mmg_run *mr = &mmg_runs[mmg_at[k] - 1];
+                    if (!mmg_used_in_pass) {
+                        [render useResource:scratch usage:MTLResourceUsageRead stages:MTLRenderStageMesh | MTLRenderStageFragment];
+                        mmg_used_in_pass = 1;
+                    }
+                    [render setRenderPipelineState:nbg_on() ? nbg_pick(mr->twin) : OBJ(mr->twin)];
+                    [render setMeshBuffer:tlab offset:mr->tm_off atIndex:2];
+                    if (mr->tp_len) [render setFragmentBuffer:tlab offset:mr->tp_off atIndex:2];
+                    [render drawMeshThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:mr->args_off
+                                       threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
+                                         threadsPerMeshThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
+                    atomic_fetch_add(&mmg_drawn, 1);
+                    // The title's pipeline and the run's first arguments back, for what follows.
+                    if (cur_rpipe) {
+                        [render setRenderPipelineState:nbg_on() ? nbg_pick(cur_rpipe) : OBJ(cur_rpipe)];
+                        cur_rpipe_bound = cur_rpipe;
+                    }
+                    for (int st = 1; st <= 2; st++) {
+                        if (st == 1 && !mr->tp_len) continue;
+                        const u64 *so = rargs_src[st];
+                        cur_rargs[st] = NULL;
+                        cur_rtlab[st] = 1;
+                        if (!so) continue;
+                        if (rargs_toff[st] != ~0ull) {
+                            if (st == 2) [render setMeshBufferOffset:rargs_toff[st] atIndex:2];
+                            else [render setFragmentBufferOffset:rargs_toff[st] atIndex:2];
+                        } else {
+                            if (st == 2) [render setMeshBytes:(const void *)(uintptr_t)so[1] length:so[2] atIndex:2];
+                            else [render setFragmentBytes:(const void *)(uintptr_t)so[1] length:so[2] atIndex:2];
+                            cur_rtlab[st] = 0;
+                        }
+                    }
+                    break;
+                }
                 if (o[0] == 3 && cv_render && cv_at && cv_at[k] && cv_slot >= 0) {
                     // VICTORY_METAL_MESH_CV: what the twin's compute program wrote, as triangles.
                     u64 area = cv_at[k];
@@ -6265,6 +6474,136 @@ static NTSTATUS submit(void *p)
                         }
                         dispatch_clamp_batch(compute, scratch, jobs_off, ji);
                         RESET_COMPUTE_CACHE();
+                        // VICTORY_METAL_MESH_MERGE: the runs among the draws just clamped (mmg_env notes).
+                        id<MTLComputePipelineState> mmg_p = (mmg_at && mmg_runs && tlab_ptr && mmg_now()) ? mmg_prep_pipeline() : nil;
+                        if (mmg_p) {
+                            atomic_fetch_add(&mmg_funnel[2], 1);
+                            enum { MMG_JOBS = 512 };
+                            struct mmg_job mjobs[MMG_JOBS];
+                            u64 mj = 0;
+                            const u64 *pm = NULL, *am = NULL, *ap = NULL;  // the K_MESH_MERGE before the next draw; the last mesh, pixel K_ARGS
+                            u64 r_pipe = 0, r_ds = ~0ull;
+                            int between = 1;
+                            u64 run_n = 0, run_k[256];
+                            const u64 *run_pm = NULL, *run_am[256], *run_ap[256], *run_thr = NULL;
+                            const u64 maxn = mmg_max();
+                            // Whether two K_ARGS match past their first `ud` bytes (the user data the table holds).
+#define MMG_ARGS_SAME(x, y, ud) ((x) == (y) || ((x) && (y) && (x)[2] == (y)[2] && (x)[3] == (y)[3] && (x)[4] == (y)[4] && (x)[2] >= (ud) \
+                                 && !memcmp((const uint8_t *)(uintptr_t)(x)[1] + (ud), (const uint8_t *)(uintptr_t)(y)[1] + (ud), (x)[2] - (ud))))
+#define MMG_END_RUN() do { \
+                                if (run_n >= 2) { \
+                                    const u64 n = run_n, mu = run_pm[1], pu = run_pm[2], at_m = run_pm[3], at_p = run_pm[4]; \
+                                    const u64 row = ((mu + pu + 3) & ~3ull) ? ((mu + pu + 3) & ~3ull) : 4; \
+                                    const u64 rows_at = (16 + 4 * n + 15) & ~15ull; \
+                                    const u64 table_b = (rows_at + n * row + 15) & ~15ull, offs_b = (4 * n + 15) & ~15ull; \
+                                    const u64 lm = run_am[0][2], lp = at_p != 0xffffffffull ? (run_ap[0] ? run_ap[0][2] : 0) : 0; \
+                                    const u64 tneed = ((lm + 8 + 15) & ~15ull) + (lp ? ((lp + 8 + 15) & ~15ull) : 0); \
+                                    if (at_m > lm || mu > lm || (pu && (!run_ap[0] || pu > run_ap[0][2])) \
+                                        || (at_p != 0xffffffffull && (!lp || at_p > lp))) atomic_fetch_add(&mmg_short[3], 1); \
+                                    else if (scratch_used + table_b + offs_b + 16 > scratch.length) atomic_fetch_add(&mmg_short[0], 1); \
+                                    else if (tlab_used + tneed > tlab_cap) atomic_fetch_add(&mmg_short[1], 1); \
+                                    else if (mj >= MMG_JOBS) atomic_fetch_add(&mmg_short[2], 1); \
+                                    else { \
+                                        const u64 table = scratch_used, offs = table + table_b, args = offs + offs_b; \
+                                        scratch_used = args + 16; \
+                                        uint8_t *base = (uint8_t *)scratch.contents; \
+                                        uint32_t *hdr = (uint32_t *)(base + table); \
+                                        hdr[0] = (uint32_t)n; hdr[1] = (uint32_t)row; hdr[2] = (uint32_t)rows_at; hdr[3] = (uint32_t)mu; \
+                                        uint32_t *ow = (uint32_t *)(base + offs); \
+                                        for (u64 q = 0; q < n; q++) { \
+                                            uint8_t *r = base + table + rows_at + q * row; \
+                                            if (mu) memcpy(r, (const void *)(uintptr_t)run_am[q][1], mu); \
+                                            if (pu) memcpy(r + mu, (const void *)(uintptr_t)run_ap[q][1], pu); \
+                                            ow[q] = (uint32_t)clamped_at[run_k[q]]; \
+                                            mmg_at[run_k[q]] = q ? ~0ull : mmg_nruns + 1; \
+                                        } \
+                                        u64 addr = scratch.gpuAddress + table; \
+                                        struct mmg_run *mr = &mmg_runs[mmg_nruns++]; \
+                                        mr->twin = run_pm[0]; mr->args_off = args; mr->n = n; \
+                                        mr->tm_off = tlab_used; \
+                                        memcpy(tlab_ptr + tlab_used, (const void *)(uintptr_t)run_am[0][1], at_m); \
+                                        memcpy(tlab_ptr + tlab_used + at_m, &addr, 8); \
+                                        memcpy(tlab_ptr + tlab_used + at_m + 8, (const uint8_t *)(uintptr_t)run_am[0][1] + at_m, lm - at_m); \
+                                        tlab_used += (lm + 8 + 15) & ~15ull; \
+                                        mr->tp_off = 0; mr->tp_len = 0; \
+                                        if (lp) { \
+                                            mr->tp_off = tlab_used; mr->tp_len = lp + 8; \
+                                            memcpy(tlab_ptr + tlab_used, (const void *)(uintptr_t)run_ap[0][1], at_p); \
+                                            memcpy(tlab_ptr + tlab_used + at_p, &addr, 8); \
+                                            memcpy(tlab_ptr + tlab_used + at_p + 8, (const uint8_t *)(uintptr_t)run_ap[0][1] + at_p, lp - at_p); \
+                                            tlab_used += (lp + 8 + 15) & ~15ull; \
+                                        } \
+                                        mjobs[mj++] = (struct mmg_job){(uint32_t)table, (uint32_t)n, (uint32_t)args, (uint32_t)offs}; \
+                                        atomic_fetch_add(&mmg_runs_n, 1); atomic_fetch_add(&mmg_recs_n, n); \
+                                    } \
+                                } \
+                                run_n = 0; \
+                            } while (0)
+                            for (u64 i = at + len, k = indirect_seen; i < a->words;) {
+                                u64 h = w[i], l = (h >> 16) & 0xffff, kk = h & 0xffff;
+                                if (l == 0 || PASS_SCAN_END(i, h)) break;
+                                const u64 *c = w + i + 1;
+                                if (kk == K_RENDER_PIPELINE && l == 3) {
+                                    if (c[0] != r_pipe || c[1] != r_ds) { between = 1; r_pipe = c[0]; r_ds = c[1]; }
+                                } else if (kk == K_ARGS && l == 6 && (c[0] == 1 || c[0] == 2)) {
+                                    if (c[0] == 2) am = c; else ap = c;
+                                } else if (kk == K_MESH_MERGE && l == 6) {
+                                    pm = c;
+                                } else if (kk == K_INDIRECT && l == 17) {
+                                    int cand = c[0] == 3 && pm && pm[0] && c[4] == 1 && clamped_at[k] && am && r_pipe
+                                               && (pm[4] == 0xffffffffull || ap);
+                                    if (c[0] == 3) {
+                                        int f = 3;
+                                        atomic_fetch_add(&mmg_funnel[f++], 1);
+                                        if (pm) { atomic_fetch_add(&mmg_funnel[f], 1); f++;
+                                        if (pm[0]) { atomic_fetch_add(&mmg_funnel[f], 1); f++;
+                                        if (c[4] == 1) { atomic_fetch_add(&mmg_funnel[f], 1); f++;
+                                        if (clamped_at[k]) { atomic_fetch_add(&mmg_funnel[f], 1); f++;
+                                        if (am) { atomic_fetch_add(&mmg_funnel[f], 1); f++;
+                                        if (r_pipe) { atomic_fetch_add(&mmg_funnel[f], 1); f++;
+                                        if (pm[4] == 0xffffffffull || ap) atomic_fetch_add(&mmg_funnel[f], 1); } } } } } }
+                                    }
+                                    if (cand) atomic_fetch_add(&mmg_cands, 1);
+                                    int cont = cand && run_n && !between && run_n < maxn && !memcmp(pm, run_pm, 5 * sizeof(u64))
+                                               && c[8] == run_thr[8] && c[9] == run_thr[9] && c[10] == run_thr[10]
+                                               && MMG_ARGS_SAME(am, run_am[0], pm[1]) && MMG_ARGS_SAME(ap, run_ap[0], pm[2]);
+                                    if (!cont) {
+                                        MMG_END_RUN();
+                                        if (cand) { run_pm = pm; run_thr = c; }
+                                    }
+                                    if (cand) { run_k[run_n] = k; run_am[run_n] = am; run_ap[run_n] = ap; run_n++; }
+                                    pm = NULL;
+                                    between = 0;
+                                    k++;
+                                } else if (kk != K_END_PASS && kk != K_PASS) {
+                                    between = 1;
+                                } else {
+                                    between = 1;
+                                }
+                                i += l;
+                            }
+                            MMG_END_RUN();
+#undef MMG_END_RUN
+#undef MMG_ARGS_SAME
+                            if (mj) {
+                                u64 jobs_at = (scratch_used + 15) & ~15ull;
+                                if (jobs_at + mj * sizeof(struct mmg_job) <= scratch.length) {
+                                    scratch_used = jobs_at + mj * sizeof(struct mmg_job);
+                                    memcpy((uint8_t *)scratch.contents + jobs_at, mjobs, mj * sizeof(struct mmg_job));
+                                    [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                                    [compute setComputePipelineState:mmg_p];
+                                    [compute setBuffer:scratch offset:jobs_at atIndex:0];
+                                    [compute setBuffer:scratch offset:0 atIndex:1];
+                                    [compute dispatchThreads:MTLSizeMake(mj, 1, 1) threadsPerThreadgroup:MTLSizeMake(mj < 64 ? mj : 64, 1, 1)];
+                                    RESET_COMPUTE_CACHE();
+                                } else {
+                                    // No room for the jobs: undo the runs (their heads and members draw one by one).
+                                    for (u64 q = 0; q < indirect; q++) mmg_at[q] = 0;
+                                    mmg_nruns = 0;
+                                    atomic_fetch_add(&mmg_short[2], 1);
+                                }
+                            }
+                        }
                     }
                     // GPU-side indirect RECTANGLE_LIST vertex expansion right after clamping.
                     if (rect_scratch && rect_offs) {
@@ -6696,6 +7035,8 @@ static NTSTATUS submit(void *p)
                     memcpy(tlab_ptr + toff, bytes, o[2]);
                     tlab_used += (o[2] + 15) & ~15ull;
                 }
+                if (o[0] < 4) rargs_toff[o[0]] = use_tlab ? toff : ~0ull;
+                if (o[0] < 4) rargs_src[o[0]] = o;
                 switch (o[0]) {
                 case 0:
                     if (o[3] && cur_rh[0][0] != o[3]) { [render setVertexBuffer:OBJ(o[3]) offset:0 atIndex:0]; cur_rh[0][0] = o[3]; }
@@ -7020,6 +7361,10 @@ static NTSTATUS submit(void *p)
                 if (len != 4) { ok = 0; break; }
                 cur_chain_tag = 1 + (unsigned)(o[0] & 3) * 4 + (unsigned)(o[1] & 3);
                 break;
+            case K_MESH_MERGE:
+                // VICTORY_METAL_MESH_MERGE: read where its pass begins (the run planning); nothing to do here.
+                if (len != 6) ok = 0;
+                break;
             case K_EXPAND_RECTS_INDIRECT: {
                 if (len < 9 || !render) { ok = 0; break; }
                 if (rect_scratch && rect_offs && rect_seen < rect_expands) {
@@ -7038,6 +7383,8 @@ static NTSTATUS submit(void *p)
         END_BLIT
         END_RENDER
         free(clamped_at);
+        free(mmg_at);
+        free(mmg_runs);
         free(cv_at);
         free(cv_dm_at);
         free(rect_offs);
