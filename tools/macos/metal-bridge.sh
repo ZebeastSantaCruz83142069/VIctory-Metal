@@ -528,6 +528,7 @@ static _Atomic u64 *gpu_word;
 static int ab_state = 1;
 static int ab_render_args_only;
 static int ab_twins_only;  // VICTORY_METAL_AB=<s>:twins: only the twin switches (NOBOUNDS_AB=1, NOBOUNDS_GFX_AB=1, MESH_MERGE) turn
+static int ab_clamp_only;  // VICTORY_METAL_AB=<s>:clamp_ahead: only VICTORY_METAL_CLAMP_AHEAD turns (8 Dec evening)
 static u64 ab_t0, ab_presents, ab_gpu0, ab_phase;
 static _Atomic u64 ab_gpu_ns;  // GPU time of the completed title command buffers (gpu_word is read and reset elsewhere)
 // VICTORY_METAL_NOBOUNDS_AB (defined below): ab_present reports its twin counts each phase.
@@ -544,15 +545,16 @@ static int ab_period(void)
         const char *target = e ? strchr(e, ':') : NULL;
         ab_render_args_only = target && !strcmp(target, ":render_args");
         ab_twins_only = target && !strcmp(target, ":twins");
+        ab_clamp_only = target && !strcmp(target, ":clamp_ahead");
         v = e ? atoi(e) : 0;
         if (v < 0) v = 0;
     }
     return v;
 }
 // Whether an A/B switch keeps the value it was set to now (1) or is off for this phase (0).
-static int ab_keep(void) { return !ab_period() || ab_render_args_only || ab_twins_only || ab_state; }
+static int ab_keep(void) { return !ab_period() || ab_render_args_only || ab_twins_only || ab_clamp_only || ab_state; }
 // The same for the twin switches, which also turn under VICTORY_METAL_AB=<s>:twins (the others keep their values there).
-static int ab_twin_keep(void) { return !ab_period() || ab_render_args_only || ab_state; }
+static int ab_twin_keep(void) { return !ab_period() || ab_render_args_only || ab_clamp_only || ab_state; }
 static void ab_present(void)
 {
     if (!ab_period()) return;
@@ -4963,7 +4965,7 @@ static int clamp_ahead_on(void)
 {
     static int on = -1;
     if (on < 0) { const char *e = getenv("VICTORY_METAL_CLAMP_AHEAD"); on = e && strcmp(e, "0") != 0; }
-    return on && ab_keep();
+    return on && (ab_period() && ab_clamp_only ? ab_state : ab_keep());
 }
 // VICTORY_METAL_CV_AHEAD=1 (needs VICTORY_METAL_CLAMP_AHEAD=1; VICTORY_METAL_MESH_CV).
 static _Atomic u64 cv_ahead_skips;
