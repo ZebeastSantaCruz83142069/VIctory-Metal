@@ -382,6 +382,30 @@ No GPU errors or page faults in any of them, and loads took as long. Two related
   the copy. `VICTORY_METAL_COPY_SUBS=1` makes only the copied subresource the GPU's. It records that memory's hash, so a
   later title write there uploads again.
 
+## Black surfaces for one frame while walking (9 December)
+
+Walking, a wall panel, a window, a strip at the screen's edge or a body went black for exactly one frame, then sharp.
+`VICTORY_METAL_FRAME_DUMP=<dir>[,<width>]` (bridge, off by default) writes every shown frame small while `<dir>/on`
+exists, so such frames can be counted (harness `dumpscore.py`: an 8x8 block darker than 18 between two frames brighter
+than 40). Three causes in how a title texture reaches the GPU, each a switch, off by default:
+
+- **Levels asked for later** (`VICTORY_METAL_EAGER_MIPS=all`): a texture is uploaded down to the finest level a view
+  has asked for; the title views it coarse first and moves the view finer as the camera nears, and that level's first
+  upload went in behind work that already read the new view. `all` uploads every level the title has written at the
+  first upload. Late first uploads 17-64 a frame -> 0, 4-8 MB a frame more, no fps cost.
+- **Eviction** (`VICTORY_METAL_EVICT=off|<total MB>[,<min age frames>[,<unused MB>]]`; unset 3072,30,256): above
+  3 GB of title textures (a walk keeps 6.9 GB live), or above 256 MB that no heap slot names, every texture no slot
+  named for 30 frames (3 s here) was dropped and made again from the title's memory when it came back into view.
+  `VICTORY_METAL_EVICT_STATS=1` logs evicted and re-made counts every 300 frames. The unused limit was fixed at 256 MB,
+  so a larger total alone did little: at 12288,600 an 11-minute play still dropped 54,775 textures (14 GB) and made
+  7,361 of them again. The third value sets it; given a total, it defaults to half the total.
+- **Entries written before the upload** (`VICTORY_METAL_VIEW_HOLD=1`, `count` only counts): heap slots are mirrored at
+  each submission, at once, while the GPU still runs earlier submissions that read the same slots, and a texture's
+  upload goes in after them. With the hold, a slot's new entry that names a texture still to upload (never uploaded,
+  or a finer level asked for) keeps the old entry while GPU work is queued, and the new one is copied in by the GPU
+  right after the submission's uploads; later writes to that slot follow its copy. A world load held ~3,300 such
+  entries in 300 frames.
+
 ## Compute without the converter's bounds checks, and guarded writes (5-6 December)
 
 `VICTORY_METAL_NOBOUNDS_AB=2` binds a twin of every title compute pipeline that was converted without the converter's
