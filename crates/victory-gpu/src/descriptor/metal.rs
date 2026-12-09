@@ -28,7 +28,8 @@
 //! descriptors) and found no buffer view at computed indices.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
@@ -61,6 +62,190 @@ pub(crate) unsafe fn write_entry(dst: *mut Entry, entry: Entry) {
     words[1].store(entry.view, Ordering::Release);
     words[0].store(entry.gpu, Ordering::Release);
     words[2].store(entry.metadata, Ordering::Release);
+}
+
+/// `VICTORY_METAL_VIEW_HOLD=1` (off by default; `count`: only counts; 9 Dec): a slot's new entry that views a
+/// texture whose upload is not encoded yet (made at this submission, or a finer level than any uploaded that a view
+/// now asks for) is not written into the heap at once while the GPU still has work queued: that work reads the slot
+/// too, and sampled the new texture before its data reached it (black, or a level never uploaded, for a frame;
+/// walking, a wall panel or a body went black for one frame, then sharp). The slot keeps its old entry, and the new
+/// one is copied in on the GPU right after the submission's uploads ([`take_held`], `metal::queue::upload_viewed`).
+/// A later write to a slot whose copy has not run yet goes the same way, so the slot's writes keep their order.
+/// Every mode counts, every 300 frames: entries naming a texture still to upload while GPU work was queued (new
+/// textures, finer levels), entries held, held behind an earlier hold, and copies made.
+fn view_hold_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_METAL_VIEW_HOLD") {
+            Ok(v) if v.trim() == "count" => 2,
+            Ok(v) if crate::switch::value_is_on(Some(std::ffi::OsStr::new(v.trim()))) => 1,
+            _ => 0,
+        };
+        if mode != 0 {
+            tracing::info!(
+                count_only = mode == 2,
+                "VICTORY_METAL_VIEW_HOLD: entries naming a texture still to upload are written on the GPU after its upload"
+            );
+        }
+        mode
+    })
+}
+
+/// A held entry: the heap (its address, entries buffer and entries), the slot and the entry.
+struct Held {
+    handle: Handle,
+    entries: usize,
+    entry: Entry,
+}
+
+/// Held entries not yet in a submission, by (heap address, slot).
+static HELD: Mutex<Option<HashMap<(usize, u32), Held>>> = Mutex::new(None);
+static HAS_HELD: AtomicBool = AtomicBool::new(false);
+/// Slots whose held entry's copy is in a submission, with the token that covers it.
+static HELD_SLOTS: Mutex<Option<HashMap<(usize, u32), u64>>> = Mutex::new(None);
+/// Held plus in-flight slots (an upper bound, cleared as copies finish): 0 skips the locks.
+static HELD_ANY: AtomicUsize = AtomicUsize::new(0);
+/// New textures and finer levels still to upload with GPU work queued, held, rewritten while held, held behind a
+/// copy, copies.
+static HOLD_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static HOLD_LOGGED: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_METAL_VIEW_HOLD`: whether `entry` for slot `index` of heap `me` waits for the GPU (true: not written).
+fn hold_entry(me: usize, handle: Handle, entries: *mut Entry, index: u32, entry: Entry, tex: Option<&Arc<crate::metal::texture::MetalTexture>>) -> bool {
+    let mode = view_hold_mode();
+    if mode == 0 {
+        return false;
+    }
+    let (awaits, first) = tex.map_or((false, false), |t| crate::metal::texture::awaits_upload(t));
+    let any = HELD_ANY.load(Ordering::Acquire) != 0;
+    if !awaits && !any {
+        return false;
+    }
+    if any {
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = held.as_mut().and_then(|m| m.get_mut(&(me, index))) {
+            h.entry = entry;
+            HOLD_COUNTS[3].fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+    }
+    let in_flight = any && {
+        let slots = HELD_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        slots.as_ref().and_then(|m| m.get(&(me, index))).is_some_and(|&token| !crate::metal::queue::token_finished(token))
+    };
+    if !awaits && !in_flight {
+        return false;
+    }
+    let busy = !crate::metal::queue::token_finished(crate::metal::queue::pending_token());
+    if awaits && busy {
+        HOLD_COUNTS[if first { 0 } else { 1 }].fetch_add(1, Ordering::Relaxed);
+    }
+    if mode == 2 || !(busy || in_flight) {
+        return false;
+    }
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    held.get_or_insert_with(HashMap::new).insert((me, index), Held { handle, entries: entries as usize, entry });
+    HELD_ANY.fetch_add(1, Ordering::AcqRel);
+    HAS_HELD.store(true, Ordering::Release);
+    HOLD_COUNTS[if in_flight { 4 } else { 2 }].fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Whether held entries wait for a submission ([`take_held`]).
+pub(crate) fn has_held() -> bool {
+    HAS_HELD.load(Ordering::Acquire)
+}
+
+/// The held entries' copies, recorded into `stream` after its uploads: their staging memory (released frames on
+/// when dropped) and slots, for [`held_enqueued`].
+pub(crate) struct HeldCopies {
+    _staging: Ours,
+    slots: Vec<(usize, u32)>,
+}
+
+/// `VICTORY_METAL_VIEW_HOLD`: records the held entries' copies into their heaps at the end of `stream` (the
+/// submission's uploads), then a barrier. If no staging memory can be had, writes them now instead.
+pub(crate) fn take_held(stream: &mut crate::metal::Stream) -> Option<HeldCopies> {
+    if view_hold_mode() != 0 {
+        let frame = crate::frame::current();
+        let last = HOLD_LOGGED.load(Ordering::Relaxed);
+        if frame >= last + 300 && HOLD_LOGGED.compare_exchange(last, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            let c: Vec<u64> = HOLD_COUNTS.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
+            tracing::info!(
+                "VICTORY_METAL_VIEW_HOLD frame {frame}: entries naming a texture still to upload with GPU work queued: {} new textures, {} finer levels; held {}, rewritten while held {}, held behind a copy {}, copies {}",
+                c[0], c[1], c[2], c[3], c[4], c[5]
+            );
+        }
+    }
+    if !has_held() {
+        return None;
+    }
+    let held: Vec<((usize, u32), Held)> = {
+        let mut h = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        HAS_HELD.store(false, Ordering::Release);
+        h.as_mut().map(|m| m.drain().collect()).unwrap_or_default()
+    };
+    if held.is_empty() {
+        return None;
+    }
+    let size = std::mem::size_of::<Entry>();
+    let Some(staging) = Ours::new((held.len() * size).next_multiple_of(1 << 16)) else {
+        for ((_, index), h) in &held {
+            // SAFETY: the heap's entries (a dropped heap's held entries are forgotten first, `forget_held`).
+            unsafe { write_entry((h.entries as *mut Entry).add(*index as usize), h.entry) };
+        }
+        HELD_ANY.fetch_sub(held.len().min(HELD_ANY.load(Ordering::Acquire)), Ordering::AcqRel);
+        return None;
+    };
+    let mut slots = Vec::with_capacity(held.len());
+    for (i, ((heap, index), h)) in held.iter().enumerate() {
+        // SAFETY: inside the staging memory of ours sized above.
+        unsafe { staging.at.add(i * size).cast::<Entry>().write_unaligned(h.entry) };
+        stream.copy((staging.handle(), (i * size) as u64), (h.handle, u64::from(*index) * size as u64), size as u64);
+        slots.push((*heap, *index));
+    }
+    stream.barrier();
+    HOLD_COUNTS[5].fetch_add(held.len() as u64, Ordering::Relaxed);
+    Some(HeldCopies { _staging: staging, slots })
+}
+
+/// The held copies are in the submission `token` covers: later writes to their slots wait for it to run.
+pub(crate) fn held_enqueued(copies: HeldCopies, token: u64) {
+    let mut slots = HELD_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let m = slots.get_or_insert_with(HashMap::new);
+    let before = m.len();
+    m.retain(|_, t| !crate::metal::queue::token_finished(*t));
+    let finished = before - m.len();
+    for k in copies.slots {
+        if m.insert(k, token).is_some() {
+            // Counted once already.
+            HELD_ANY.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    if finished > 0 {
+        HELD_ANY.fetch_sub(finished.min(HELD_ANY.load(Ordering::Acquire)), Ordering::AcqRel);
+    }
+}
+
+/// A heap going away: its held entries are dropped (their copies already in submissions write a buried buffer).
+fn forget_held(me: usize) {
+    if HELD_ANY.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut gone = 0;
+    if let Some(m) = HELD.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        let before = m.len();
+        m.retain(|(h, _), _| *h != me);
+        gone += before - m.len();
+    }
+    if let Some(m) = HELD_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        let before = m.len();
+        m.retain(|(h, _), _| *h != me);
+        gone += before - m.len();
+    }
+    if gone > 0 {
+        HELD_ANY.fetch_sub(gone.min(HELD_ANY.load(Ordering::Acquire)), Ordering::AcqRel);
+    }
 }
 
 /// Sentinel stored in `MetalHeap::keys` by [`forget_uses`] so `mirror` still
@@ -645,6 +830,7 @@ impl MetalHeap {
             None => unwritten(self.sampler),
         };
         let new_tex = meta.texture;
+        let hold_tex = if view_hold_mode() != 0 { new_tex.clone() } else { None };
         let new_depth = meta.depth;
         let new_texback = meta.texback;
         let wrap_id = meta.wrap_id;
@@ -702,8 +888,11 @@ impl MetalHeap {
             self.texback_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
             self.texback_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
         }
-        // SAFETY: inside our entries.
-        unsafe { write_entry(self.entries.add(idx_u), entry) };
+        let me = self as *const MetalHeap as usize;
+        if !hold_entry(me, self.handle, self.entries, index, entry, hold_tex.as_ref()) {
+            // SAFETY: inside our entries.
+            unsafe { write_entry(self.entries.add(idx_u), entry) };
+        }
         if let Some((_, addresses, _)) = &self.memory {
             // SAFETY: the view addresses hold 16 bytes per slot.
             unsafe { addresses.at.cast::<[u32; 4]>().add(idx_u).write(words) };
@@ -993,6 +1182,7 @@ impl Drop for MetalHeap {
         if let Some(live) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             live.remove(&self_addr);
         }
+        forget_held(self as *const MetalHeap as usize);
         // The page table writes pairs into the entries: no longer.
         if let Some((table, _, _)) = &self.memory {
             pages::forget(table);

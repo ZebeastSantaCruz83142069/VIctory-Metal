@@ -660,7 +660,7 @@ fn upload_viewed() {
     let frame = crate::frame::current();
     let full = *refreshed != Some(frame);
     let midframe = !full && super::texture::midframe_due();
-    if !full && !midframe && !super::texture::has_untried() && !super::texture::has_noticed() {
+    if !full && !midframe && !super::texture::has_untried() && !super::texture::has_noticed() && !crate::descriptor::metal::has_held() {
         return;
     }
     if super::metal().is_none() {
@@ -675,9 +675,14 @@ fn upload_viewed() {
     } else {
         super::texture::refresh_untried(frame, &mut uploads)
     };
+    // VICTORY_METAL_VIEW_HOLD: the entries held for these uploads, copied in after them.
+    let held = crate::descriptor::metal::take_held(&mut uploads);
     UPLOAD_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     if !uploads.is_empty() {
         enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging });
+    }
+    if let Some(held) = held {
+        crate::descriptor::metal::held_enqueued(held, pending_token());
     }
     *refreshed = Some(frame);
 }

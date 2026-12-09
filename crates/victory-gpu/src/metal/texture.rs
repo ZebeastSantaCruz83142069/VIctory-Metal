@@ -701,6 +701,16 @@ pub(crate) fn add_slot(t: &Arc<MetalTexture>) {
     }
 }
 
+/// `VICTORY_METAL_VIEW_HOLD`: whether `t` has an upload still to encode that a view now needs (never tried, or a
+/// finer level asked for), and whether it is its first.
+pub(crate) fn awaits_upload(t: &MetalTexture) -> (bool, bool) {
+    if t.target || t.layout.is_none() || t.gpu_written.load(Ordering::Relaxed) {
+        return (false, false);
+    }
+    let first = !t.tried.load(Ordering::Acquire);
+    (first || t.needs_mip_upload.load(Ordering::Acquire), first)
+}
+
 /// Records that a live descriptor-heap slot stopped viewing `t`.
 pub(crate) fn remove_slot(t: &MetalTexture) {
     if !t.target {
