@@ -777,7 +777,8 @@ static void mmg_present(void);  // VICTORY_METAL_MESH_MERGE=1 (below the command
 // VICTORY_AMBIENT_TRACE=1 (diagnostics, off by default; 8 Dec night): counts the stand-in light's passes (K_AMBIENT, by
 // kind: keep, mean, place, gather, raise, air, hold) between presents and logs each present whose count of keepings or
 // of raises (the pass that writes the light image) is not one, or whose raise had no depth (every texel the mean), with
-// the wall-clock time, to set beside captures of frames whose shade went black. Also a line every 300 presents.
+// the wall-clock time, to set beside captures of frames whose shade went black. Also a line every 300 presents with
+// how many had each count of keepings and raises. Counts from the first present with a keeping.
 static _Atomic unsigned amb_seen[8];
 static void amb_present(void)
 {
@@ -786,8 +787,16 @@ static void amb_present(void)
     if (!on) return;
     unsigned n[8];
     for (int i = 0; i < 8; i++) n[i] = atomic_exchange(&amb_seen[i], 0);
+    // Counted from the first present with a keeping (loading screens have none).
+    static int started;
+    if (!started) {
+        if (!n[0]) return;
+        started = 1;
+    }
     static unsigned long long presents, odd;
+    static unsigned hist[3][3];  // keepings 0, 1, 2+ by raises 0, 1, 2+ since the last summary
     presents++;
+    hist[n[0] < 2 ? n[0] : 2][n[4] < 2 ? n[4] : 2]++;
     struct timeval tv;
     gettimeofday(&tv, NULL);
     if (n[0] != 1 || n[4] != 1 || n[7]) {
@@ -796,8 +805,12 @@ static void amb_present(void)
             fprintf(stderr, "victory_metal: AMBIENT_TRACE present %llu at %.3f: keep %u mean %u place %u gather %u raise %u (%u without depth) air %u hold %u\n",
                     presents, tv.tv_sec + tv.tv_usec / 1e6, n[0], n[1], n[2], n[3], n[4], n[7], n[5], n[6]);
     }
-    if (presents % 300 == 0)
-        fprintf(stderr, "victory_metal: AMBIENT_TRACE %llu presents, %llu odd ones, at %.3f\n", presents, odd, tv.tv_sec + tv.tv_usec / 1e6);
+    if (presents % 300 == 0) {
+        fprintf(stderr, "victory_metal: AMBIENT_TRACE %llu presents, %llu odd ones, at %.3f; last 300 by keepings/raises: "
+                "0/0 %u 0/1 %u 0/2+ %u 1/0 %u 1/1 %u 1/2+ %u 2+/0 %u 2+/1 %u 2+/2+ %u\n", presents, odd, tv.tv_sec + tv.tv_usec / 1e6,
+                hist[0][0], hist[0][1], hist[0][2], hist[1][0], hist[1][1], hist[1][2], hist[2][0], hist[2][1], hist[2][2]);
+        memset(hist, 0, sizeof(hist));
+    }
 }
 
 static u64 now_ns(void)
@@ -4145,17 +4158,22 @@ static const char *AMBIENT_SOURCE =
     "    uint2 lo = uint2(float2(at) * float2(s.width, s.height) / float2(CX, CY));\n"
     "    uint2 hi = min(max(uint2(float2(at + 1u) * float2(s.width, s.height) / float2(CX, CY)), lo + 1u), uint2(s.width, s.height));\n"
     "    uint2 step = max((hi - lo + 15u) / 16u, uint2(1u));\n"
-    "    float count = 0.0f;\n"
+    "    float count = 0.0f, lit = 0.0f;\n"
     "    for (uint y = lo.y; y < hi.y; y += step.y)\n"
     "        for (uint x = lo.x; x < hi.x; x += step.x) {\n"
     "            float3 c = radiance.read(uint2(x, y)).xyz;\n"
     "            bool sane = c.x >= 0.0f && c.y >= 0.0f && c.z >= 0.0f && c.x < 65100.0f && c.y < 65100.0f && c.z < 65100.0f;\n"
     "            if (!sane) c = float3(0.0f);\n"
+    "            lit += luma(c) > 1e-6f ? 1.0f : 0.0f;\n"
     "            sum += c / max(1.0f, luma(c) / 20.0f);\n"
     "            count += 1.0f;\n"
     "        }\n"
     "    float3 now = sum / max(count, 1.0f);\n"
     "    float4 had = cells[at.y * CX + at.x];\n"
+    // A cell with no light at all this frame keeps what it had: the frame after a camera cut the title's radiance image
+    // can still be empty, and the points gathered from empty cells (and so the light, clamped to a multiple of theirs)
+    // came out zero, which left everything in shade at the floor's light for that frame (black porches and walls).
+    "    if (lit == 0.0f && had.w > 0.0f) return;\n"
     "    float keep = had.w > 0.0f ? exp(-s.dt * 1000.0f / STEADY_MS) : 0.0f;\n"
     "    cells[at.y * CX + at.x] = float4(mix(now, had.xyz, keep), 1.0f);\n"
     "#else\n"

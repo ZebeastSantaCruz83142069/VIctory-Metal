@@ -450,8 +450,8 @@ stand-in's own causes:
 
 | Switch | What it does |
 |---|---|
-| `VICTORY_AMBIENT_STEADY=<trail ms>[,<sky rise s>,<sky fall s>]` | Each cell is the mean of its whole area (at most 16x16 reads) and follows it with a time constant of `<trail ms>` (300); the outdoors share rises by `<sky rise s>` (1) and falls by `<sky fall s>` (20; 1 and 4 before). Off by default. |
-| `VICTORY_AMBIENT_TRACE=1` | Diagnostics, off by default: counts the stand-in's passes between presents and logs each present without exactly one keeping and one raise, or whose raise had no depth, with the wall-clock time (`AMBIENT_TRACE present ...`), to set beside captures of black frames. |
+| `VICTORY_AMBIENT_STEADY=<trail ms>[,<sky rise s>,<sky fall s>]` | Each cell is the mean of its whole area (at most 16x16 reads) and follows it with a time constant of `<trail ms>` (300); the outdoors share rises by `<sky rise s>` (1) and falls by `<sky fall s>` (20; 1 and 4 before). A cell with no light at all in a frame keeps what it had: the frame after a camera cut the title's radiance image can still be empty, and the light then fell to the floor's for that frame (everything in shade black). Off by default. |
+| `VICTORY_AMBIENT_TRACE=1` | Diagnostics, off by default: counts the stand-in's passes between presents and logs each present without exactly one keeping and one raise, or whose raise had no depth, with the wall-clock time (`AMBIENT_TRACE present ...`), to set beside captures of black frames, and every 300 presents how many had each count. Counts from the first present with a keeping. In gameplay every present has one of each (vbhd-on-1: 300 of 300). |
 
 ## Benchmark (harness, not in this repository)
 
