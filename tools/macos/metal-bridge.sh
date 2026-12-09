@@ -530,7 +530,7 @@ static int ab_state = 1;
 static int ab_render_args_only;
 static int ab_twins_only;  // VICTORY_METAL_AB=<s>:twins: only the twin switches (NOBOUNDS_AB=1, NOBOUNDS_GFX_AB=1, MESH_MERGE) turn
 static int ab_clamp_only;  // VICTORY_METAL_AB=<s>:clamp_ahead: only VICTORY_METAL_CLAMP_AHEAD turns (8 Dec evening)
-static int ab_light_only;  // VICTORY_METAL_AB=<s>:light: only the stand-in light's VICTORY_AMBIENT_WIDE and _SHINE turn (8 Dec night)
+static int ab_light_only;  // VICTORY_METAL_AB=<s>:light: only the stand-in light's VICTORY_AMBIENT_WIDE, _SHINE and _AIR turn (8 Dec night; AIR 9 Dec)
 static u64 ab_t0, ab_presents, ab_gpu0, ab_phase;
 static _Atomic u64 ab_gpu_ns;  // GPU time of the completed title command buffers (gpu_word is read and reset elsewhere)
 // VICTORY_METAL_NOBOUNDS_AB (defined below): ab_present reports its twin counts each phase.
@@ -4524,6 +4524,11 @@ static const char *AMBIENT_SOURCE =
     "                        constant AmbientSet &s [[buffer(2)]], texture3d<float, access::read_write> scattered [[texture(0)]],\n"
     "                        uint3 at [[thread_position_in_grid]]) {\n"
     "    if (at.x >= s.width || at.y >= s.height || at.z >= s.slices) return;\n"
+    // AIR_AB_OFF: the "off" library of VICTORY_METAL_AB=<s>:light when VICTORY_AMBIENT_AIR is set (9 Dec): the off
+    // phases leave what the air scatters as the title has it, so one run shows the veil with and without the bound.
+    "#ifdef AIR_AB_OFF\n"
+    "    return;\n"
+    "#endif\n"
     "    uint2 q = min(uint2((float2(at.xy) + 0.5f) / float2(s.width, s.height) * float2(PX, PY)), uint2(PX - 1u, PY - 1u));\n"
     "    uint at0 = (q.y * PX + q.x) * 3u;\n"
     "    float3 seen_there = float3(points[at0].w, points[at0 + 1u].w, points[at0 + 2u].w);\n"
@@ -4921,12 +4926,20 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
             }
         }
         // VICTORY_METAL_AB=<s>:light: the "on" phases run with WIDE and SHINE, the "off" phases without (two libraries).
-        int light_ab = extra.count && ab_period() && ab_light_only;
-        if (light_ab) fprintf(stderr, "victory_metal: VICTORY_METAL_AB=%d:light: the stand-in light's WIDE and SHINE turn each phase\n", ab_period());
+        // With VICTORY_AMBIENT_AIR=<multiple> (the Rust side's bound on what the air scatters: rooms lit by the sky's
+        // light through the probes, a veil) the off library also skips that bound (AIR_AB_OFF in ambient_air; 9 Dec).
+        NSMutableDictionary<NSString *, NSObject *> *off_extra = [NSMutableDictionary new];
+        const char *air_e = getenv("VICTORY_AMBIENT_AIR");
+        if (air_e && strtof(air_e, NULL) > 0.0f) off_extra[@"AIR_AB_OFF"] = @"1";
+        int light_ab = (extra.count || off_extra.count) && ab_period() && ab_light_only;
+        if (light_ab) fprintf(stderr, "victory_metal: VICTORY_METAL_AB=%d:light: the stand-in light's%s%s%s turn each phase\n", ab_period(),
+                              extra[@"WIDE"] ? " WIDE" : "", extra[@"SHINE"] ? " SHINE" : "",
+                              off_extra.count ? " and the air's bound (VICTORY_AMBIENT_AIR)" : "");
         static NSString *names[7] = {@"ambient_keep", @"ambient_mean", @"ambient_place", @"ambient_gather", @"ambient_raise", @"ambient_air", @"ambient_hold"};
         for (int variant = 0; variant < (light_ab ? 2 : 1); variant++) {
             NSMutableDictionary<NSString *, NSObject *> *macros = ambient_macros ? [ambient_macros mutableCopy] : [NSMutableDictionary new];
             if (variant == 0) [macros addEntriesFromDictionary:extra];
+            else [macros addEntriesFromDictionary:off_extra];
             MTLCompileOptions *ambient_options = nil;
             if (macros.count) {
                 ambient_options = [MTLCompileOptions new];

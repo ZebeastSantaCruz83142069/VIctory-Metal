@@ -204,6 +204,10 @@ from these findings, all off by default and keyed into the shader cache (`Option
   batch after N reads, a branch on `groupId.x == 0xFFFFFFFF` (no dispatch reaches it) to a store, to the host's null
   raw UAV, of the XOR of the values written since the last boundary. Only where the program already takes views
   from the heap. Per dispatch at N = 16: the skinning 103 -> 88 us, `0a4eca09` -21 %, `5cf00dc3` +49 % (rare).
+  On the 26 heaviest single dispatches at 1280x720 outdoors (9 December, per-program twins in one run,
+  `VICTORY_METAL_GPU_TIMES=4`, ~1,900 frames): `CS_ShadowRenderTiledCascadesAlphaCB` 6,500 -> 6,390 us (-1.7 %),
+  `CS_ShadowRenderTiledCascadesCB` 359 -> 519 us (+44 %), the other 19 measured within 2 %: about 0.07 ms a frame
+  in all, so no program list was adopted.
 - `VICTORY_LEGACY_FCMP=1` (bit 24): legacy multiplies test their operands for zero with float compares, which read
   denormals as zero on this GPU; the same bits as the exponent tests on the GPU for 225 edge-case operand pairs
   (`valu_tests`).
@@ -270,6 +274,10 @@ per-draw cost (~12 ms a frame in the cell) is therefore a floor until the title 
 dispatches is pointless for the same reason: a dispatch costs 0.07 us when nothing orders them.
 
 `VICTORY_RAY_SKIP=probes` (leaving out the screen-probe ray dispatches as well) measured -0.75 %: noise, not adopted.
+`VICTORY_RAY_SKIP=...,probe_resolve` (leaving out `CS_ScreenProbes_TemporalResolve*`, 2.6 ms a dispatch at
+1280x720, whose `LIGHT` the stand-in light overwrites) measured +0.75 % outdoors (-0.1..+1.1, 10 pairs) and +1.8 %
+indoors (-8.5..+18, 11 pairs) in 9 December in-run A/Bs: it only applies in frames where the BVH builder is
+held back. Not adopted until a picture pair (one capture on each side) shows nothing else reads its outputs.
 
 **Shadow passes at half rate** (`VICTORY_METAL_PASS_SKIP=<WxH>/<n>[@<k>],...` or `shadows[/<n>[@<k>]]`, off by
 default; `shadows/2` names the six sizes below and staggers their kept frames so that no frame is much heavier): depth-only render passes
@@ -433,7 +441,8 @@ Two bridge switches, both off by default, address them:
 | `VICTORY_AMBIENT_SHINE=<gain>[,<top>]` | Needs `VICTORY_AMBIENT_SKYVIS`. Outdoors (its sky share), where a reflecting surface sees the sky (the same horizon search, from the depth the raise read last, which the bridge binds to the hold) and by its facing (1 up, 0.5 a wall), the reflection keeps `<gain>` of the title's own value, colour included, up to `<top>` (2) times the sky dome's mean, instead of the hold's cap. Indoors and under cover the hold is as before. |
 
 `VICTORY_METAL_AB=<s>:light` turns only these two each phase (the bridge builds the stand-in's kernels with and
-without them), so a still camera gives pictures of the same scene with and without; each `ab phase` line now ends
+without them; with `VICTORY_AMBIENT_AIR=<multiple>` set, the off phases also skip the air's bound, the cap on the
+veil the sky-lit probes put on a room's air), so a still camera gives pictures of the same scene with and without; each `ab phase` line now ends
 with the phase's end on the wall clock (`ends <epoch s>`), to match screen captures to phases by their file times.
 
 ### Flicker
