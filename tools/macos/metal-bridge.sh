@@ -1836,6 +1836,134 @@ static void ambient_report_present(void)
     }
 }
 
+// VICTORY_METAL_FRAME_DUMP=<dir>[,<width>] (off by default; diagnostics, 9 Dec): while the file <dir>/on exists
+// (looked for twice a second), every presented frame as the window shows it, less the FPS counter (the plane and
+// the overlay over it, unsharpened), scaled to <width> pixels wide (480; the height keeps the plane's shape), is
+// appended to <dir>/frames.raw: a 32-byte header ("VFD1", width and height as uint32_t, the frame number and the
+// present's wall-clock time in ns as u64, 4 spare bytes), then width x height BGRA bytes. Screen captures get one
+// frame or two a second while the GPU is busy; this gets every one, to count frames unlike both neighbours
+// (one-frame flashes). The file is closed when <dir>/on goes; the harness scores and removes it.
+enum { FD_RING = 6 };
+static struct {
+    int state;  // 0 unread, 1 off, 2 on
+    char on_path[1024], raw_path[1024];
+    uint32_t width, ring_w, ring_h;
+    double looked_at;
+    int active;
+    _Atomic int in_flight[FD_RING];
+    u64 next;
+    FILE *file;
+    _Atomic u64 written, dropped;
+} fd_dump;
+static id<MTLTexture> fd_ring[FD_RING];
+static dispatch_queue_t fd_writer;
+
+static int frame_dump_wanted(void)
+{
+    if (fd_dump.state == 0) {
+        fd_dump.state = 1;
+        const char *v = getenv("VICTORY_METAL_FRAME_DUMP");
+        const char *comma = v ? strchr(v, ',') : NULL;
+        size_t n = v ? (comma ? (size_t)(comma - v) : strlen(v)) : 0;
+        if (n > 0 && n < 900) {
+            snprintf(fd_dump.on_path, sizeof(fd_dump.on_path), "%.*s/on", (int)n, v);
+            snprintf(fd_dump.raw_path, sizeof(fd_dump.raw_path), "%.*s/frames.raw", (int)n, v);
+            int w = comma ? atoi(comma + 1) : 0;
+            fd_dump.width = w >= 64 && w <= 1920 ? (uint32_t)w & ~1u : 480;
+            fd_writer = dispatch_queue_create("victory frame dump", DISPATCH_QUEUE_SERIAL);
+            fd_dump.state = 2;
+            fprintf(stderr, "victory_metal: VICTORY_METAL_FRAME_DUMP: frames %u wide into %s while %s exists\n",
+                    fd_dump.width, fd_dump.raw_path, fd_dump.on_path);
+        }
+    }
+    if (fd_dump.state != 2) return 0;
+    double now = CACurrentMediaTime();
+    if (now - fd_dump.looked_at >= 0.5) {
+        fd_dump.looked_at = now;
+        int was = fd_dump.active;
+        fd_dump.active = access(fd_dump.on_path, F_OK) == 0;
+        if (was != fd_dump.active) {
+            fprintf(stderr, "victory_metal: VICTORY_METAL_FRAME_DUMP %s (%llu frames written, %llu dropped so far)\n",
+                    fd_dump.active ? "on" : "off", (unsigned long long)atomic_load(&fd_dump.written),
+                    (unsigned long long)atomic_load(&fd_dump.dropped));
+            if (!fd_dump.active)
+                dispatch_async(fd_writer, ^{
+                    if (fd_dump.file) { fclose(fd_dump.file); fd_dump.file = NULL; }
+                });
+        }
+    }
+    return fd_dump.active;
+}
+
+// Draws the plane (and the overlay over it) into the next small shared texture behind everything before it, and
+// on completion queues its bytes for the file. A slot still in flight drops the frame (counted).
+static void frame_dump(id<MTLCommandBuffer> commands, struct present_args *a, id<MTLRenderPipelineState> pipeline)
+{
+    id<MTLTexture> plane = OBJ(a->texture);
+    if (!plane.width || !plane.height) return;
+    uint32_t w = fd_dump.width, h = (uint32_t)((u64)w * plane.height / plane.width) & ~1u;
+    if (h < 16) return;
+    if (fd_dump.ring_w != w || fd_dump.ring_h != h) {
+        for (int i = 0; i < FD_RING; i++) fd_ring[i] = nil;  // in-flight ones live on in their blocks
+        fd_dump.ring_w = w; fd_dump.ring_h = h;
+    }
+    int slot = (int)(fd_dump.next % FD_RING);
+    if (atomic_load(&fd_dump.in_flight[slot])) { atomic_fetch_add(&fd_dump.dropped, 1); return; }
+    if (!fd_ring[slot]) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                       width:w height:h mipmapped:NO];
+        td.storageMode = MTLStorageModeShared;
+        td.usage = MTLTextureUsageRenderTarget;
+        fd_ring[slot] = [device newTextureWithDescriptor:td];
+        if (!fd_ring[slot]) return;
+    }
+    fd_dump.next++;
+    id<MTLTexture> small = fd_ring[slot];
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = small;
+    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [commands renderCommandEncoderWithDescriptor:pass];
+    // After the present's own pass (which waited for everything before it), and before the next frame's work
+    // overwrites the plane.
+    [enc waitForFence:fence beforeStages:MTLRenderStageFragment];
+    [enc setRenderPipelineState:pipeline];
+    [enc setFragmentTexture:plane atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    if (a->overlay && overlay_pipeline) {
+        [enc setRenderPipelineState:overlay_pipeline];
+        [enc setFragmentTexture:OBJ(a->overlay) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    }
+    [enc updateFence:fence afterStages:MTLRenderStageFragment];
+    [enc endEncoding];
+    atomic_store(&fd_dump.in_flight[slot], 1);
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    u64 frame = a->frame, at = (u64)ts.tv_sec * 1000000000ull + (u64)ts.tv_nsec;
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        size_t bytes = (size_t)w * h * 4;
+        uint8_t *buf = done.status == MTLCommandBufferStatusCompleted ? malloc(32 + bytes) : NULL;
+        if (!buf) {
+            atomic_store(&fd_dump.in_flight[slot], 0);
+            atomic_fetch_add(&fd_dump.dropped, 1);
+            return;
+        }
+        uint32_t spare = 0;
+        memcpy(buf, "VFD1", 4); memcpy(buf + 4, &w, 4); memcpy(buf + 8, &h, 4);
+        memcpy(buf + 12, &frame, 8); memcpy(buf + 20, &at, 8); memcpy(buf + 28, &spare, 4);
+        [small getBytes:buf + 32 bytesPerRow:(NSUInteger)w * 4 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+        atomic_store(&fd_dump.in_flight[slot], 0);
+        dispatch_async(fd_writer, ^{
+            // A frame finishing after <dir>/on went does not start the file again.
+            if (!fd_dump.file && access(fd_dump.on_path, F_OK) == 0) fd_dump.file = fopen(fd_dump.raw_path, "ab");
+            if (fd_dump.file && fwrite(buf, 1, 32 + bytes, fd_dump.file) == 32 + bytes) atomic_fetch_add(&fd_dump.written, 1);
+            else atomic_fetch_add(&fd_dump.dropped, 1);
+            free(buf);
+        });
+    }];
+}
+
 static NTSTATUS present(void *p)
 {
     cv_gate_present();
@@ -1933,6 +2061,7 @@ static NTSTATUS present(void *p)
         }
         [encoder updateFence:fence afterStages:MTLRenderStageFragment];
         [encoder endEncoding];
+        if (pipeline && frame_dump_wanted()) frame_dump(commands, a, pipeline);
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             if (done.status == MTLCommandBufferStatusError) {
                 static _Atomic u64 psaid;
