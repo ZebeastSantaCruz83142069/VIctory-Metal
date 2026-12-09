@@ -268,10 +268,15 @@ Mesh pipelines are not supported in indirect command buffers, and one object thr
 groups, so there is no way to hand the title's draws to the GPU in one go. The title issues ~3,100 mesh
 ExecuteIndirects a frame in the cell (~7,000 on the beach), each exactly one record, 45 % of them with zero groups, and
 no two consecutive ones share state (the pipeline changes ~25 % of the time, the mesh root arguments differ in ~70 % by
-2-8 words). Merging them means giving every record its own root constants inside the shaders, which is a rewrite of the
-converted programs, not a bridge change; `VICTORY_METAL_MESH_MERGE=report` is the diagnostic that counted them. The
-per-draw cost (~12 ms a frame in the cell) is therefore a floor until the title issues fewer draws. Fusing compute
-dispatches is pointless for the same reason: a dispatch costs 0.07 us when nothing orders them.
+2-8 words). `VICTORY_METAL_MESH_MERGE=1` (in the player set since 8 December) merges them anyway: for every mesh
+pipeline the translator builds a twin pair (`emit/mesh_merge.rs`) whose mesh shader finds its record by a binary search
+over the records' first-group numbers and reads that record's root words, and whose pixel shader reads the record
+from a flat vertex output. The bridge plans runs of one-record draws that share a twin at each pass's clamp, writes
+their records with a small kernel, and draws each run once. Twins are built off the pipeline workers
+(`VICTORY_METAL_MESH_MERGE_WORKERS`, default 1, the player set uses 2) and cached on disk (`mm-v1`); a draw whose twin
+is not ready yet draws as before. Outdoors it saves ~1,900 draws a frame (4,043 -> 2,142), render 29.1 -> 27.3 ms,
++5.25 % fps (median of 11 in-run pairs), with the same pictures. `VICTORY_METAL_MESH_MERGE=report` only counts
+candidates. Fusing compute dispatches is still pointless: a dispatch costs 0.07 us when nothing orders them.
 
 `VICTORY_RAY_SKIP=probes` (leaving out the screen-probe ray dispatches as well) measured -0.75 %: noise, not adopted.
 `VICTORY_RAY_SKIP=...,probe_resolve` (leaving out `CS_ScreenProbes_TemporalResolve*`, 2.6 ms a dispatch at
