@@ -514,6 +514,7 @@ kernel void fgd_warp(texture2d<float> prev [[texture(0)]],
         uint hitKey[8];
         float2 hitMotion[8];
         float hitWeight[8];
+        int2 hitCell[8];
         uint hits = 0, nearKey = 0;
         for (uint d = 0; d < 8; d++) {
             float2 dir = float2(cos(float(d) * M_PI_F / 4), sin(float(d) * M_PI_F / 4));
@@ -525,6 +526,7 @@ kernel void fgd_warp(texture2d<float> prev [[texture(0)]],
                 hitKey[hits] = key;
                 hitMotion[hits] = fgd_cell_motion(motion, src, cell, a);
                 hitWeight[hits] = 1.0f / r;
+                hitCell[hits] = q;
                 hits++;
                 nearKey = max(nearKey, key);
                 break;
@@ -543,6 +545,56 @@ kernel void fgd_warp(texture2d<float> prev [[texture(0)]],
         }
         uint farKey = weight > 0.0f ? layer : ~0u;
         if (weight > 0.0f) best = sum / weight;
+#ifdef FGD_HOLE_PICK
+        // VICTORY_METAL_FRAMEGEN_HOLE=5 or 7: the uncovered surface comes from the frame that saw it. Prev at p + t * best
+        // can still be the occluder (under an orbiting camera the background behind a head is hidden in both frames
+        // near the silhouette): taking it there drew specks of hair and a pale copy of the head beside the character.
+        // Curr at p - (1 - t) * best has it if its texel there is on the layer; prev has it unless the occluder, moved
+        // back by its own motion, covers that point. Neither: the nearest hit on the layer is stretched over the hole.
+        if (weight > 0.0f) {
+            float2 occ = 0;
+            float occWeight = 0;
+            int nearest = -1;
+            for (uint i = 0; i < hits; i++) {
+                if (float(hitKey[i]) >= 0.97f * float(nearKey)) {
+                    occ += hitWeight[i] * hitMotion[i];
+                    occWeight += hitWeight[i];
+                } else if (abs(float(hitKey[i]) - float(layer)) <= 0.03f * float(layer)
+                           && (nearest < 0 || hitWeight[i] > hitWeight[nearest])) {
+                    nearest = int(i);
+                }
+            }
+            float2 cfrom = p - (1.0f - t) * best;
+            bool currSees = false;
+            if (fgs_inside(cfrom, size)) {
+                uint2 cv = fgd_texel(cfrom, a);
+                float ck = float(keys[cv.y * w + cv.x]);
+                currSees = ck < 0.97f * float(nearKey) && abs(ck - float(layer)) <= 0.03f * float(layer);
+            }
+            float2 pfrom = p + t * best;
+            bool prevSees = fgs_inside(pfrom, size);
+            if (prevSees && occWeight > 0.0f) {
+                float2 back = pfrom - occ / occWeight;
+                if (fgs_inside(back, size)) {
+                    uint2 bv = fgd_texel(back, a);
+                    prevSees = float(keys[bv.y * w + bv.x]) < 0.97f * float(nearKey);
+                }
+            }
+            if (currSees) {
+                result = fgs_warped_colour(curr, cfrom, a.quality);
+            } else if (prevSees) {
+                result = fgs_warped_colour(prev, pfrom, a.quality);
+            } else if (nearest >= 0) {
+                float2 at = (float2(hitCell[nearest]) + 0.5f) * a.plane / a.vsize - (1.0f - t) * hitMotion[nearest];
+                if (fgs_inside(at, size)) result = fgs_warped_colour(curr, at, a.quality);
+            } else if (fgs_inside(pfrom, size)) {
+                result = fgs_warped_colour(prev, pfrom, a.quality);
+            }
+            if (a.debug == 2) result = mix(result, float3(1, 0, 1), 0.5f);
+            out.write(half4(half3(result), 1), pixel);
+            return;
+        }
+#endif
 #else
         // Its motion is the farthest surface met first along eight directions.
         uint farKey = ~0u;
@@ -672,13 +724,16 @@ static id<MTLComputePipelineState> fgs_pipeline(id<MTLDevice> d, id<MTLLibrary> 
         // VICTORY_METAL_FRAMEGEN_HOLE (8 Dec, off by default): 1 fills uncovered background with the motion of the
         // layer right behind its occluder (not the farthest surface met); 2 takes the still shortcut only where the
         // surface found has no motion; 3 both.
-        int holeMode = fg_env_int("VICTORY_METAL_FRAMEGEN_HOLE", 0, 0, 3);
+        // 4 (with 1: 5 or 7, 8 Dec evening) takes the uncovered surface from the frame that saw it (FGD_HOLE_PICK).
+        int holeMode = fg_env_int("VICTORY_METAL_FRAMEGEN_HOLE", 0, 0, 7);
         if (holeMode & 1) dsrc = [@"#define FGD_HOLE_LAYER 1\n" stringByAppendingString:dsrc];
         if (holeMode & 2) dsrc = [@"#define FGD_STILL_MV 1\n" stringByAppendingString:dsrc];
+        if ((holeMode & 5) == 5) dsrc = [@"#define FGD_HOLE_PICK 1\n" stringByAppendingString:dsrc];
         if (holeMode)
-            FG_LOG("synth: depth warp holes (VICTORY_METAL_FRAMEGEN_HOLE=%d):%s%s\n", holeMode,
+            FG_LOG("synth: depth warp holes (VICTORY_METAL_FRAMEGEN_HOLE=%d):%s%s%s\n", holeMode,
                    holeMode & 1 ? " the layer behind the occluder moves them" : "",
-                   holeMode & 2 ? "; still only where the surface does not move" : "");
+                   holeMode & 2 ? "; still only where the surface does not move" : "",
+                   (holeMode & 5) == 5 ? "; filled from the frame that saw the layer" : "");
         id<MTLLibrary> dlib = [d newLibraryWithSource:dsrc options:nil error:&error];
         if (!dlib) FG_LOG("synth: depth warp compilation: %s\n", error.localizedDescription.UTF8String ?: "?");
         _dOrder = dlib ? fgs_pipeline(d, dlib, @"fgd_order") : nil;
@@ -698,16 +753,17 @@ static id<MTLComputePipelineState> fgs_pipeline(id<MTLDevice> d, id<MTLLibrary> 
                    depthMode == 2 ? ": motion and depth from the nearest of 3x3" :
                    depthMode == 3 ? ": colour taken off the edges of nearer surfaces" : "");
             // VICTORY_METAL_FRAMEGEN_SPLIT=<depth>,<hole> (8 Dec, diagnostics, off by default): the right half of each
-            // generated frame comes from a second warp built as that DEPTH (1 or 3) and HOLE (0-3), past a magenta
+            // generated frame comes from a second warp built as that DEPTH (1 or 3) and HOLE (0-7), past a magenta
             // divider: the same pair, motion and splat, so two warps compare in one frame. The 3x3 dilation of
             // DEPTH=2 happens before the warp and cannot be split.
             const char *split = getenv("VICTORY_METAL_FRAMEGEN_SPLIT");
             int sd = 0, sh = 0;
-            if (split && sscanf(split, "%d,%d", &sd, &sh) >= 1 && (sd == 1 || sd == 3) && sh >= 0 && sh <= 3 && depthMode != 2) {
+            if (split && sscanf(split, "%d,%d", &sd, &sh) >= 1 && (sd == 1 || sd == 3) && sh >= 0 && sh <= 7 && depthMode != 2) {
                 NSString *bsrc = [@"#define FGD_SPLIT_B 1\n" stringByAppendingString:[fgs_source stringByAppendingString:fgd_source]];
                 if (sd == 3) bsrc = [@"#define FGD_EDGE 1\n" stringByAppendingString:bsrc];
                 if (sh & 1) bsrc = [@"#define FGD_HOLE_LAYER 1\n" stringByAppendingString:bsrc];
                 if (sh & 2) bsrc = [@"#define FGD_STILL_MV 1\n" stringByAppendingString:bsrc];
+                if ((sh & 5) == 5) bsrc = [@"#define FGD_HOLE_PICK 1\n" stringByAppendingString:bsrc];
                 error = nil;
                 id<MTLLibrary> blib = [d newLibraryWithSource:bsrc options:nil error:&error];
                 _dWarpB = blib ? fgs_pipeline(d, blib, @"fgd_warp") : nil;
