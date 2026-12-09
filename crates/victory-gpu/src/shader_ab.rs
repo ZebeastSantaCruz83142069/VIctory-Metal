@@ -13,7 +13,9 @@
 //! `LEGACY_FCMP`, `GROUP_FENCE`, `LOOSE_MINMAX`, `LOOSE_MED3`, `SHADER_CLEAN` (every clean-up pass), `FAST_MATH`,
 //! `FAST_FLUSH`, `HALVES_FAST_FIRST`, `NATIVE_F16`, `F16_HOST`, `F16_LEAN`, `READ_BLOCKS=<n>` (`-READ_BLOCKS` for none),
 //! `BVH_MISS` (`VICTORY_BVH_MISS`: every BVH node test misses, so the title's rays find nothing in structures that
-//! were never built; the pictures of the two sides show what the false hits put on screen), and
+//! were never built; the pictures of the two sides show what the false hits put on screen), `PLAIN_LEGACY_MUL`
+//! (`VICTORY_PLAIN_LEGACY_MUL`: legacy multiplies as plain IEEE ones, no zero tests), `FAST_RCP` (`VICTORY_FAST_RCP`),
+//! and
 //! `LEAN` for the first seven together (the lean set of the 3 December runs). Both sides' translations are cached under their own keys; the twins are
 //! made beside the pipelines from the start (twice the pipeline work while the world loads). Diagnostics: off when
 //! unset, and then nothing changes but one load of a `OnceLock` per twin lookup.
@@ -66,6 +68,8 @@ fn parse(text: &str) -> Result<Vec<Change>, String> {
             "F16_HOST" => out.push(Change::F16Host(on)),
             "F16_LEAN" => out.push(Change::F16Lean(on)),
             "BVH_MISS" => out.push(Change::BvhMiss(on)),
+            "PLAIN_LEGACY_MUL" => out.push(Change::Clean(clean::PLAIN_LEGACY_MUL, on)),
+            "FAST_RCP" => out.push(Change::Clean(clean::FAST_RCP, on)),
             "READ_BLOCKS" => {
                 let n = if on {
                     match value.as_deref().map(str::parse::<u32>) {
@@ -245,6 +249,17 @@ mod tests {
         assert!(b.fast_math && b.fast_flush && b.halves_fast_first && !b.native_f16);
         let a = apply(b, &parse("-LEAN").unwrap());
         assert_eq!((a.shader_clean, a.fast_math, a.fast_flush, a.halves_fast_first), (0, false, false, false));
+    }
+
+    #[test]
+    fn plain_legacy_mul_and_fast_rcp_are_their_own_bits() {
+        let a = Options { shader_clean: clean::LEGACY_FCMP | clean::LOOSE_MINMAX, ..Options::default() };
+        let b = apply(a, &parse("plain_legacy_mul, FAST_RCP").unwrap());
+        assert_eq!(b.shader_clean, a.shader_clean | clean::PLAIN_LEGACY_MUL | clean::FAST_RCP);
+        assert!(!b.fast_math && !b.bvh_miss);
+        assert_eq!(apply(b, &parse("-PLAIN_LEGACY_MUL,-fast_rcp").unwrap()).shader_clean, a.shader_clean);
+        let c = apply(a, &parse("FAST_RCP").unwrap());
+        assert_eq!(c.shader_clean, a.shader_clean | clean::FAST_RCP);
     }
 
     #[test]
