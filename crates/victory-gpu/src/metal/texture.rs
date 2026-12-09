@@ -221,13 +221,63 @@ pub(crate) fn forget_at(memory: u64) {
     drop(evicted);
 }
 
+/// `VICTORY_METAL_EVICT=off|<total MB>[,<min age frames>]` (unset: 3072,30, as before; 9 Dec): the limits
+/// [`evict_unused`] keeps. Above `total` (live plus unused) it evicts every cold texture, so in a world that keeps more
+/// than 3 GB of textures live (6.9 GB walking) a texture no heap slot named for 30 frames (3 s at 10 fps: what turned
+/// out of view) was dropped, and made again from the title's memory when it came back into view: a level or the
+/// whole texture missing for its first frames (pop-in, a surface black for a frame). `off` keeps them for the run
+/// (the title freeing the memory still drops them, [`forget_at`]); a number raises the limit and the age.
+fn evict_limits() -> Option<(u64, u64)> {
+    static L: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+    *L.get_or_init(|| {
+        let v = std::env::var("VICTORY_METAL_EVICT").unwrap_or_default();
+        let v = v.trim();
+        if v.is_empty() {
+            return Some((3 << 30, 30));
+        }
+        if v == "off" || v == "0" {
+            tracing::info!("VICTORY_METAL_EVICT=off: cold title textures kept for the run");
+            return None;
+        }
+        let mut it = v.split(',');
+        let mb = it.next().and_then(|x| x.trim().parse::<u64>().ok()).unwrap_or(3072).max(256);
+        let age = it.next().and_then(|x| x.trim().parse::<u64>().ok()).unwrap_or(30).max(1);
+        tracing::info!(total_mb = mb, min_age = age, "VICTORY_METAL_EVICT: cold textures evicted above this total, once unused this long");
+        Some((mb << 20, age))
+    })
+}
+
+/// `VICTORY_METAL_EVICT_STATS=1` (off by default; diagnostics, 9 Dec): every 300 frames, how many cold textures
+/// [`evict_unused`] dropped and how many of those were made again since (and how soon), with the live and unused MB.
+fn evict_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_METAL_EVICT_STATS").is_ok_and(|v| v == "1"))
+}
+/// Keys `evict_unused` dropped (with the frame), for `VICTORY_METAL_EVICT_STATS`.
+static EVICTED_KEYS: Mutex<Option<HashMap<(MemoryKey, u64), u64>>> = Mutex::new(None);
+/// Evicted count, evicted bytes, re-made count, frames from eviction to re-making (sum), since the last stats line.
+static EVICT_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// `VICTORY_METAL_EVICT_STATS`: a texture made at `key` (not one remade with more usage).
+fn note_made(key: &(MemoryKey, u64)) {
+    let mut ev = EVICTED_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(at) = ev.as_mut().and_then(|m| m.remove(key)) {
+        EVICT_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+        EVICT_COUNTS[3].fetch_add(crate::frame::current().saturating_sub(at), Ordering::Relaxed);
+    }
+}
+
 /// Evicts cold, unreferenced non-target `MetalTexture`s (`live_slots == 0`) from
 /// `TEXTURES`, releasing their backing slots in `tex_heaps` back to Metal.
 pub(crate) fn evict_unused(frame: u64) {
     const UNUSED_HIGH: u64 = 256 << 20;
     const UNUSED_LOW: u64 = 64 << 20;
-    const TOTAL_HIGH: u64 = 3 << 30;
-    const MIN_AGE: u64 = 30;
+    let stats = evict_stats();
+    let limits = evict_limits();
+    if limits.is_none() && !stats {
+        return;
+    }
+    let (total_high, min_age) = limits.unwrap_or((u64::MAX, u64::MAX));
     let (live_b, unused_b, mut cands) = {
         let map = TEXTURES.read().unwrap_or_else(|e| e.into_inner());
         let Some(m) = map.as_ref() else { return };
@@ -242,7 +292,7 @@ pub(crate) fn evict_unused(frame: u64) {
             } else {
                 ub += t.est_bytes;
                 let lu = t.last_used.load(Ordering::Relaxed);
-                if frame.saturating_sub(lu) >= MIN_AGE {
+                if frame.saturating_sub(lu) >= min_age {
                     cands.push((lu, k, t.memory, t.est_bytes));
                 }
             }
@@ -252,7 +302,25 @@ pub(crate) fn evict_unused(frame: u64) {
     if std::env::var_os("VICTORY_METAL_MEMLOG").is_some() && frame.is_multiple_of(60) {
         tracing::info!(frame, live_mb = live_b >> 20, unused_mb = unused_b >> 20, cold = cands.len(), "metal textures: live slots / unused (evict_unused)");
     }
-    if (unused_b > UNUSED_HIGH || live_b + unused_b > TOTAL_HIGH) && !cands.is_empty() {
+    if stats && frame.is_multiple_of(300) {
+        let c: Vec<u64> = EVICT_COUNTS.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
+        let remembered = {
+            let mut ev = EVICTED_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+            let m = ev.get_or_insert_with(HashMap::new);
+            m.retain(|_, at| frame.saturating_sub(*at) < 18_000);
+            m.len()
+        };
+        tracing::info!(
+            "VICTORY_METAL_EVICT_STATS frame {frame}: evicted {} ({} MB), re-made {} of the evicted (mean {:.0} frames after), live {} MB, unused {} MB, remembered {remembered}",
+            c[0],
+            c[1] >> 20,
+            c[2],
+            if c[2] > 0 { c[3] as f64 / c[2] as f64 } else { 0.0 },
+            live_b >> 20,
+            unused_b >> 20
+        );
+    }
+    if limits.is_some() && (unused_b > UNUSED_HIGH || live_b + unused_b > total_high) && !cands.is_empty() {
         cands.sort_unstable_by_key(|&(lu, _, _, _)| lu);
         let mut rem_unused = unused_b;
         let mut evicted = Vec::new();
@@ -261,13 +329,13 @@ pub(crate) fn evict_unused(frame: u64) {
             let mut map = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
             if let Some(m) = map.as_mut() {
                 for (_, k, mem, sz) in cands {
-                    if rem_unused <= UNUSED_LOW && live_b + rem_unused <= TOTAL_HIGH {
+                    if rem_unused <= UNUSED_LOW && live_b + rem_unused <= total_high {
                         break;
                     }
                     let ok = m.get(&k).is_some_and(|t| {
                         !t.target
                             && t.live_slots.load(Ordering::Acquire) == 0
-                            && frame.saturating_sub(t.last_used.load(Ordering::Relaxed)) >= MIN_AGE
+                            && frame.saturating_sub(t.last_used.load(Ordering::Relaxed)) >= min_age
                     });
                     if ok && let Some(t) = m.remove(&k) {
                         rem_unused = rem_unused.saturating_sub(sz);
@@ -275,6 +343,15 @@ pub(crate) fn evict_unused(frame: u64) {
                         evicted.push(t);
                     }
                 }
+            }
+        }
+        if stats && !evicted.is_empty() {
+            EVICT_COUNTS[0].fetch_add(evicted.len() as u64, Ordering::Relaxed);
+            EVICT_COUNTS[1].fetch_add(evicted.iter().map(|t| t.est_bytes).sum::<u64>(), Ordering::Relaxed);
+            let mut ev = EVICTED_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+            let m = ev.get_or_insert_with(HashMap::new);
+            for (_, k) in &by_remove {
+                m.insert(*k, frame);
             }
         }
         if !by_remove.is_empty() {
@@ -1229,6 +1306,10 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
     } else if !t.target {
         let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
         by.get_or_insert_with(HashMap::new).entry(memory).or_default().push(key);
+        drop(by);
+        if evict_stats() {
+            note_made(&key);
+        }
     }
     Some(t)
 }
