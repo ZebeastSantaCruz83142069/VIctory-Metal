@@ -357,6 +357,85 @@ fn untracked_notice_mode() -> u8 {
     })
 }
 
+/// `VICTORY_METAL_EAGER_MIPS=all` (off by default; `1`: only levels written
+/// after the texture's first upload; `count` only counts): a texture's
+/// levels finer than any shader view of it has asked for yet are uploaded
+/// with the rest at its first upload, and later as soon as the title writes
+/// them, not when a view first asks.
+///
+/// The uploader leaves out the levels finer than the finest a view has
+/// asked for (`min_viewed_mip`), and a write there only updates their page
+/// hashes. The title loads a texture's levels and views it from a coarse
+/// level first (far away), then rewrites the view to start at a finer one
+/// as the camera nears. We build the new view's entry when we see it, at a
+/// submission, and its level's first upload goes behind every submission
+/// before: the GPU work still queued from them that reads the slot samples
+/// a level never uploaded (zeros, black, or what the texture's memory held
+/// before). Walking, that is a surface that goes black for a frame, then
+/// sharp. Harness, 9 Dec (walking indoors, 17-25 a frame either way): with
+/// `1` as many such levels as without, since their data was in memory
+/// before the texture's first upload; `all` uploads them then.
+///
+/// Every mode counts, per frame: first uploads of a level views already
+/// ask for in a texture uploaded before (each one a window where it showed
+/// unloaded) and their KiB, and the levels uploaded early, with theirs.
+fn eager_mips_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = EAGER_TEST.with(|m| m.get()) {
+        return mode;
+    }
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_METAL_EAGER_MIPS") {
+            Ok(v) if v.trim() == "count" => 2,
+            Ok(v) if v.trim() == "all" => 3,
+            Ok(v) if crate::switch::value_is_on(Some(std::ffi::OsStr::new(v.trim()))) => 1,
+            _ => 0,
+        };
+        if mode != 0 {
+            tracing::info!(
+                count_only = mode == 2,
+                at_first_upload = mode == 3,
+                "VICTORY_METAL_EAGER_MIPS: texture levels finer than any view asks for are uploaded once the title has them"
+            );
+        }
+        mode
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`eager_mips_mode`] on this thread.
+    static EAGER_TEST: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// Since the last line: frames, late first uploads of viewed levels, levels
+/// uploaded early, their KiB, and the late ones' KiB.
+static EAGER_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static EAGER_LINE: AtomicU64 = AtomicU64::new(0);
+
+/// Once a frame: every 300 frames the line of [`eager_mips_mode`].
+fn log_eager_mips(frame: u64) {
+    if eager_mips_mode() == 0 {
+        return;
+    }
+    EAGER_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    let last = EAGER_LINE.load(Ordering::Relaxed);
+    if frame < last + 300 || EAGER_LINE.compare_exchange(last, frame, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let c: Vec<u64> = EAGER_COUNTS.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
+    let per = |v: u64| v as f64 / c[0].max(1) as f64;
+    tracing::info!(
+        frame,
+        late = format_args!("{:.2}", per(c[1])),
+        late_kib = format_args!("{:.0}", per(c[4])),
+        early = format_args!("{:.2}", per(c[2])),
+        early_kib = format_args!("{:.0}", per(c[3])),
+        "VICTORY_METAL_EAGER_MIPS per frame: first uploads of levels views already ask for (each a window where it showed unloaded) and their KiB, levels uploaded before any view asks and theirs"
+    );
+}
+
 /// Title memory changed where the write watch may not see it, since the last
 /// look: `(start, end, remapped)`.
 static NOTICED: Mutex<Vec<(usize, usize, bool)>> = Mutex::new(Vec::new());
@@ -835,6 +914,7 @@ fn take_viewed_batch(todo: &[Arc<MetalTexture>], frame: u64, work: &mut Vec<Dirt
 pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     midframe_looked();
     take_noticed(frame);
+    log_eager_mips(frame);
     let requested = take_uploads();
     // `VICTORY_METAL_STREAM_TIMES=1` (`crate::stream_times`): scan, take, detile.
     let timed = crate::stream_times::on().then(std::time::Instant::now);
@@ -2521,12 +2601,24 @@ impl MetalTexture {
             let overlaps = |runs: &[(usize, usize)], a: usize, b: usize| {
                 runs.iter().any(|&(f, e)| f < b && a < e)
             };
+            let eager = eager_mips_mode();
             for sub in 0..sub_count {
                 let (slice, mip) = (sub as u32 / mips, sub as u32 % mips);
-                if mip < min_mip {
+                let (a, b) = span(sub);
+                // `VICTORY_METAL_EAGER_MIPS`: a level finer than the views ask
+                // for goes too when some of it is mapped and the title wrote
+                // it since the last take (`1`, `all`) or this is the
+                // texture's first upload (`all`).
+                let early = mip < min_mip
+                    && match eager {
+                        1 => tried && overlaps(&real_changed, a, b),
+                        3 => !tried || overlaps(&real_changed, a, b),
+                        _ => false,
+                    }
+                    && !all_pages_unmapped(&st.unmapped, memory + a, memory + b);
+                if mip < min_mip && !early {
                     continue;
                 }
-                let (a, b) = span(sub);
                 let unmapped_all = all_pages_unmapped(&st.unmapped, memory + a, memory + b);
                 let gpu_sub = st.gpu_subs.contains(&sub);
                 if gpu_sub && (!tried || st.hashes[sub] == 0) {
@@ -2543,6 +2635,15 @@ impl MetalTexture {
                         st.hashes[sub] = 1;
                         unmapped_first_subs.push(sub);
                         continue;
+                    }
+                    if early {
+                        EAGER_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+                        EAGER_COUNTS[3].fetch_add(((b - a) / 1024) as u64, Ordering::Relaxed);
+                    } else if eager != 0 && tried && !unmapped_all {
+                        // A level views already ask for, never uploaded:
+                        // the draws since its view sampled what it held.
+                        EAGER_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+                        EAGER_COUNTS[4].fetch_add(((b - a) / 1024) as u64, Ordering::Relaxed);
                     }
                     first_upload_subs.push(sub);
                     plan.push((sub, None));
@@ -2928,6 +3029,46 @@ mod tests {
         let mut none: Vec<(usize, usize, bool)> = Vec::new();
         merge_noticed(&mut none);
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn eager_mips_uploads_a_finer_level_the_title_writes_before_a_view_asks() {
+        if super::super::metal().is_none() {
+            println!("SKIPPED eager mips: no Metal bridge");
+            return;
+        }
+        let page = crate::watch::PAGE;
+        // Off counts only and leaves level 0 for its view; `1` uploads it at
+        // the write, `all` with the rest at the first upload.
+        for (mode, first, uploaded) in [(2u8, false, false), (1, false, true), (3, true, true)] {
+            EAGER_TEST.with(|m| m.set(Some(mode)));
+            let res = crate::resource::test_texture(64, 64, 28, 1);
+            let (_, mut desc) = crate::resource::texture_memory(res).expect("RGBA8 desc");
+            desc.mip_levels = 2;
+            let layout = crate::resource::texture_layout(&desc).expect("RGBA8 layout").planes[0].layout.clone();
+            let mem = crate::watch::tests::pool((layout.size as usize).div_ceil(page));
+            // SAFETY: own write-watched pool covering the layout.
+            unsafe { std::ptr::write_bytes(mem as *mut u8, 0x3c, layout.size as usize) };
+            let tex = make(mem, &desc, 0).expect("Metal 2-mip RGBA8 texture");
+            assert!(tex.ensure_tracked());
+            tex.min_viewed_mip.store(1, Ordering::Release);
+            let mut stream = Stream::default();
+            drop(tex.refresh(300, &mut stream).expect("first upload"));
+            assert_eq!(tex.state.lock().unwrap().hashes[0] != 0, first, "mode {mode}: level 0 at the first upload");
+            // The title streams level 0 in before any view asks for it.
+            let (a, b) = tex.spans[0];
+            // SAFETY: inside the write-watched pool.
+            unsafe { std::ptr::write_bytes((mem + a) as *mut u8, 0x5a, b - a) };
+            drop(tex.refresh(301, &mut stream));
+            let st = tex.state.lock().unwrap();
+            assert_eq!(st.hashes[0] != 0, uploaded, "mode {mode}: level 0 uploaded at the write");
+            assert_ne!(st.hashes[1], 0);
+            drop(st);
+            drop(tex);
+            crate::object::release_ref(res);
+            crate::watch::tests::free(mem);
+        }
+        EAGER_TEST.with(|m| m.set(None));
     }
 
     #[test]
