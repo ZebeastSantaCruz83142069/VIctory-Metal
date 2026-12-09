@@ -103,8 +103,11 @@ static HELD: Mutex<Option<HashMap<(usize, u32), Held>>> = Mutex::new(None);
 static HAS_HELD: AtomicBool = AtomicBool::new(false);
 /// Slots whose held entry's copy is in a submission, with the token that covers it.
 static HELD_SLOTS: Mutex<Option<HashMap<(usize, u32), u64>>> = Mutex::new(None);
-/// Held plus in-flight slots (an upper bound, cleared as copies finish): 0 skips the locks.
-static HELD_ANY: AtomicUsize = AtomicUsize::new(0);
+/// The sizes of [`HELD`] and [`HELD_SLOTS`], each stored under its lock: both 0 skips the locks.
+static HELD_N: AtomicUsize = AtomicUsize::new(0);
+static SLOTS_N: AtomicUsize = AtomicUsize::new(0);
+/// The token of a copy recorded but not yet in the submit queue: never finished.
+const UNSUBMITTED: u64 = u64::MAX;
 /// New textures and finer levels still to upload with GPU work queued, held, rewritten while held, held behind a
 /// copy, copies.
 static HOLD_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
@@ -117,7 +120,7 @@ fn hold_entry(me: usize, handle: Handle, entries: *mut Entry, index: u32, entry:
         return false;
     }
     let (awaits, first) = tex.map_or((false, false), |t| crate::metal::texture::awaits_upload(t));
-    let any = HELD_ANY.load(Ordering::Acquire) != 0;
+    let any = HELD_N.load(Ordering::Acquire) != 0 || SLOTS_N.load(Ordering::Acquire) != 0;
     if !awaits && !any {
         return false;
     }
@@ -144,8 +147,9 @@ fn hold_entry(me: usize, handle: Handle, entries: *mut Entry, index: u32, entry:
         return false;
     }
     let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-    held.get_or_insert_with(HashMap::new).insert((me, index), Held { handle, entries: entries as usize, entry });
-    HELD_ANY.fetch_add(1, Ordering::AcqRel);
+    let m = held.get_or_insert_with(HashMap::new);
+    m.insert((me, index), Held { handle, entries: entries as usize, entry });
+    HELD_N.store(m.len(), Ordering::Release);
     HAS_HELD.store(true, Ordering::Release);
     HOLD_COUNTS[if in_flight { 4 } else { 2 }].fetch_add(1, Ordering::Relaxed);
     true
@@ -177,24 +181,48 @@ pub(crate) fn take_held(stream: &mut crate::metal::Stream) -> Option<HeldCopies>
             );
         }
     }
+    if SLOTS_N.load(Ordering::Acquire) != 0 {
+        let mut slots = HELD_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = slots.as_mut() {
+            m.retain(|_, t| !crate::metal::queue::token_finished(*t));
+            SLOTS_N.store(m.len(), Ordering::Release);
+        }
+    }
     if !has_held() {
         return None;
     }
+    // Drained and marked in flight under HELD's lock, so a write to one of these slots on another thread between
+    // here and `held_enqueued` follows its copy instead of being overwritten by it.
     let held: Vec<((usize, u32), Held)> = {
         let mut h = HELD.lock().unwrap_or_else(|e| e.into_inner());
         HAS_HELD.store(false, Ordering::Release);
-        h.as_mut().map(|m| m.drain().collect()).unwrap_or_default()
+        let held: Vec<((usize, u32), Held)> = h.as_mut().map(|m| m.drain().collect()).unwrap_or_default();
+        HELD_N.store(0, Ordering::Release);
+        if !held.is_empty() {
+            let mut slots = HELD_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+            let m = slots.get_or_insert_with(HashMap::new);
+            for (k, _) in &held {
+                m.insert(*k, UNSUBMITTED);
+            }
+            SLOTS_N.store(m.len(), Ordering::Release);
+        }
+        held
     };
     if held.is_empty() {
         return None;
     }
     let size = std::mem::size_of::<Entry>();
     let Some(staging) = Ours::new((held.len() * size).next_multiple_of(1 << 16)) else {
-        for ((_, index), h) in &held {
+        let _h = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slots = HELD_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        for ((heap, index), h) in &held {
             // SAFETY: the heap's entries (a dropped heap's held entries are forgotten first, `forget_held`).
             unsafe { write_entry((h.entries as *mut Entry).add(*index as usize), h.entry) };
+            if let Some(m) = slots.as_mut() {
+                m.remove(&(*heap, *index));
+            }
         }
-        HELD_ANY.fetch_sub(held.len().min(HELD_ANY.load(Ordering::Acquire)), Ordering::AcqRel);
+        SLOTS_N.store(slots.as_ref().map_or(0, HashMap::len), Ordering::Release);
         return None;
     };
     let mut slots = Vec::with_capacity(held.len());
@@ -213,38 +241,29 @@ pub(crate) fn take_held(stream: &mut crate::metal::Stream) -> Option<HeldCopies>
 pub(crate) fn held_enqueued(copies: HeldCopies, token: u64) {
     let mut slots = HELD_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
     let m = slots.get_or_insert_with(HashMap::new);
-    let before = m.len();
-    m.retain(|_, t| !crate::metal::queue::token_finished(*t));
-    let finished = before - m.len();
     for k in copies.slots {
-        if m.insert(k, token).is_some() {
-            // Counted once already.
-            HELD_ANY.fetch_sub(1, Ordering::AcqRel);
+        // A later take_held may have marked the slot again (UNSUBMITTED): that copy comes after this one.
+        if let Some(t) = m.get_mut(&k)
+            && *t == UNSUBMITTED
+        {
+            *t = token;
         }
     }
-    if finished > 0 {
-        HELD_ANY.fetch_sub(finished.min(HELD_ANY.load(Ordering::Acquire)), Ordering::AcqRel);
-    }
+    SLOTS_N.store(m.len(), Ordering::Release);
 }
 
 /// A heap going away: its held entries are dropped (their copies already in submissions write a buried buffer).
 fn forget_held(me: usize) {
-    if HELD_ANY.load(Ordering::Acquire) == 0 {
+    if HELD_N.load(Ordering::Acquire) == 0 && SLOTS_N.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut gone = 0;
     if let Some(m) = HELD.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        let before = m.len();
         m.retain(|(h, _), _| *h != me);
-        gone += before - m.len();
+        HELD_N.store(m.len(), Ordering::Release);
     }
     if let Some(m) = HELD_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        let before = m.len();
         m.retain(|(h, _), _| *h != me);
-        gone += before - m.len();
-    }
-    if gone > 0 {
-        HELD_ANY.fetch_sub(gone.min(HELD_ANY.load(Ordering::Acquire)), Ordering::AcqRel);
+        SLOTS_N.store(m.len(), Ordering::Release);
     }
 }
 
