@@ -170,6 +170,35 @@ pub(crate) fn on() -> bool {
     changes().is_some()
 }
 
+/// The programs `raw` lists: 16 hex digits each (the first 16 of the container's blake3, as
+/// `VICTORY_SHADER_NAMES` and the `VICTORY_*_PROGRAMS` lists name them), commas between.
+#[cfg(any(windows, test))]
+fn program_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .collect()
+}
+
+/// Whether the program `hash` gets a side-B twin: every program, unless `VICTORY_SHADER_AB_PROGRAMS=<hash>,...`
+/// names some; then only those. A pipeline with any program left out keeps its one translation on both sides, so a
+/// change can be judged for a few programs while every other shader stays on its warm cache entry (a change made to
+/// every program translates the whole title again).
+#[cfg(windows)]
+pub(crate) fn listed(hash: &str) -> bool {
+    static LIST: OnceLock<Option<Vec<String>>> = OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let raw = std::env::var("VICTORY_SHADER_AB_PROGRAMS").ok()?;
+        let v = program_list(&raw);
+        tracing::info!(
+            programs = v.len(),
+            "VICTORY_SHADER_AB_PROGRAMS: only these programs get side-B twins"
+        );
+        Some(v)
+    });
+    list.as_ref().is_none_or(|v| v.iter().any(|x| x == hash))
+}
+
 /// Side B's translation options: this run's with the changes made.
 #[cfg(windows)]
 pub(crate) fn options() -> Options {
@@ -180,6 +209,15 @@ pub(crate) fn options() -> Options {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn program_lists_keep_only_whole_hashes() {
+        assert_eq!(
+            program_list(" F8425D3C03DF62A0,e4576c6eca0f8ce3 ,short,0709e8356abd9082x,"),
+            vec!["f8425d3c03df62a0".to_owned(), "e4576c6eca0f8ce3".to_owned()]
+        );
+        assert!(program_list("").is_empty());
+    }
 
     #[test]
     fn names_turn_switches_on_and_off() {

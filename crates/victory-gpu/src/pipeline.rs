@@ -133,9 +133,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             })
             .clone()
     };
-    // mac: its twin for side B, while the bytes are at hand (`VICTORY_SHADER_AB`).
+    // mac: its twin for side B, while the bytes are at hand (`VICTORY_SHADER_AB`; only the programs
+    // `VICTORY_SHADER_AB_PROGRAMS` names, when set).
     #[cfg(windows)]
-    if crate::shader_ab::on() {
+    if crate::shader_ab::on() && crate::shader_ab::listed(&full.to_hex()[..16]) {
         SHADERS_B
             .lock()
             .unwrap_or_else(|e| e.into_inner())
