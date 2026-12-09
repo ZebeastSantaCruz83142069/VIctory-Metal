@@ -1955,12 +1955,16 @@ pub struct Writing {
 
 impl Drop for Writing {
     fn drop(&mut self) {
-        let mut g = guards();
-        if let Some(i) = g.busy.iter().position(|&r| r == (self.first, self.last)) {
-            g.busy.swap_remove(i);
+        {
+            let mut g = guards();
+            if let Some(i) = g.busy.iter().position(|&r| r == (self.first, self.last)) {
+                g.busy.swap_remove(i);
+            }
+            let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Write);
+            changed(&mut g, self.first, self.last, false);
         }
-        let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Write);
-        changed(&mut g, self.first, self.last, false);
+        // Textures with no tracker see none of it (`VICTORY_METAL_UNTRACKED_NOTICE`).
+        crate::metal::texture::note_title_changed(self.first * PAGE, (self.last - self.first) * PAGE, false);
     }
 }
 
@@ -2028,6 +2032,9 @@ pub fn title_memory_remapped(at: usize, len: usize) {
             }
         }
     }
+    drop(g);
+    // Textures with no tracker see none of it (`VICTORY_METAL_UNTRACKED_NOTICE`).
+    crate::metal::texture::note_title_changed(at, len, true);
 }
 
 /// Tracked pages in `[at, at + len)`, nothing marked

@@ -329,6 +329,175 @@ fn take_uploads() -> Vec<Arc<MetalTexture>> {
     work
 }
 
+/// `VICTORY_METAL_UNTRACKED_NOTICE=1` (off by default; `count`: only counts
+/// what it would do): a viewed texture the write watch does not track
+/// (`tracked_state` 2: part of its memory was not mapped when it was first
+/// seen, as a streamed texture's finer mips are not yet) is uploaded at the
+/// next submission after the runtime remaps title memory in its range or
+/// writes it where the watch does not see it (DirectStorage, kernel reads),
+/// and a remap retries its tracking. Without it such a texture is only
+/// checked in turn, [`CHECKS_PER_FRAME`] a frame: a mip the title streams in
+/// and maps while it draws shows black (its pages zero-filled while
+/// unmapped) or half-filled for as many frames as its turn takes.
+fn untracked_notice_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_METAL_UNTRACKED_NOTICE") {
+            Ok(v) if v.trim() == "count" => 2,
+            Ok(v) if crate::switch::value_is_on(Some(std::ffi::OsStr::new(v.trim()))) => 1,
+            _ => 0,
+        };
+        if mode != 0 {
+            tracing::info!(
+                count_only = mode == 2,
+                "VICTORY_METAL_UNTRACKED_NOTICE: viewed textures the write watch does not track are uploaded after a remap or an unseen write in their memory"
+            );
+        }
+        mode
+    })
+}
+
+/// Title memory changed where the write watch may not see it, since the last
+/// look: `(start, end, remapped)`.
+static NOTICED: Mutex<Vec<(usize, usize, bool)>> = Mutex::new(Vec::new());
+static HAS_NOTICED: AtomicBool = AtomicBool::new(false);
+/// Since the last line: looks, ranges noted, viewed untracked textures,
+/// of them in a noted range, uploads queued, tracking retries.
+static NOTICE_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static NOTICE_LINE: AtomicU64 = AtomicU64::new(0);
+/// Ranges kept before they are merged, and after merging before they become
+/// one span (every untracked texture in it is then queued).
+const NOTICE_MERGE_AT: usize = 4096;
+const NOTICE_SPAN_AT: usize = 2048;
+
+/// Sorts and merges `ranges` in place (a merged range is a remap if any of
+/// its parts was).
+fn merge_noticed(ranges: &mut Vec<(usize, usize, bool)>) {
+    ranges.sort_unstable_by_key(|r| r.0);
+    let mut out: Vec<(usize, usize, bool)> = Vec::with_capacity(ranges.len());
+    for &(a, b, remap) in ranges.iter() {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => {
+                last.1 = last.1.max(b);
+                last.2 |= remap;
+            }
+            _ => out.push((a, b, remap)),
+        }
+    }
+    *ranges = out;
+}
+
+/// The runtime remapped (`remapped`) or wrote `[at, at + len)` of title
+/// memory where the write watch may not see it ([`untracked_notice_mode`]).
+/// Called from the watch outside its lock; only notes the range.
+pub(crate) fn note_title_changed(at: usize, len: usize, remapped: bool) {
+    if len == 0 || untracked_notice_mode() == 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    let mut v = NOTICED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(last) = v.last_mut().filter(|l| at <= l.1 && l.0 <= end) {
+        last.0 = last.0.min(at);
+        last.1 = last.1.max(end);
+        last.2 |= remapped;
+    } else {
+        v.push((at, end, remapped));
+        if v.len() >= NOTICE_MERGE_AT {
+            merge_noticed(&mut v);
+            if v.len() >= NOTICE_SPAN_AT {
+                let span = (v[0].0, v.iter().map(|r| r.1).max().unwrap_or(end), v.iter().any(|r| r.2));
+                v.clear();
+                v.push(span);
+            }
+        }
+    }
+    HAS_NOTICED.store(true, Ordering::Release);
+}
+
+/// Whether title memory changed where the watch may not see it since the
+/// last look ([`untracked_notice_mode`]).
+pub(crate) fn has_noticed() -> bool {
+    HAS_NOTICED.load(Ordering::Acquire)
+}
+
+/// Queues for upload the viewed textures the watch does not track whose
+/// memory changed in a range noted since the last look, and after a remap
+/// lets their tracking be tried again (`2` back to `0`: attached at the next
+/// take if all of the memory is now mapped). Before [`take_uploads`].
+fn take_noticed(frame: u64) {
+    let mode = untracked_notice_mode();
+    if mode == 0 {
+        return;
+    }
+    let mut ranges = if HAS_NOTICED.swap(false, Ordering::AcqRel) {
+        std::mem::take(&mut *NOTICED.lock().unwrap_or_else(|e| e.into_inner()))
+    } else {
+        Vec::new()
+    };
+    merge_noticed(&mut ranges);
+    let (mut untracked, mut hit, mut retried) = (0u64, Vec::new(), 0u64);
+    {
+        let viewed = VIEWED.read().unwrap_or_else(|e| e.into_inner());
+        for t in viewed.iter() {
+            if t.target
+                || t.tracked_state.load(Ordering::Relaxed) != 2
+                || t.gpu_written.load(Ordering::Relaxed)
+                || t.live_slots.load(Ordering::Relaxed) == 0
+            {
+                continue;
+            }
+            let Some(layout) = t.layout.as_ref() else { continue };
+            untracked += 1;
+            if ranges.is_empty() {
+                continue;
+            }
+            let (start, end) = (t.memory, t.memory + layout.size as usize);
+            let first = ranges.partition_point(|r| r.1 <= start);
+            let mut over = ranges[first..].iter().take_while(|r| r.0 < end).peekable();
+            if over.peek().is_none() {
+                continue;
+            }
+            let remapped = over.any(|r| r.2);
+            hit.push((t.clone(), remapped));
+        }
+    }
+    let found = hit.len() as u64;
+    if mode == 1 {
+        for (t, remapped) in &hit {
+            if *remapped
+                && t.tracked_state.compare_exchange(2, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+            {
+                retried += 1;
+            }
+            t.needs_mip_upload.store(true, Ordering::Release);
+            queue_upload(t);
+        }
+    }
+    NOTICE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    NOTICE_COUNTS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+    NOTICE_COUNTS[2].fetch_add(untracked, Ordering::Relaxed);
+    NOTICE_COUNTS[3].fetch_add(found, Ordering::Relaxed);
+    NOTICE_COUNTS[4].fetch_add(if mode == 1 { found } else { 0 }, Ordering::Relaxed);
+    NOTICE_COUNTS[5].fetch_add(retried, Ordering::Relaxed);
+    let last = NOTICE_LINE.load(Ordering::Relaxed);
+    if frame >= last + 300 && NOTICE_LINE.compare_exchange(last, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        let frames = (if last == 0 { 300 } else { frame - last }) as f64;
+        let looks = NOTICE_COUNTS[0].swap(0, Ordering::Relaxed).max(1) as f64;
+        let c = |i: usize| NOTICE_COUNTS[i].swap(0, Ordering::Relaxed) as f64;
+        let (ranges_n, untracked_n, found_n, queued_n, retried_n) = (c(1), c(2), c(3), c(4), c(5));
+        tracing::info!(
+            frame,
+            looks = format_args!("{:.1}", looks / frames),
+            ranges = format_args!("{:.1}", ranges_n / frames),
+            untracked = format_args!("{:.1}", untracked_n / looks),
+            hit = format_args!("{:.2}", found_n / frames),
+            queued = format_args!("{:.2}", queued_n / frames),
+            retried = format_args!("{:.2}", retried_n / frames),
+            "VICTORY_METAL_UNTRACKED_NOTICE per frame: looks, changed ranges noted, viewed textures the watch does not track (a look), of them in a changed range, uploads queued, tracking retries"
+        );
+    }
+}
+
 /// Records that an SRV (or copy/default view, `level = 0`) views mip `level`
 /// and coarser on `t`. A finer view queues another check even if the first
 /// upload has started and has yet to finish staging the coarser view.
@@ -422,6 +591,7 @@ static NEXT_CHECK: AtomicU64 = AtomicU64::new(0);
 /// Uploads newly bound textures and newly exposed mips queued by mid-frame
 /// `sync_heaps`, including when an earlier submission used a coarser view.
 pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
+    take_noticed(frame);
     let mut work: Vec<DirtyWork> = Vec::new();
     for t in take_uploads() {
         if let Some(dw) = t.take_requested(frame) {
@@ -487,6 +657,7 @@ fn midframe_looked() {
 /// load each), taken as the frame's first refresh takes them.
 pub(crate) fn refresh_midframe(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     midframe_looked();
+    take_noticed(frame);
     let mut work: Vec<DirtyWork> = Vec::new();
     for t in take_uploads() {
         if let Some(dw) = t.take_requested(frame) {
@@ -663,6 +834,7 @@ fn take_viewed_batch(todo: &[Arc<MetalTexture>], frame: u64, work: &mut Vec<Dirt
 
 pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     midframe_looked();
+    take_noticed(frame);
     let requested = take_uploads();
     // `VICTORY_METAL_STREAM_TIMES=1` (`crate::stream_times`): scan, take, detile.
     let timed = crate::stream_times::on().then(std::time::Instant::now);
@@ -2747,6 +2919,16 @@ impl MetalTexture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn noticed_ranges_merge_in_order_and_keep_their_remaps() {
+        let mut v = vec![(30, 40, false), (0, 10, false), (10, 20, true), (35, 50, false), (60, 70, false)];
+        merge_noticed(&mut v);
+        assert_eq!(v, vec![(0, 20, true), (30, 50, false), (60, 70, false)]);
+        let mut none: Vec<(usize, usize, bool)> = Vec::new();
+        merge_noticed(&mut none);
+        assert!(none.is_empty());
+    }
 
     #[test]
     fn a_finer_texture_view_uploads_before_the_next_submission_in_the_same_frame() {

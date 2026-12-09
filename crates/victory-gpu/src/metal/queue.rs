@@ -660,7 +660,7 @@ fn upload_viewed() {
     let frame = crate::frame::current();
     let full = *refreshed != Some(frame);
     let midframe = !full && super::texture::midframe_due();
-    if !full && !midframe && !super::texture::has_untried() {
+    if !full && !midframe && !super::texture::has_untried() && !super::texture::has_noticed() {
         return;
     }
     if super::metal().is_none() {
