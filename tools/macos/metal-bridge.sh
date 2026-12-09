@@ -787,6 +787,17 @@ static void amb_present(void)
     if (!on) return;
     unsigned n[8];
     for (int i = 0; i < 8; i++) n[i] = atomic_exchange(&amb_seen[i], 0);
+    // The GPU's counts (AMB_TALLY in ambient_keep, at FLOOR_AT + 3 of the cells buffer): keepings, keepings whose
+    // radiance image was empty (all 64 probes zero), cells that came up with no light. Read as they stand (the GPU can
+    // be a frame or two past what this present showed); the change since the last present is what counts.
+    static unsigned t_was[3];
+    unsigned t[3] = {0, 0, 0};
+    if (ambient_cells && ambient_cells.length >= (2 * 2304 + 5) * 16) {
+        const volatile unsigned *w = (const volatile unsigned *)((const char *)ambient_cells.contents + (2 * 2304 + 4) * 16);
+        for (int i = 0; i < 3; i++) t[i] = w[i];
+    }
+    unsigned dk = t[0] - t_was[0], de = t[1] - t_was[1], dc = t[2] - t_was[2];
+    memcpy(t_was, t, sizeof(t));
     // Counted from the first present with a keeping (loading screens have none).
     static int started;
     if (!started) {
@@ -799,6 +810,18 @@ static void amb_present(void)
     hist[n[0] < 2 ? n[0] : 2][n[4] < 2 ? n[4] : 2]++;
     struct timeval tv;
     gettimeofday(&tv, NULL);
+    static unsigned long long gpu_keeps, gpu_empty, gpu_half;
+    static double cells_dark;
+    gpu_keeps += dk;
+    gpu_empty += de;
+    cells_dark += dc;
+    if (dk && dc > dk * 1152u) gpu_half++;
+    if (de || (dk && dc > dk * 1152u)) {
+        static unsigned logged;
+        if (++logged <= 400)
+            fprintf(stderr, "victory_metal: AMBIENT_TRACE empty: present %llu at %.3f: GPU keepings %u, with an empty radiance image %u, cells with no light %u (%u a keeping, of 2304)\n",
+                    presents, tv.tv_sec + tv.tv_usec / 1e6, dk, de, dc, dk ? dc / dk : 0);
+    }
     if (n[0] != 1 || n[4] != 1 || n[7]) {
         odd++;
         if (odd <= 400)
@@ -807,8 +830,11 @@ static void amb_present(void)
     }
     if (presents % 300 == 0) {
         fprintf(stderr, "victory_metal: AMBIENT_TRACE %llu presents, %llu odd ones, at %.3f; last 300 by keepings/raises: "
-                "0/0 %u 0/1 %u 0/2+ %u 1/0 %u 1/1 %u 1/2+ %u 2+/0 %u 2+/1 %u 2+/2+ %u\n", presents, odd, tv.tv_sec + tv.tv_usec / 1e6,
-                hist[0][0], hist[0][1], hist[0][2], hist[1][0], hist[1][1], hist[1][2], hist[2][0], hist[2][1], hist[2][2]);
+                "0/0 %u 0/1 %u 0/2+ %u 1/0 %u 1/1 %u 1/2+ %u 2+/0 %u 2+/1 %u 2+/2+ %u; GPU since the start: keepings %llu, "
+                "empty radiance images %llu, presents with over half the cells empty %llu, cells with no light %.0f a keeping\n",
+                presents, odd, tv.tv_sec + tv.tv_usec / 1e6,
+                hist[0][0], hist[0][1], hist[0][2], hist[1][0], hist[1][1], hist[1][2], hist[2][0], hist[2][1], hist[2][2],
+                gpu_keeps, gpu_empty, gpu_half, gpu_keeps ? cells_dark / gpu_keeps : 0.0);
         memset(hist, 0, sizeof(hist));
     }
 }
@@ -4150,6 +4176,32 @@ static const char *AMBIENT_SOURCE =
     "                         texture2d<float, access::read> radiance [[texture(1)]], uint2 at [[thread_position_in_grid]]) {\n"
     "    if (at.x >= CX || at.y >= CY) return;\n"
     "    float3 sum = float3(0.0f);\n"
+    // VICTORY_AMBIENT_CUTHOLD (CUT_HOLD) and VICTORY_AMBIENT_TRACE (AMB_TALLY), both off by default (9 Dec): 64 probes
+    // over the whole radiance image tell whether it is empty this frame (every probe zero or not a number), which by the
+    // black-shade theory is the frame after a camera cut. With CUT_HOLD every cell then keeps what it had (the light
+    // stays the last frame's instead of falling to the floor's); with AMB_TALLY the keepings, the empty images and the
+    // cells that came up with no light are counted at FLOOR_AT + 3 (read by amb_present, the log's AMBIENT_TRACE lines).
+    // A cell can be empty on its own (sky, by its look) without the image being empty: only the whole image holds.
+    "#if defined(CUT_HOLD) || defined(AMB_TALLY)\n"
+    "    uint probes_lit = 0u;\n"
+    "    for (uint j = 0u; j < 8u; j++)\n"
+    "        for (uint i = 0u; i < 8u; i++) {\n"
+    "            uint2 q = min(uint2((float2(i, j) + 0.5f) * float2(s.width, s.height) / 8.0f), uint2(s.width - 1, s.height - 1));\n"
+    "            float3 c = radiance.read(q).xyz;\n"
+    "            bool sane = c.x >= 0.0f && c.y >= 0.0f && c.z >= 0.0f && c.x < 65100.0f && c.y < 65100.0f && c.z < 65100.0f;\n"
+    "            probes_lit += sane && luma(c) > 1e-6f ? 1u : 0u;\n"
+    "        }\n"
+    "#endif\n"
+    "#ifdef AMB_TALLY\n"
+    "    device atomic_uint *tally = (device atomic_uint *)&cells[FLOOR_AT + 3u];\n"
+    "    if (at.x == 0u && at.y == 0u) {\n"
+    "        atomic_fetch_add_explicit(&tally[0], 1u, memory_order_relaxed);\n"
+    "        if (probes_lit == 0u) atomic_fetch_add_explicit(&tally[1], 1u, memory_order_relaxed);\n"
+    "    }\n"
+    "#endif\n"
+    "#ifdef CUT_HOLD\n"
+    "    if (probes_lit == 0u) return;\n"
+    "#endif\n"
     // VICTORY_AMBIENT_STEADY (STEADY, off by default, 8 Dec night): the 25 fixed points of a cell caught or missed a
     // lamp, a glint or a sunlit edge as the camera moved, so a cell's light jumped from frame to frame and the light
     // gathered from it flickered in patches; with STEADY a cell is the mean of its whole area (at most 16x16 reads)
@@ -4173,10 +4225,16 @@ static const char *AMBIENT_SOURCE =
     // A cell with no light at all this frame keeps what it had: the frame after a camera cut the title's radiance image
     // can still be empty, and the points gathered from empty cells (and so the light, clamped to a multiple of theirs)
     // came out zero, which left everything in shade at the floor's light for that frame (black porches and walls).
+    "#ifdef AMB_TALLY\n"
+    "    if (lit == 0.0f) atomic_fetch_add_explicit(&tally[2], 1u, memory_order_relaxed);\n"
+    "#endif\n"
     "    if (lit == 0.0f && had.w > 0.0f) return;\n"
     "    float keep = had.w > 0.0f ? exp(-s.dt * 1000.0f / STEADY_MS) : 0.0f;\n"
     "    cells[at.y * CX + at.x] = float4(mix(now, had.xyz, keep), 1.0f);\n"
     "#else\n"
+    "#ifdef AMB_TALLY\n"
+    "    uint lit25 = 0u;\n"
+    "#endif\n"
     "    for (uint y = 0; y < 5; y++)\n"
     "        for (uint x = 0; x < 5; x++) {\n"
     "            uint2 p = uint2((float2(at) + (float2(x, y) + 0.5f) / 5.0f) * float2(s.width, s.height) / float2(CX, CY));\n"
@@ -4184,8 +4242,14 @@ static const char *AMBIENT_SOURCE =
     "            float3 c = radiance.read(p).xyz;\n"
     "            bool sane = c.x >= 0.0f && c.y >= 0.0f && c.z >= 0.0f && c.x < 65100.0f && c.y < 65100.0f && c.z < 65100.0f;\n"
     "            if (!sane) c = float3(0.0f);\n"
+    "#ifdef AMB_TALLY\n"
+    "            lit25 += luma(c) > 1e-6f ? 1u : 0u;\n"
+    "#endif\n"
     "            sum += c / max(1.0f, luma(c) / 20.0f);\n"
     "        }\n"
+    "#ifdef AMB_TALLY\n"
+    "    if (lit25 == 0u) atomic_fetch_add_explicit(&tally[2], 1u, memory_order_relaxed);\n"
+    "#endif\n"
     "    cells[at.y * CX + at.x] = float4(sum / 25.0f, 1.0f);\n"
     "#endif\n"
     "}\n"
@@ -4653,7 +4717,7 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
     static id<MTLComputePipelineState> made[7], made_off[7];  // made_off: without WIDE and SHINE (VICTORY_METAL_AB=<s>:light)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        ambient_cells = [device newBufferWithLength:(2 * 2304 + 4) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        ambient_cells = [device newBufferWithLength:(2 * 2304 + 5) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         ambient_points = [device newBufferWithLength:160 * 90 * 48 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         if (ambient_cells) memset(ambient_cells.contents, 0, ambient_cells.length);
         if (ambient_points) memset(ambient_points.contents, 0, ambient_points.length);
@@ -4786,6 +4850,22 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
             ambient_macros[@"STEADY_SKY_FALL"] = [NSString stringWithFormat:@"%.3ff", sv[2] * 1000.0f];
             fprintf(stderr, "victory_metal: VICTORY_AMBIENT_STEADY: cells are their whole area's mean and follow it over %.0f ms; the outdoors share rises by %.1f s and falls by %.1f s\n",
                     sv[0], sv[1], sv[2]);
+        }
+        // VICTORY_AMBIENT_TRACE=1 also counts on the GPU (AMB_TALLY in ambient_keep) the keepings whose radiance image was
+        // empty and the cells that came up with no light; VICTORY_AMBIENT_CUTHOLD=1 (off by default, 9 Dec): when the
+        // radiance image is empty (the frame after a camera cut, by the black-shade theory) the cells keep the last
+        // frame's light, so the shade does not fall to the floor's light (black) for that frame. Only a whole empty image
+        // holds; a cell empty on its own (sky) does not.
+        const char *tally_e = getenv("VICTORY_AMBIENT_TRACE");
+        if (tally_e && atoi(tally_e) > 0) {
+            if (!ambient_macros) ambient_macros = [NSMutableDictionary new];
+            ambient_macros[@"AMB_TALLY"] = @"1";
+        }
+        const char *cut_e = getenv("VICTORY_AMBIENT_CUTHOLD");
+        if (cut_e && atoi(cut_e) > 0) {
+            if (!ambient_macros) ambient_macros = [NSMutableDictionary new];
+            ambient_macros[@"CUT_HOLD"] = @"1";
+            fprintf(stderr, "victory_metal: VICTORY_AMBIENT_CUTHOLD: when the radiance image is empty (64 probes, all zero) the stand-in light keeps the last frame's cells\n");
         }
         // VICTORY_AMBIENT_WIDE=<gain>[,<radius m>,<cover>] (off by default; values left out: 1, 2, 0.5; 8 Dec night): a second,
         // wider shade (WIDE in ambient_raise) out to <radius> metres, raised to the power <gain>, on the estimate, the floor and the sky's
