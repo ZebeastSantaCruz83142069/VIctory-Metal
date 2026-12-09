@@ -418,6 +418,41 @@ With `VICTORY_METAL_SERIAL_COMPUTE=0` the facial blendshape network (the MatMul 
 is no longer on the frame's critical path. `VICTORY_NATIVE_F16=1 VICTORY_F16_LEAN=1` on top measured 10.37 and 10.32
 fps (10.76 and 10.79 over all frames) against 9.97 to 10.68 (10.44 to 11.17) without: no gain.
 
+## The stand-in light: depth and shine (8 December, night)
+
+Without a built BVH the title's rays find nothing, so on Metal `VICTORY_AMBIENT=estimate` replaces the screen probes'
+indirect light with an estimate gathered from the surfaces on screen (`ambient_estimate.rs`, the bridge's `ambient_*`
+kernels). Two things made it look unnatural in every scene: nothing got darker under cars, porches or furniture, or in
+a room's corners (the only shade reached 0.6 m), and the reflection hold kept every reflection under half the light
+around it and, with `VICTORY_AMBIENT_HOLD_CHROMA=3`, took its colour, so car paint, glass and water looked matte.
+Two bridge switches, both off by default, address them:
+
+| Switch | What it does |
+|---|---|
+| `VICTORY_AMBIENT_WIDE=<gain>[,<radius m>,<cover>]` | A second, wider shade in the raise (16 depth samples, more of them near the texel, out to `<radius>`, 2 m when left out), raised to the power `<gain>` (1), on the estimate, the floor and (by its square root) the sky term. `<cover>` (0.5; needs `VICTORY_AMBIENT_SKYVIS`): outdoors, a face that sees no sky (a porch's floor and back wall, the ground under a roof) keeps that much less of the estimate (half of it on a wall), which gathers the whole picture's light, sunlit street included. |
+| `VICTORY_AMBIENT_SHINE=<gain>[,<top>]` | Needs `VICTORY_AMBIENT_SKYVIS`. Outdoors (its sky share), where a reflecting surface sees the sky (the same horizon search, from the depth the raise read last, which the bridge binds to the hold) and by its facing (1 up, 0.5 a wall), the reflection keeps `<gain>` of the title's own value, colour included, up to `<top>` (2) times the sky dome's mean, instead of the hold's cap. Indoors and under cover the hold is as before. |
+
+`VICTORY_METAL_AB=<s>:light` turns only these two each phase (the bridge builds the stand-in's kernels with and
+without them), so a still camera gives pictures of the same scene with and without; each `ab phase` line now ends
+with the phase's end on the wall clock (`ends <epoch s>`), to match screen captures to phases by their file times.
+
+### Flicker
+
+Captures three a second (the harness's `flashscan.sh`, scored per kind) showed four kinds: the whole picture drifting
+for seconds after a camera cut or a look up or down; patches whose light jumped for a frame; bright specks; and frames
+in which everything in shade went black (outdoors, the frame after a cut) or a face did (indoors). Two of the
+stand-in's own causes:
+
+- `ambient_keep` read 25 fixed points of each of its 64x36 cells, so a lamp, a glint or a sunlit edge was caught or
+  missed as the camera moved, and the light gathered from that cell jumped; nothing smoothed it over time.
+- The outdoors share (`VICTORY_AMBIENT_SKYVIS`) followed the sky's part of the picture with a 4 s fall, so looking
+  down a street took the sky's light out of the shade within seconds and looking up brought it back.
+
+| Switch | What it does |
+|---|---|
+| `VICTORY_AMBIENT_STEADY=<trail ms>[,<sky rise s>,<sky fall s>]` | Each cell is the mean of its whole area (at most 16x16 reads) and follows it with a time constant of `<trail ms>` (300); the outdoors share rises by `<sky rise s>` (1) and falls by `<sky fall s>` (20; 1 and 4 before). Off by default. |
+| `VICTORY_AMBIENT_TRACE=1` | Diagnostics, off by default: counts the stand-in's passes between presents and logs each present without exactly one keeping and one raise, or whose raise had no depth, with the wall-clock time (`AMBIENT_TRACE present ...`), to set beside captures of black frames. |
+
 ## Benchmark (harness, not in this repository)
 
 A run is scored from gameplay, not from its start: the cell save opens with an 80-second letterboxed cutscene that
