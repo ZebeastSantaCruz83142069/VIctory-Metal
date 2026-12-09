@@ -428,6 +428,121 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             work.push(dw);
         }
     }
+    record_work(work, stream)
+}
+
+/// `VICTORY_METAL_MIDFRAME_UPLOADS=1` (off by default; `count`: only counts
+/// what it would upload): a submission after the frame's first also uploads
+/// the viewed textures the write watch saw written since the last look
+/// ([`refresh_midframe`]). Without it, what the title writes into a texture
+/// after the frame's first submission reaches the GPU at the next frame's
+/// first one, and a draw in between reads what the texture held before (in
+/// a texture of its own never filled there: zeros, black): data the title
+/// streams in and draws in the same frame (a long frame gives it time to)
+/// shows a frame late.
+fn midframe_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_METAL_MIDFRAME_UPLOADS") {
+            Ok(v) if v.trim() == "count" => 2,
+            Ok(v) if crate::switch::value_is_on(Some(std::ffi::OsStr::new(v.trim()))) => 1,
+            _ => 0,
+        };
+        if mode != 0 {
+            tracing::info!(
+                count_only = mode == 2,
+                "VICTORY_METAL_MIDFRAME_UPLOADS: later submissions of a frame also upload viewed textures written since the last look"
+            );
+        }
+        mode
+    })
+}
+
+/// [`crate::watch::texture_marks`] when written viewed textures were last
+/// looked for (a refresh, full or mid-frame).
+static MIDFRAME_MARKS: AtomicU64 = AtomicU64::new(0);
+
+/// Since the last line: mid-frame looks, viewed textures found written,
+/// uploads made (requested ones included), bytes taken, frames.
+static MIDFRAME_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static MIDFRAME_LINE: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a later submission of a frame looks for written viewed textures
+/// ([`midframe_mode`]): the watch marked a texture's tracker since the last
+/// look.
+pub(crate) fn midframe_due() -> bool {
+    midframe_mode() != 0 && crate::watch::texture_marks() != MIDFRAME_MARKS.load(Ordering::Acquire)
+}
+
+/// A refresh is about to look at every viewed texture: marks from here on
+/// are the next look's.
+fn midframe_looked() {
+    if midframe_mode() != 0 {
+        MIDFRAME_MARKS.store(crate::watch::texture_marks(), Ordering::Release);
+    }
+}
+
+/// [`refresh_untried`] and, of the viewed textures the write watch tracks,
+/// those it saw written since the last look (each tracker's dirty bit: one
+/// load each), taken as the frame's first refresh takes them.
+pub(crate) fn refresh_midframe(frame: u64, stream: &mut Stream) -> Vec<Staging> {
+    midframe_looked();
+    let mut work: Vec<DirtyWork> = Vec::new();
+    for t in take_uploads() {
+        if let Some(dw) = t.take_requested(frame) {
+            work.push(dw);
+        }
+    }
+    let written: Vec<Arc<MetalTexture>> = {
+        let viewed = VIEWED.read().unwrap_or_else(|e| e.into_inner());
+        viewed
+            .iter()
+            .filter(|t| {
+                let bit = t.tracked_bit.load(Ordering::Relaxed);
+                t.tracked_state.load(Ordering::Relaxed) == 1
+                    && bit != u32::MAX
+                    && !crate::watch::clean_bit(Some(bit))
+                    && t.tried.load(Ordering::Relaxed)
+                    && t.live_slots.load(Ordering::Relaxed) > 0
+                    && !t.gpu_written.load(Ordering::Relaxed)
+            })
+            .cloned()
+            .collect()
+    };
+    let found = written.len() as u64;
+    if midframe_mode() == 1 {
+        for t in written {
+            if let Some((tracked, tried, copy, zero, sum)) = t.take_dirty_inner(frame, true) {
+                work.push(DirtyWork { tex: t, tracked, tried, copy, zero, sum });
+            }
+        }
+    }
+    let bytes: usize = work.iter().flat_map(|dw| dw.copy.iter()).map(|&(a, b)| b.saturating_sub(a)).sum();
+    MIDFRAME_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    MIDFRAME_COUNTS[1].fetch_add(found, Ordering::Relaxed);
+    MIDFRAME_COUNTS[2].fetch_add(work.len() as u64, Ordering::Relaxed);
+    MIDFRAME_COUNTS[3].fetch_add(bytes as u64, Ordering::Relaxed);
+    let last = MIDFRAME_LINE.load(Ordering::Relaxed);
+    if frame >= last + 300 && MIDFRAME_LINE.compare_exchange(last, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        let frames = (if last == 0 { 300 } else { frame - last }) as f64;
+        let c = |i: usize| MIDFRAME_COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames;
+        let (looks, found, uploads, bytes) = (c(0), c(1), c(2), c(3));
+        tracing::info!(
+            frame,
+            looks = format_args!("{looks:.1}"),
+            written = format_args!("{found:.2}"),
+            uploads = format_args!("{uploads:.2}"),
+            kib = format_args!("{:.1}", bytes / 1024.0),
+            "VICTORY_METAL_MIDFRAME_UPLOADS per frame: later submissions that looked, viewed textures found written since the last look, uploads made, KiB taken"
+        );
+    }
+    record_work(work, stream)
+}
+
+/// Detiles `work` into staging (on workers when there are two or more) and
+/// records its uploads into `stream`; the staging memory to keep until the
+/// GPU has run them.
+fn record_work(work: Vec<DirtyWork>, stream: &mut Stream) -> Vec<Staging> {
     if work.is_empty() {
         return Vec::new();
     }
@@ -547,6 +662,7 @@ fn take_viewed_batch(todo: &[Arc<MetalTexture>], frame: u64, work: &mut Vec<Dirt
 }
 
 pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
+    midframe_looked();
     let requested = take_uploads();
     // `VICTORY_METAL_STREAM_TIMES=1` (`crate::stream_times`): scan, take, detile.
     let timed = crate::stream_times::on().then(std::time::Instant::now);

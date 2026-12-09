@@ -652,12 +652,15 @@ pub(crate) fn take_upload_ns() -> u64 {
 /// queues' lock: the uploads the textures heaps view need, submitted first.
 /// On later submissions in the same frame, also uploads any newly bound
 /// untried CPU-fed textures so mid-frame `sync_heaps` does not leave them
-/// blank for a frame.
+/// blank for a frame, and with `VICTORY_METAL_MIDFRAME_UPLOADS=1` the viewed
+/// ones the write watch saw written since the last look
+/// ([`super::texture::refresh_midframe`]).
 fn upload_viewed() {
     let mut refreshed = REFRESHED.lock().unwrap_or_else(|e| e.into_inner());
     let frame = crate::frame::current();
     let full = *refreshed != Some(frame);
-    if !full && !super::texture::has_untried() {
+    let midframe = !full && super::texture::midframe_due();
+    if !full && !midframe && !super::texture::has_untried() {
         return;
     }
     if super::metal().is_none() {
@@ -667,6 +670,8 @@ fn upload_viewed() {
     let mut uploads = super::Stream::default();
     let staging = if full {
         super::texture::refresh_viewed(frame, &mut uploads)
+    } else if midframe {
+        super::texture::refresh_midframe(frame, &mut uploads)
     } else {
         super::texture::refresh_untried(frame, &mut uploads)
     };

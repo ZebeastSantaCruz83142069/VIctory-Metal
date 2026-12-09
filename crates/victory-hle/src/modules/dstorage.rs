@@ -560,19 +560,40 @@ impl Lanes {
         if elapsed.as_secs() >= 5 {
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
-            tracing::debug!(
-                requests = *requests,
-                mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
-                busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
-                reading_workers = format_args!("{:.2}", reading / elapsed.as_secs_f64()),
-                staging_waits = std::mem::take(&mut self.refused),
-                bcpack_mb = self.bcpack.0 / 1_000_000,
-                bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
-                page_destinations = std::mem::take(&mut self.pages),
-                waiting,
-                "dstorage: last {:.1} s",
-                elapsed.as_secs_f64()
-            );
+            let secs = elapsed.as_secs_f64();
+            let (mb_per_s, busy_workers) = (*bytes as f64 / secs / 1e6, busy.as_secs_f64() / secs);
+            let (reading_workers, bcpack_workers) = (reading / secs, self.bcpack.1.as_secs_f64() / secs);
+            let (staging_waits, pages) = (std::mem::take(&mut self.refused), std::mem::take(&mut self.pages));
+            let bcpack_mb = self.bcpack.0 / 1_000_000;
+            // `VICTORY_READ_STATS=1`: this line in release builds too (how
+            // busy the workers are while the title streams).
+            if super::read_stats::on() {
+                tracing::info!(
+                    requests = *requests,
+                    mb_per_s = format_args!("{mb_per_s:.1}"),
+                    busy_workers = format_args!("{busy_workers:.2}"),
+                    reading_workers = format_args!("{reading_workers:.2}"),
+                    staging_waits,
+                    bcpack_mb,
+                    bcpack_workers = format_args!("{bcpack_workers:.2}"),
+                    page_destinations = pages,
+                    waiting,
+                    "dstorage: last {secs:.1} s"
+                );
+            } else {
+                tracing::debug!(
+                    requests = *requests,
+                    mb_per_s = format_args!("{mb_per_s:.1}"),
+                    busy_workers = format_args!("{busy_workers:.2}"),
+                    reading_workers = format_args!("{reading_workers:.2}"),
+                    staging_waits,
+                    bcpack_mb,
+                    bcpack_workers = format_args!("{bcpack_workers:.2}"),
+                    page_destinations = pages,
+                    waiting,
+                    "dstorage: last {secs:.1} s"
+                );
+            }
             self.done = Default::default();
             self.bcpack = Default::default();
             self.since = None;
