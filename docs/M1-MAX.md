@@ -406,6 +406,16 @@ than 40). Three causes in how a title texture reaches the GPU, each a switch, of
   right after the submission's uploads; later writes to that slot follow its copy. A world load held ~3,300 such
   entries in 300 frames.
 
+## How far the title runs ahead of the GPU (`VICTORY_METAL_PRESENT_AHEAD`, 9 December)
+
+At about 10 frames a second each frame the title has queued ahead of the GPU is another 100 ms between a button and
+the screen. `VICTORY_METAL_PRESENT_AHEAD=count` (off by default) logs, every 300 presents, how many of the title's
+earlier frames the GPU still had to finish when it presented the next one (`... earlier frames unfinished at the
+present 0: a, 1: b, 2: c, 3+: d`). `=<n>` (0 to 3) also holds the present until at most `n` earlier frames are left
+(at most 250 ms a present, counted when it times out), so the title starts its next frame later, nearer the GPU.
+While the GPU is the bottleneck it stays busy, and the frame rate should not change; `n` = 0 is the shortest
+delay that still lets the title prepare a frame while the GPU draws the one before.
+
 ## Compute without the converter's bounds checks, and guarded writes (5-6 December)
 
 `VICTORY_METAL_NOBOUNDS_AB=2` binds a twin of every title compute pipeline that was converted without the converter's

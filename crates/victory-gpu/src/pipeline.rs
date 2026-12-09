@@ -308,7 +308,10 @@ impl Shader {
                             "shader translated"
                         );
                         // D3DMetal makes such a pipeline and marks it a no-op:
-                        // its draws are dropped without an error (#132).
+                        // its draws are dropped without an error (#132). Linking
+                        // with each pixel shader (on under Wine) usually brings it
+                        // under: "mesh and pixel linked under 32 KiB" says so per
+                        // pair, and a pair still over is refused and logged.
                         use victory_shader::emit::{METAL_MESH_OUTPUT_BYTES, mesh_outputs};
                         if let Some(o) = mesh_outputs(&t.host.dxil)
                             .filter(|o| o.bytes() > METAL_MESH_OUTPUT_BYTES)
@@ -322,7 +325,7 @@ impl Shader {
                                 primitives = o.primitives,
                                 vertex_components = o.vertex_components,
                                 primitive_components = o.primitive_components,
-                                "mesh shader outputs exceed Metal's limit; its draws are likely dropped"
+                                "mesh shader outputs exceed Metal's limit before linking with its pixel shaders"
                             );
                         }
                     }

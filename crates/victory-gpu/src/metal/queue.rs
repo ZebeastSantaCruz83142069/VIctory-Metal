@@ -262,6 +262,7 @@ pub(crate) fn present(
     let Some(m) = super::metal() else {
         return;
     };
+    present_ahead(m);
     if !m.has_layer() || frame.is_multiple_of(super::REFIT) {
         let snapshot = if super::gamemv::enabled() {
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -285,6 +286,78 @@ pub(crate) fn present(
         *pending += 1;
     }
     enqueue_submit(SubmitJob::Present { frame, size, texture, overlay });
+}
+
+/// `VICTORY_METAL_PRESENT_AHEAD` (off by default; 9 Dec): how far the title
+/// runs ahead of the GPU. `count` logs, every 300 presents, how many of the
+/// title's earlier frames the GPU still had to finish when it presented the
+/// next one: each is another frame time between a button and the screen.
+/// `<n>` (0..3) also waits in the present until at most `n` earlier frames are
+/// left (at most 250 ms a present), so the title starts its next frame later
+/// and closer to the GPU; while the GPU is the bottleneck it stays busy.
+fn present_ahead_mode() -> Option<Option<usize>> {
+    static MODE: OnceLock<Option<Option<usize>>> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let v = std::env::var("VICTORY_METAL_PRESENT_AHEAD").ok()?;
+        let mode = match v.trim() {
+            "count" => Some(None),
+            v => v.parse::<usize>().ok().filter(|n| *n <= 3).map(Some),
+        };
+        if let Some(limit) = mode {
+            tracing::info!(?limit, "VICTORY_METAL_PRESENT_AHEAD: earlier frames the GPU has still to finish at each present");
+        }
+        mode
+    })
+}
+
+struct Ahead {
+    /// Submission tokens at the last presents, oldest first.
+    tokens: VecDeque<u64>,
+    /// Presents by how many earlier frames were unfinished: 0, 1, 2, 3 or more.
+    counts: [u64; 4],
+    waited_ns: u64,
+    waits: u64,
+    timeouts: u64,
+    presents: u64,
+}
+
+static AHEAD: Mutex<Ahead> =
+    Mutex::new(Ahead { tokens: VecDeque::new(), counts: [0; 4], waited_ns: 0, waits: 0, timeouts: 0, presents: 0 });
+
+fn present_ahead(m: &super::Metal) {
+    let Some(limit) = present_ahead_mode() else { return };
+    let now_token = pending_token();
+    let mut a = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+    let unfinished = a.tokens.iter().filter(|t| !token_finished(**t)).count();
+    a.counts[unfinished.min(3)] += 1;
+    // Tokens only grow, so "at most n unfinished" is "the (n+1)th newest finished".
+    if let Some(n) = limit
+        && unfinished > n
+        && let Some(&token) = a.tokens.iter().rev().nth(n)
+        && let Some(serial) = serial_for_token(token)
+    {
+        let started = std::time::Instant::now();
+        if m.wait(serial, std::time::Duration::from_millis(250)) < serial {
+            a.timeouts += 1;
+        }
+        advance_finished_tokens();
+        a.waited_ns += started.elapsed().as_nanos() as u64;
+        a.waits += 1;
+    }
+    a.tokens.push_back(now_token);
+    while a.tokens.len() > 4 {
+        a.tokens.pop_front();
+    }
+    a.presents += 1;
+    if a.presents.is_multiple_of(300) {
+        tracing::info!(
+            "VICTORY_METAL_PRESENT_AHEAD {} presents: earlier frames unfinished at the present 0: {}, 1: {}, 2: {}, 3+: {}; \
+             waited {} times, {:.1} ms a present, {} timed out",
+            a.presents, a.counts[0], a.counts[1], a.counts[2], a.counts[3], a.waits,
+            a.waited_ns as f64 / 1e6 / 300.0, a.timeouts
+        );
+        (a.counts, a.waited_ns, a.waits, a.timeouts) = ([0; 4], 0, 0, 0);
+    }
 }
 
 /// Diagnostic (`VICTORY_METAL_SYNC=1`, off by default): each submission
