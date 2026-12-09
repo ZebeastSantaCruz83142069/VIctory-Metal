@@ -943,6 +943,7 @@ extern "system" fn write_blob(
         return E_INVALIDARG;
     }
     if size > MAX_UPDATE {
+        tracing::warn!(blob = %name, size, "game save: blob refused, past the update size limit");
         return UPDATE_TOO_BIG;
     }
     let data = if size == 0 {
@@ -968,7 +969,24 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
     let hr = get(update).map_or(E_INVALIDARG, Update::submit);
+    log_submit(get(update), hr);
     xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+}
+
+/// One line a save the title submits (a few a session): its container, the
+/// blobs it writes and deletes, their bytes; one refused at warn with the
+/// result the title gets (the title shows "couldn't autosave" for those).
+fn log_submit(update: Option<&Update>, hr: HRESULT) {
+    let (container, written, deleted, bytes) = update.map_or((String::new(), 0, 0, 0), |u| {
+        let written = u.changes.iter().filter(|c| c.1.is_some()).count();
+        let bytes: usize = u.changes.iter().filter_map(|c| c.1.as_ref()).map(Vec::len).sum();
+        (u.name.clone(), written, u.changes.len() - written, bytes)
+    });
+    if hr < 0 {
+        tracing::warn!(container = %container, written, deleted, bytes, hr = format_args!("{:#010x}", hr as u32), "game save: update refused");
+    } else {
+        tracing::info!(container = %container, written, deleted, bytes, "game save: update written");
+    }
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
