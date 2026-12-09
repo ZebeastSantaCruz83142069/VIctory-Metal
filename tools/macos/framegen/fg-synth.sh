@@ -399,6 +399,31 @@ kernel void fgd_source_of(device const uint *grid [[buffer(1)]],
     if (cell >= 0 && grid[cell] == keys[i]) src[cell] = i;
 }
 
+#ifdef FGD_HOLD
+// VICTORY_METAL_FRAMEGEN_HOLD: how much of this pair's time-t image curr uncovers too widely to fill. A hole cell counts
+// when every cell within FGD_HOLD_REACH of it along the four axes is a hole as well: the splat's cracks and the thin
+// slivers beside a silhouette in slow motion do not count, the wide strip a fast turn opens behind the character does.
+// A hole that reaches the image's edge does not count either: what a turn brings in at the edge is open background,
+// and prev has it.
+kernel void fgd_holes(device const uint *grid [[buffer(1)]],
+                      device atomic_uint *deep [[buffer(6)]],
+                      constant fgd_args &a [[buffer(0)]],
+                      uint2 v [[thread_position_in_grid]])
+{
+    int w = int(a.vsize.x), h = int(a.vsize.y);
+    if (int(v.x) >= w || int(v.y) >= h || grid[v.y * uint(w) + v.x]) return;
+    const int2 dirs[4] = {int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1)};
+    for (uint d = 0; d < 4; d++) {
+        for (int r = 1; r <= FGD_HOLD_REACH; r++) {
+            int2 q = int2(v) + dirs[d] * r;
+            if (any(q < 0) || q.x >= w || q.y >= h) return;
+            if (grid[uint(q.y) * uint(w) + uint(q.x)]) return;
+        }
+    }
+    atomic_fetch_add_explicit(&deep[0], 1u, memory_order_relaxed);
+}
+#endif
+
 inline float2 fgd_cell_motion(device const float2 *motion, device const uint *src, uint cell, constant fgd_args &a)
 {
     // src is written for every cell whose key is set; the clamp keeps a stray index in the buffer anyway.
@@ -445,6 +470,9 @@ kernel void fgd_warp(texture2d<float> prev [[texture(0)]],
                      device const uint *src [[buffer(3)]],
                      device const float2 *motion [[buffer(4)]],
                      device const uint *keys [[buffer(5)]],
+#ifdef FGD_HOLD
+                     device const uint *deep [[buffer(6)]],
+#endif
                      uint2 pixel [[thread_position_in_grid]])
 {
     if (pixel.x >= out.get_width() || pixel.y >= out.get_height()) return;
@@ -465,6 +493,14 @@ kernel void fgd_warp(texture2d<float> prev [[texture(0)]],
         out.write(half4(half3(result), 1), pixel);
         return;
     }
+#ifdef FGD_HOLD
+    // VICTORY_METAL_FRAMEGEN_HOLD: this pair uncovers more than any fill can make up (fgd_holes): rather than invent it,
+    // the generated frames show the nearer real frame, as on a cut. Counted once a pair, so its frames all agree.
+    if (float(deep[0]) > FGD_HOLD * float(a.cells)) {
+        out.write(half4(half3(result), 1), pixel);
+        return;
+    }
+#endif
 #ifndef FGD_STILL_MV
     if (fgs_still(prev, curr, p, fgs_difference(old, c))) {
         out.write(half4(half3(c), 1), pixel);
@@ -674,6 +710,13 @@ static id<MTLComputePipelineState> fgs_pipeline(id<MTLDevice> d, id<MTLLibrary> 
     // VICTORY_METAL_FRAMEGEN_DEPTH=1: the depth-ordered warp, this pair's TAA velocity and depth, and its grids.
     id<MTLComputePipelineState> _dOrder, _dDilate, _dClear, _dSplat, _dSource, _dWarp, _dWarpB;
     id<MTLBuffer> _grid, _src, _order, _motion, _keys;
+    // VICTORY_METAL_FRAMEGEN_HOLD: the deep-hole count of this pair (counted at its first generated frame), and tallies.
+    id<MTLComputePipelineState> _dHoles;
+    id<MTLBuffer> _deep;
+    BOOL _holesPending;
+    double _hold;
+    unsigned _holdPairs, _holdHeld, _holdBins[4];
+    double _holdMax;
     BOOL _dilatePending;
     id<MTLTexture> _velocity, _depth;
     NSUInteger _gridW, _gridH;
@@ -734,6 +777,21 @@ static id<MTLComputePipelineState> fgs_pipeline(id<MTLDevice> d, id<MTLLibrary> 
                    holeMode & 1 ? " the layer behind the occluder moves them" : "",
                    holeMode & 2 ? "; still only where the surface does not move" : "",
                    (holeMode & 5) == 5 ? "; filled from the frame that saw the layer" : "");
+        // VICTORY_METAL_FRAMEGEN_HOLD=<per mille>[,<reach>] (8 Dec evening, off by default): a pair whose wide holes
+        // (every cell within <reach> along the axes a hole too, default 4) cover more than <per mille> of the cells
+        // shows its nearer real frame instead of generated ones: fast turns step at the game's rate rather than
+        // smear what neither frame shows. A large value only counts (the 5 s line), for calibration.
+        const char *hold = getenv("VICTORY_METAL_FRAMEGEN_HOLD");
+        double holdPermille = 0;
+        int holdReach = 4;
+        if (hold && sscanf(hold, "%lf,%d", &holdPermille, &holdReach) >= 1 && holdPermille > 0 && holdReach >= 1
+            && holdReach <= 32) {
+            _hold = holdPermille / 1000.0;
+            dsrc = [[NSString stringWithFormat:@"#define FGD_HOLD ((float)(%.9g))\n#define FGD_HOLD_REACH %d\n", _hold, holdReach]
+                stringByAppendingString:dsrc];
+            FG_LOG("synth: hold (VICTORY_METAL_FRAMEGEN_HOLD=%s): a pair whose holes %d cells deep cover over %.3g %% of the "
+                   "image shows its nearer real frame\n", hold, holdReach, 100.0 * _hold);
+        }
         id<MTLLibrary> dlib = [d newLibraryWithSource:dsrc options:nil error:&error];
         if (!dlib) FG_LOG("synth: depth warp compilation: %s\n", error.localizedDescription.UTF8String ?: "?");
         _dOrder = dlib ? fgs_pipeline(d, dlib, @"fgd_order") : nil;
@@ -742,6 +800,10 @@ static id<MTLComputePipelineState> fgs_pipeline(id<MTLDevice> d, id<MTLLibrary> 
         _dSplat = dlib ? fgs_pipeline(d, dlib, @"fgd_splat") : nil;
         _dSource = dlib ? fgs_pipeline(d, dlib, @"fgd_source_of") : nil;
         _dWarp = dlib ? fgs_pipeline(d, dlib, @"fgd_warp") : nil;
+        if (_hold > 0) {
+            _dHoles = dlib ? fgs_pipeline(d, dlib, @"fgd_holes") : nil;
+            if (!_dHoles) _dWarp = nil;
+        }
         _order = [d newBufferWithLength:4 * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         if (!_dOrder || _dOrder.maxTotalThreadsPerThreadgroup < 256 || !_dDilate || !_dClear || !_dSplat || !_dSource
             || !_dWarp || !_order) {
@@ -764,6 +826,9 @@ static id<MTLComputePipelineState> fgs_pipeline(id<MTLDevice> d, id<MTLLibrary> 
                 if (sh & 1) bsrc = [@"#define FGD_HOLE_LAYER 1\n" stringByAppendingString:bsrc];
                 if (sh & 2) bsrc = [@"#define FGD_STILL_MV 1\n" stringByAppendingString:bsrc];
                 if ((sh & 5) == 5) bsrc = [@"#define FGD_HOLE_PICK 1\n" stringByAppendingString:bsrc];
+                if (_hold > 0)
+                    bsrc = [[NSString stringWithFormat:@"#define FGD_HOLD ((float)(%.9g))\n#define FGD_HOLD_REACH %d\n", _hold, holdReach]
+                        stringByAppendingString:bsrc];
                 error = nil;
                 id<MTLLibrary> blib = [d newLibraryWithSource:bsrc options:nil error:&error];
                 _dWarpB = blib ? fgs_pipeline(d, blib, @"fgd_warp") : nil;
@@ -808,6 +873,31 @@ static id<MTLComputePipelineState> fgs_pipeline(id<MTLDevice> d, id<MTLLibrary> 
         FG_LOG("synth: depth order %s (samples below/above 0.5: %u/%u), pair %u\n",
                o[0] ? "reversed" : "conventional", o[1], o[2], _depthPairs);
     }
+    if (_dHoles) {
+        // The previous pair's count: its frames were encoded a game frame ago, so it is settled by now (a late one only
+        // misplaces one pair in the tallies).
+        if (_deep) {
+            double f = (double)((const uint32_t *)_deep.contents)[0] / (double)(_gridW * _gridH);
+            _holdPairs++;
+            _holdHeld += f > _hold;
+            _holdBins[f < 0.0001 ? 0 : f < 0.001 ? 1 : f < 0.01 ? 2 : 3]++;
+            if (f > _holdMax) _holdMax = f;
+            if (_holdPairs >= 50) {
+                FG_LOG("synth: hold: %u of %u pairs held; deep holes <0.01 %% %u, <0.1 %% %u, <1 %% %u, more %u; max %.3f %%\n",
+                       _holdHeld, _holdPairs, _holdBins[0], _holdBins[1], _holdBins[2], _holdBins[3], 100.0 * _holdMax);
+                _holdPairs = _holdHeld = 0;
+                memset(_holdBins, 0, sizeof _holdBins);
+                _holdMax = 0;
+            }
+        }
+        _deep = [_device newBufferWithLength:4 * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        if (_deep) {
+            memset(_deep.contents, 0, 4 * sizeof(uint32_t));
+            _deep.label = @"framegen deep holes";
+        }
+        _holesPending = _deep != nil;
+        if (!_deep) return NO;
+    }
     _velocity = velocity;
     _depth = depth;
     _orderPending = YES;
@@ -850,6 +940,14 @@ static id<MTLComputePipelineState> fgs_pipeline(id<MTLDevice> d, id<MTLLibrary> 
     [enc dispatchThreads:grid threadsPerThreadgroup:group];
     [enc setComputePipelineState:_dSource];
     [enc dispatchThreads:grid threadsPerThreadgroup:group];
+    if (_dHoles) {
+        [enc setBuffer:_deep offset:0 atIndex:6];
+        if (_holesPending) {
+            [enc setComputePipelineState:_dHoles];
+            [enc dispatchThreads:grid threadsPerThreadgroup:group];
+            _holesPending = NO;
+        }
+    }
     [enc setComputePipelineState:_dWarp];
     [enc setTexture:_prev atIndex:0];
     [enc setTexture:_curr atIndex:1];
