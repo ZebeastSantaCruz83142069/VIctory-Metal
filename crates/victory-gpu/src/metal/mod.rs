@@ -416,6 +416,40 @@ struct Presenting {
     last: Option<Instant>,
     longest_ns: u64,
     times_ms: Vec<f32>,
+    /// The counters at the last present (`VICTORY_METAL_SLOW_FRAME_MS`).
+    counters: Counters,
+}
+
+/// Running sums whose growth over one frame the slow-frame line reports.
+#[derive(Default, Clone, Copy)]
+struct Counters {
+    gpu_ns: u64,
+    upload_ns: u64,
+    wait_us: u64,
+    pipelines: u64,
+    wraps: u64,
+}
+
+impl Counters {
+    fn now() -> Counters {
+        Counters {
+            gpu_ns: GPU_NS.load(Ordering::Relaxed),
+            upload_ns: queue::upload_ns(),
+            wait_us: crate::stream_times::waited_total_us(),
+            pipelines: crate::pipeline::metal::made().iter().sum(),
+            wraps: memory::wrap_epoch(),
+        }
+    }
+}
+
+/// mac: `VICTORY_METAL_SLOW_FRAME_MS=<ms>` (off by default): a line for each
+/// frame that took at least that long, with what happened during it, in ns.
+fn slow_frame_ns() -> Option<u64> {
+    static SET: OnceLock<Option<u64>> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let ms: u64 = std::env::var("VICTORY_METAL_SLOW_FRAME_MS").ok()?.trim().parse().ok()?;
+        (ms > 0).then(|| ms.saturating_mul(1_000_000))
+    })
 }
 
 /// mac: `VICTORY_FRAME_TIMES=1` adds every frame's time (present to present,
@@ -461,6 +495,29 @@ impl Metal {
             if frame_times_on() {
                 p.times_ms.push(ns as f32 / 1e6);
             }
+            if let Some(slow) = slow_frame_ns() {
+                let (was, at) = (p.counters, Counters::now());
+                if ns >= slow {
+                    let took = ns as f64 / 1e6;
+                    // The GPU's time of the command buffers that finished during this frame.
+                    let gpu = at.gpu_ns.saturating_sub(was.gpu_ns) as f64 / 1e6;
+                    let upload = at.upload_ns.saturating_sub(was.upload_ns) as f64 / 1e6;
+                    let present = args.cpu_ns as f64 / 1e6;
+                    let wait = at.wait_us.saturating_sub(was.wait_us) as f64 / 1e3;
+                    tracing::info!(
+                        frame,
+                        took_ms = format_args!("{took:.1}"),
+                        gpu_ms = format_args!("{gpu:.1}"),
+                        upload_ms = format_args!("{upload:.1}"),
+                        present_ms = format_args!("{present:.1}"),
+                        pipeline_wait_ms = format_args!("{wait:.1}"),
+                        pipelines_made = at.pipelines.saturating_sub(was.pipelines),
+                        wraps_added = at.wraps.saturating_sub(was.wraps),
+                        "metal: slow frame"
+                    );
+                }
+                p.counters = at;
+            }
         }
         p.frames += 1;
         p.cpu_ns += args.cpu_ns;
@@ -475,6 +532,8 @@ impl Metal {
             FRAME_NS.store((seconds * 1e9 / frames) as u64, Ordering::Relaxed);
             let gpu_ms = GPU_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             let upload_ms = queue::take_upload_ns() as f64 / 1e6 / frames;
+            // Both sums start again from 0.
+            (p.counters.gpu_ns, p.counters.upload_ns) = (0, 0);
             let (bytes, wraps, refused, crossings, misses) = memory::counts();
             memory::sites::report();
             crate::stream_times::report(frames);

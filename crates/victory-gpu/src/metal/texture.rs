@@ -108,6 +108,8 @@ pub(crate) struct MetalTexture {
     checked: AtomicU64,
     sum: AtomicU64,
     uploading: AtomicBool,
+    /// The upload stream ([`UPLOAD_EPOCH`]) that last took an upload of it ([`upload_unqueued`]).
+    taken: AtomicU64,
     /// In [`VIEWED`], and how many live descriptor-heap slots currently name it.
     listed: AtomicBool,
     live_slots: AtomicUsize,
@@ -493,6 +495,110 @@ thread_local! {
     static EAGER_TEST: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
 }
 
+/// `VICTORY_METAL_VIEW_HOLD_ORDER=1` (off by default; `count`: only counts; needs `VICTORY_METAL_VIEW_HOLD=1`):
+/// closes two windows in which a held or new entry can reach the heap before its texture's data does. An upload is
+/// taken (`tried` set, `needs_mip_upload` cleared) while it is still being detiled, before its stream is in the submit
+/// queue: a slot written then on another thread was not held. And a slot held while that upload runs, for a texture
+/// queued after the stream took its uploads, had its entry copied by that stream, ahead of the texture's data. Either
+/// way queued GPU work, or the submission itself, samples a texture with nothing in it (black for a frame).
+pub(crate) fn hold_order_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_METAL_VIEW_HOLD_ORDER") {
+            Ok(v) if v.trim() == "count" => 2,
+            Ok(v) if crate::switch::value_is_on(Some(std::ffi::OsStr::new(v.trim()))) => 1,
+            _ => 0,
+        };
+        if mode != 0 {
+            tracing::info!(
+                count_only = mode == 2,
+                "VICTORY_METAL_VIEW_HOLD_ORDER: held entries wait for the stream that carries their texture's upload"
+            );
+        }
+        mode
+    })
+}
+
+/// The upload stream being built, and the last one in the submit queue.
+static UPLOAD_EPOCH: AtomicU64 = AtomicU64::new(1);
+static ENQUEUED_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// The uploads taken so far are in the submit queue (`metal::queue::upload_viewed`).
+pub(crate) fn uploads_enqueued() {
+    ENQUEUED_EPOCH.store(UPLOAD_EPOCH.fetch_add(1, Ordering::AcqRel), Ordering::Release);
+}
+
+/// Whether an upload of `t` was taken and its stream is not in the submit queue yet.
+pub(crate) fn upload_unqueued(t: &MetalTexture) -> bool {
+    t.taken.load(Ordering::Acquire) > ENQUEUED_EPOCH.load(Ordering::Acquire)
+}
+
+/// `VICTORY_METAL_VIEW_RECHECK=1` (off by default; `count`: only counts): a texture uploaded before that a heap slot
+/// starts viewing, and whose memory the write watch cannot call unchanged (its tracker was dropped while no slot named
+/// it, or is marked written), is uploaded before the next submission, and with `VICTORY_METAL_VIEW_HOLD=1` the slot's
+/// entry waits for that upload. Without it such a texture waits for the next frame's first submission, and draws before
+/// then sample what its memory held when it was last in view: another picture, or black. The title streams new data
+/// into memory it used before, and `VICTORY_METAL_EVICT` keeps textures out of view for far longer than 30 frames.
+fn view_recheck_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_METAL_VIEW_RECHECK") {
+            Ok(v) if v.trim() == "count" => 2,
+            Ok(v) if crate::switch::value_is_on(Some(std::ffi::OsStr::new(v.trim()))) => 1,
+            _ => 0,
+        };
+        if mode != 0 {
+            tracing::info!(
+                count_only = mode == 2,
+                "VICTORY_METAL_VIEW_RECHECK: a cached texture viewed again is checked before the next submission"
+            );
+        }
+        mode
+    })
+}
+
+/// Since the last line: slots that began viewing an uploaded texture whose tracker had been dropped, and one marked
+/// written.
+static RECHECK_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static RECHECK_LINE: AtomicU64 = AtomicU64::new(0);
+
+fn recheck_viewed(t: &MetalTexture) {
+    let mode = view_recheck_mode();
+    if mode == 0 || t.layout.is_none() || t.gpu_written.load(Ordering::Relaxed) || !t.tried.load(Ordering::Acquire) {
+        return;
+    }
+    let why = match t.tracked_state.load(Ordering::Acquire) {
+        0 => 0,
+        1 => {
+            let bit = t.tracked_bit.load(Ordering::Relaxed);
+            if bit == u32::MAX || crate::watch::clean_bit(Some(bit)) {
+                return;
+            }
+            1
+        }
+        _ => return,
+    };
+    RECHECK_COUNTS[why].fetch_add(1, Ordering::Relaxed);
+    if mode == 1 {
+        t.needs_mip_upload.store(true, Ordering::Release);
+    }
+}
+
+fn log_view_recheck(frame: u64) {
+    if view_recheck_mode() == 0 {
+        return;
+    }
+    let last = RECHECK_LINE.load(Ordering::Relaxed);
+    if frame < last + 300 || RECHECK_LINE.compare_exchange(last, frame, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let c: Vec<u64> = RECHECK_COUNTS.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
+    tracing::info!(
+        "VICTORY_METAL_VIEW_RECHECK frame {frame}: slots that began viewing an uploaded texture with its tracker dropped {}, marked written {}",
+        c[0], c[1]
+    );
+}
+
 /// Since the last line: frames, late first uploads of viewed levels, levels
 /// uploaded early, their KiB, and the late ones' KiB.
 static EAGER_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
@@ -762,6 +868,7 @@ pub(crate) fn add_slot(t: &Arc<MetalTexture>) {
         if first_slot && t.tracked_state.load(Ordering::Acquire) == 2 {
             t.needs_mip_upload.store(true, Ordering::Release);
         }
+        recheck_viewed(t);
         if !t.tried.load(Ordering::Acquire) || t.needs_mip_upload.load(Ordering::Acquire) {
             queue_upload(t);
         }
@@ -1036,6 +1143,9 @@ fn take_viewed_batch(todo: &[Arc<MetalTexture>], frame: u64, work: &mut Vec<Dirt
         if t.gpu_written.load(Ordering::Relaxed) || !t.should_check(frame, false) {
             continue;
         }
+        if !t.tried.load(Ordering::Acquire) || t.needs_mip_upload.load(Ordering::Acquire) {
+            t.taken.store(UPLOAD_EPOCH.load(Ordering::Acquire), Ordering::Release);
+        }
         let mip_needed = t.needs_mip_upload.swap(false, Ordering::AcqRel);
         let tracker = guard.as_ref().expect("pinned texture tracker");
         if mip_needed || !tracker.clean() {
@@ -1069,6 +1179,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     midframe_looked();
     take_noticed(frame);
     log_eager_mips(frame);
+    log_view_recheck(frame);
     log_unmapped(frame);
     let requested = take_uploads();
     // `VICTORY_METAL_STREAM_TIMES=1` (`crate::stream_times`): scan, take, detile.
@@ -1515,6 +1626,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
         checked: AtomicU64::new(u64::MAX),
         sum: AtomicU64::new(0),
         uploading: AtomicBool::new(false),
+        taken: AtomicU64::new(0),
         listed: AtomicBool::new(false),
         live_slots: AtomicUsize::new(0),
         last_used: AtomicU64::new(crate::frame::current()),
@@ -2207,6 +2319,7 @@ impl MetalTexture {
                         checked: AtomicU64::new(u64::MAX),
                         sum: AtomicU64::new(0),
                         uploading: AtomicBool::new(false),
+                        taken: AtomicU64::new(0),
                         listed: AtomicBool::new(false),
                         live_slots: AtomicUsize::new(0),
                         last_used: AtomicU64::new(0),
@@ -2562,6 +2675,10 @@ impl MetalTexture {
             return None;
         }
         let tried = self.tried.load(Ordering::Relaxed);
+        // Marked before `needs_mip_upload` is cleared, so there is no moment at which it reads as done ([`upload_unqueued`]).
+        if !tried || self.needs_mip_upload.load(Ordering::Acquire) {
+            self.taken.store(UPLOAD_EPOCH.load(Ordering::Acquire), Ordering::Release);
+        }
         let mip_needed = self.needs_mip_upload.swap(false, Ordering::AcqRel);
         let slices = if layout.desc.dimension == victory_formats::texture::Dimension::Tex3d { 1 } else { self.depth_or_layers };
         let mips = self.mips.min(layout.mips.len() as u32);
@@ -2620,6 +2737,7 @@ impl MetalTexture {
             retry();
             return false;
         }
+        self.taken.store(UPLOAD_EPOCH.load(Ordering::Acquire), Ordering::Release);
         true
     }
 

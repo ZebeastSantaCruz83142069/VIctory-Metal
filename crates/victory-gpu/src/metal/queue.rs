@@ -721,6 +721,11 @@ pub(crate) fn take_upload_ns() -> u64 {
     UPLOAD_NS.swap(0, Ordering::Relaxed)
 }
 
+/// The same sum without taking it (the slow-frame line).
+pub(crate) fn upload_ns() -> u64 {
+    UPLOAD_NS.load(Ordering::Relaxed)
+}
+
 /// Once a frame, before the frame's first submission and outside the
 /// queues' lock: the uploads the textures heaps view need, submitted first.
 /// On later submissions in the same frame, also uploads any newly bound
@@ -757,6 +762,8 @@ fn upload_viewed() {
     if let Some(held) = held {
         crate::descriptor::metal::held_enqueued(held, pending_token());
     }
+    // VICTORY_METAL_VIEW_HOLD_ORDER: what was taken so far is in the submit queue.
+    super::texture::uploads_enqueued();
     *refreshed = Some(frame);
 }
 

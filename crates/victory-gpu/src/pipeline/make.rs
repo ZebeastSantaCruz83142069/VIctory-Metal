@@ -268,8 +268,26 @@ fn log(what: &str, key: &str, rest: impl FnOnce() -> String) {
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
-/// Waiting allowed per title frame, over all threads.
+/// Waiting allowed per title frame, over all threads, unless
+/// `VICTORY_PIPELINE_WAIT_MS` shortens it.
 const BUDGET: Duration = Duration::from_millis(500);
+
+/// mac: [`BUDGET`], or `VICTORY_PIPELINE_WAIT_MS=<ms>` below it. A pipeline
+/// first used in play then drops its draws for a few frames instead of
+/// holding the frame for up to half a second (screen passes and the compute
+/// pipelines of watchdog-off runs keep their own, longer waits).
+fn budget() -> Duration {
+    static SET: OnceLock<Duration> = OnceLock::new();
+    *SET.get_or_init(|| budget_from(std::env::var("VICTORY_PIPELINE_WAIT_MS").ok().as_deref()))
+}
+
+/// The wait a value of the variable stands for (whole milliseconds, at most
+/// [`BUDGET`]; anything else is [`BUDGET`]).
+fn budget_from(value: Option<&str>) -> Duration {
+    value
+        .and_then(|v| v.trim().parse().ok())
+        .map_or(BUDGET, |ms| Duration::from_millis(ms).min(BUDGET))
+}
 
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
@@ -374,7 +392,7 @@ fn wait(p: &Pending, frame: u64) {
     if FRAME.swap(frame, Ordering::Relaxed) != frame {
         WAITED_US.store(0, Ordering::Relaxed);
     }
-    let left = BUDGET.saturating_sub(Duration::from_micros(WAITED_US.load(Ordering::Relaxed)));
+    let left = budget().saturating_sub(Duration::from_micros(WAITED_US.load(Ordering::Relaxed)));
     let (elapsed, made) = wait_until_made(p, left);
     let waited = elapsed.as_micros() as u64;
     WAITED_US.fetch_add(waited, Ordering::Relaxed);
@@ -406,7 +424,9 @@ fn wait_until_made(p: &Pending, budget: Duration) -> (Duration, bool) {
     let _held = done
         .wait_timeout_while(held, budget, |_| p.made.get().is_none())
         .unwrap_or_else(|e| e.into_inner());
-    (started.elapsed(), p.made.get().is_some())
+    let elapsed = started.elapsed();
+    crate::stream_times::add_waited_total(elapsed.as_micros() as u64);
+    (elapsed, p.made.get().is_some())
 }
 
 /// A screen pass's own wait (see [`screen`]): for `p`, to the end of the

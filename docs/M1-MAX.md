@@ -400,12 +400,24 @@ than 40). Three causes in how a title texture reaches the GPU, each a switch, of
   so a larger total alone did little: at 12288,600 an 11-minute play still dropped 54,775 textures (14 GB) and made
   7,361 of them again. The third value sets it; given a total, it defaults to half the total.
 - **Measured (9 Dec evening, harness texq: the player set, outdoor seed, walking 4 minutes, every frame dumped):**
-  player set 8.9 fps with 54-75 flagged one-frame dark flashes, nearly all real (hotel facades black or navy;
+  player set 8.9 fps with 54-75 flagged one-frame dark flashes (10 of 16 checked by eye were real: hotel facades black or navy;
   8,000-13,000 textures evicted and ~4,000 made again every 300 frames). `VIEW_HOLD=1` + `EAGER_MIPS=all` alone still
-  showed real facade flashes. With `EVICT=12288,900,2048` as well: 9.2 fps, 0-1 real flash a run (the rest flagged
-  were the camera inside a bush), ~800 made again every 300 frames, about 3 GB more wired memory. Keeping every
+  showed real facade flashes. With `EVICT=12288,900,2048` as well: 9.2 fps, and 2 of 14, 0 of 10 and 1 of 16 checked
+  flags were real in three runs (the rest: camera inside a bush, passing leaves, motion), ~800 made again every 300 frames, about 3 GB more wired memory. Keeping every
   texture (`EVICT=24576,1800`) filled memory (free 0, 48.7 GB wired, 7 GB compressed) and the CPU's uploads grew
   (detile 19 ms a frame): fps fell to 4-7.
+- **Two ordering gaps and one stale view** (`VICTORY_METAL_VIEW_HOLD_ORDER=1|count`, needs `VIEW_HOLD=1`;
+  `VICTORY_METAL_VIEW_RECHECK=1|count`; both off by default): a slot written while a texture's upload is taken but not
+  queued was not held, a held slot could be copied ahead of its upload, and a cached texture viewed again after its
+  write watch was dropped waited a frame for its upload. First run with both on (vtx-146on-1, 4 minutes): per 300
+  frames ~270-690 slots written in the first gap, ~160-350 held entries ahead of their upload, ~1,500-2,100 re-viewed
+  textures with the tracker dropped; none of the 20 flagged frames checked by eye was a black surface. That run spent
+  much of its time inside a car, so it is not a like-for-like comparison with the walking runs.
+- **Diagnostics** (off by default): `VICTORY_METAL_SLOW_FRAME_MS=250` logs GPU, upload, present and pipeline-wait time
+  for each slow frame; `VICTORY_PIPELINE_WAIT_MS` shortens the 500 ms a draw may wait for a new pipeline. In
+  vtx-146on-1 the gameplay hitches (700 ms, five frames within a dozen) were all pipeline waits.
+- **Lighting switches under test** (off by default): `VICTORY_AMBIENT_SKYTINT`, `VICTORY_AMBIENT_DOMESTATS`,
+  `VICTORY_AMBIENT_STILL=1`, `VICTORY_METAL_SHADOWS`.
 - **Entries written before the upload** (`VICTORY_METAL_VIEW_HOLD=1`, `count` only counts): heap slots are mirrored at
   each submission, at once, while the GPU still runs earlier submissions that read the same slots, and a texture's
   upload goes in after them. With the hold, a slot's new entry that names a texture still to upload (never uploaded,

@@ -15,6 +15,18 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+/// Microseconds draws have waited for pipelines since the start, over all threads, kept whether or not the times are
+/// on (the slow-frame line, `metal::Metal::present`).
+static WAITED_TOTAL_US: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn add_waited_total(us: u64) {
+    WAITED_TOTAL_US.fetch_add(us, Relaxed);
+}
+
+pub(crate) fn waited_total_us() -> u64 {
+    WAITED_TOTAL_US.load(Relaxed)
+}
+
 /// Whether the times are kept.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

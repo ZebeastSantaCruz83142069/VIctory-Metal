@@ -1498,10 +1498,23 @@ static NSString *const PRESENT_SOURCE = @
     "    float2 uv = float2((id << 1) & 2, id & 2);\n"
     "    V v; v.position = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); v.uv = uv; return v;\n"
     "}\n"
+    // VICTORY_METAL_SHADOWS=<gamma> (SHADOWS, off by default): lifts the dark tones of the presented plane. Luma goes
+    // toward luma^gamma by (1 - luma)^2, at most 2.5 times; black stays black, bright tones barely move; the colour
+    // keeps its ratios. The overlay and the FPS counter are drawn after, untouched.
+    "#ifdef SHADOWS\n"
+    "static inline float3 lift_dark(float3 c) {\n"
+    "    float y = dot(c, float3(0.2126f, 0.7152f, 0.0722f));\n"
+    "    if (!(y > 0.0f)) return c;\n"
+    "    float t = min(y, 1.0f), w = (1.0f - t) * (1.0f - t);\n"
+    "    return saturate(c * min((y + (pow(t, SHADOWS) - t) * w) / y, 2.5f));\n"
+    "}\n"
+    "#else\n"
+    "static inline float3 lift_dark(float3 c) { return c; }\n"
+    "#endif\n"
     "fragment float4 present_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
     "    uint2 at = min(uint2(v.uv * float2(size)), size - 1);\n"
-    "    return float4(plane.read(at).rgb, 1);\n"
+    "    return float4(lift_dark(plane.read(at).rgb), 1);\n"
     "}\n"
     "fragment float4 overlay_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
@@ -1517,7 +1530,7 @@ static NSString *const PRESENT_SOURCE = @
     "    if (v.uv.x > a.split) {\n"
     "        uint2 size = uint2(plane.get_width(), plane.get_height());\n"
     "        uint2 at = min(uint2(v.uv * float2(size)), size - 1);\n"
-    "        return float4(plane.read(at).rgb, 1);\n"
+    "        return float4(lift_dark(plane.read(at).rgb), 1);\n"
     "    }\n"
     "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
     "    float3 e = saturate(plane.sample(s, v.uv).rgb);\n"
@@ -1531,7 +1544,7 @@ static NSString *const PRESENT_SOURCE = @
     "    float3 hit_max = (1.0f - max(mx4, e)) / min(4.0f * mn4 - 4.0f, -1e-5f);\n"
     "    float3 lobe3 = max(-hit_min, hit_max);\n"
     "    float lobe = max(-0.1875f, min(max(lobe3.x, max(lobe3.y, lobe3.z)), 0.0f)) * a.amount;\n"
-    "    return float4((lobe * (b + d + f + h) + e) / (4.0f * lobe + 1.0f), 1);\n"
+    "    return float4(lift_dark((lobe * (b + d + f + h) + e) / (4.0f * lobe + 1.0f)), 1);\n"
     "}\n"
     "struct FpsHud {\n"
     "    float4 rect;\n"
@@ -1710,7 +1723,15 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
 {
     if (present_pipeline) return present_pipeline;
     NSError *e = nil;
-    id<MTLLibrary> library = [device newLibraryWithSource:PRESENT_SOURCE options:nil error:&e];
+    MTLCompileOptions *po = nil;
+    const char *shadows_e = getenv("VICTORY_METAL_SHADOWS");
+    double lift_g = shadows_e && *shadows_e ? atof(shadows_e) : 0.0;
+    if (lift_g >= 0.4 && lift_g < 1.0) {
+        po = [MTLCompileOptions new];
+        po.preprocessorMacros = @{@"SHADOWS": [NSString stringWithFormat:@"%.4ff", lift_g]};
+        fprintf(stderr, "victory_metal: VICTORY_METAL_SHADOWS: dark tones of the presented picture lifted, gamma %.2f\n", lift_g);
+    }
+    id<MTLLibrary> library = [device newLibraryWithSource:PRESENT_SOURCE options:po error:&e];
     if (!library) {
         fprintf(stderr, "victory_metal: present shader failed: %s\n", e.localizedDescription.UTF8String ?: "?");
         return nil;
@@ -1832,6 +1853,12 @@ static void ambient_report_present(void)
         const float *d = c + (2 * 2304 + 2) * 4, *sk = c + (2 * 2304 + 3) * 4;
         fprintf(stderr, "victory_metal: ambient (5 s, %llu frames): light around %.4f..%.4f (now %.4f), floor %.4f, sky dome %.4f (clamped %.4f), sky share %.3f (now %.3f)\n",
                 (unsigned long long)n, lo, hi, m, floor_l, 0.2126f * d[0] + 0.7152f * d[1] + 0.0722f * d[2], d[3], sk[0], sk[1]);
+        const char *ds = getenv("VICTORY_AMBIENT_DOMESTATS");
+        if (ds && atoi(ds) > 0 && ambient_cells.length >= (2 * 2304 + 9) * 16) {
+            const float *r = c + (2 * 2304 + 5) * 4;  // FLOOR_AT + 4..7
+            fprintf(stderr, "victory_metal: sky dome %.0fx%.0f raw: least %.4g %.4g %.4g, mean %.4g %.4g %.4g, most %.4g %.4g %.4g, centre %.4g %.4g %.4g %.4g, not finite %.0f of 64\n",
+                    r[3], r[11], r[0], r[1], r[2], r[4], r[5], r[6], r[8], r[9], r[10], r[12], r[13], r[14], r[15], r[7]);
+        }
         at = t; n = 0; lo = 1e30f; hi = 0.0f;
     }
 }
@@ -4333,6 +4360,16 @@ static const char *AMBIENT_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
     "constant uint CX = 64u, CY = 36u, CELLS = 2304u, PX = 160u, PY = 90u, FLOOR_AT = 2u * 2304u + 1u;\n"
+    // VICTORY_AMBIENT_STILL (STILL, off by default): the raise's and the hold's per-pixel noise (interleaved gradient
+    // noise, the same every frame and never filtered: a diagonal lattice on walls once the sky term is most of their
+    // light) is left out, and the sky's horizon search takes more directions and finer steps in its place.
+    "#ifdef STILL\n"
+    "#define SKY_DIRS STILL_DIRS\n"
+    "#define SKY_STEPS STILL_STEPS\n"
+    "#else\n"
+    "#define SKY_DIRS 4\n"
+    "#define SKY_STEPS 8\n"
+    "#endif\n"
     "struct AmbientSet {\n"
     "    float level; float strength; float radius; float near_z;\n"
     "    float tan_y; float follow; float most; uint width;\n"
@@ -4489,6 +4526,26 @@ static const char *AMBIENT_SOURCE =
     "            }\n"
     "        float3 dome = all / float(N * N);\n"
     "        float m = luma(dome);\n"
+    // VICTORY_AMBIENT_DOMESTATS (DOME_STATS, off by default; diagnostics): the same 64 texels unclamped, at
+    // FLOOR_AT + 4..7 (least, mean, most, the centre texel); .w of the mean counts texels with an infinity or a NaN
+    // (tested by their bits: the library is built with fast math).
+    "#ifdef DOME_STATS\n"
+    "        {\n"
+    "            float3 lo = float3(1e30f), hi = float3(-1e30f), total = float3(0.0f);\n"
+    "            uint bad = 0u, good = 0u;\n"
+    "            for (uint y = 0; y < N; y++)\n"
+    "                for (uint x = 0; x < N; x++) {\n"
+    "                    uint2 sp = uint2((x * 2u + 1u) * s.sky_width / (N * 2u), (y * 2u + 1u) * s.sky_height / (N * 2u));\n"
+    "                    float3 c = sky.read(sp).xyz;\n"
+    "                    if (any((as_type<uint3>(c) & uint3(0x7f800000u)) == uint3(0x7f800000u))) { bad++; continue; }\n"
+    "                    lo = min(lo, c); hi = max(hi, c); total += c; good++;\n"
+    "                }\n"
+    "            cells[FLOOR_AT + 4u] = float4(lo, float(s.sky_width));\n"
+    "            cells[FLOOR_AT + 5u] = float4(total / float(max(good, 1u)), float(bad));\n"
+    "            cells[FLOOR_AT + 6u] = float4(hi, float(s.sky_height));\n"
+    "            cells[FLOOR_AT + 7u] = float4(sky.read(uint2(s.sky_width, s.sky_height) / 2u));\n"
+    "        }\n"
+    "#endif\n"
     "        const float3 NIGHT = float3(0.6f, 0.75f, 1.0f);\n"
     "        float3 hue = mix(NIGHT, mix(float3(1.0f), dome / max(m, 1e-6f), 0.5f), saturate(m / 0.05f));\n"
     "#ifdef SKY_VIS\n"
@@ -4580,6 +4637,9 @@ static const char *AMBIENT_SOURCE =
     "#endif\n"
     "        float px = min(s.radius * size.y / (2.0f * s.tan_y * c.z), 128.0f);\n"
     "        float noise = fract(52.9829189f * fract(dot(float2(p), float2(0.06711056f, 0.00583715f))));\n"
+    "#ifdef STILL\n"
+    "        noise = 0.5f;\n"
+    "#endif\n"
     "        if (s.strength > 0.0f && px >= 1.5f && c.z < 400.0f) {\n"
     "            float shut = 0.0f;\n"
     "            const int N = 12;\n"
@@ -4658,12 +4718,12 @@ static const char *AMBIENT_SOURCE =
     "            if (dome.w > 1e-4f && outdoors > 0.0f && facing > 0.0f) {\n"
     "                float reach = size.y * SKY_REACH;\n"
     "                float seen_sky = 0.0f;\n"
-    "                for (int k = 0; k < 4; k++) {\n"
-    "                    float a = ((float(k) + noise) / 4.0f - 0.5f) * 2.4f;\n"
+    "                for (int k = 0; k < SKY_DIRS; k++) {\n"
+    "                    float a = ((float(k) + noise) / float(SKY_DIRS) - 0.5f) * 2.4f;\n"
     "                    float2 dir = float2(sin(a), -cos(a));\n"
     "                    float h = 0.0f;\n"
-    "                    for (int i = 1; i <= 8; i++) {\n"
-    "                        int2 q = p + int2(round(dir * (reach * exp2(float(i - 8)))));\n"
+    "                    for (int i = 1; i <= SKY_STEPS; i++) {\n"
+    "                        int2 q = p + int2(round(dir * (reach * exp2(float(i - SKY_STEPS) * (8.0f / float(SKY_STEPS))))));\n"
     "                        if (q.y < 0 || q.x < 0 || q.x >= int(size.x)) break;\n"
     "                        float3 v = seen(depth, q, size, s.near_z, s.tan_y);\n"
     "                        if (v.z >= 900.0f) break;\n"
@@ -4673,6 +4733,7 @@ static const char *AMBIENT_SOURCE =
     "                    }\n"
     "                    seen_sky += 1.0f - saturate(h);\n"
     "                }\n"
+    "                seen_sky *= 4.0f / float(SKY_DIRS);\n"
     // WIDE_COVER (VICTORY_AMBIENT_WIDE's third value, outdoors only): what the estimate gives a surface is cut by the
     // sky it does not see, by its facing (all of it facing up, half on a wall: a porch's floor and back wall, the
     // ground under a roof or a car): it gathers the light of the whole picture, the sunlit street included, which such
@@ -4680,10 +4741,17 @@ static const char *AMBIENT_SOURCE =
     "#ifdef WIDE_COVER\n"
     "                found *= mix(1.0f, 0.25f * seen_sky, WIDE_COVER * outdoors * facing);\n"
     "#endif\n"
-    "#ifdef WIDE\n"
-    "                found += dome.xyz * (SKY_GAIN * 0.25f * seen_sky * facing * open * sqrt(wide) * outdoors);\n"
+    // VICTORY_AMBIENT_SKYTINT=r,g,b (SKY_TINT, off by default): the sky term's colour. The dome reads at or above the
+    // 32 clamp in nearly every texel (the 5 s line's "sky dome"), so the term is a neutral white whatever the hour.
+    "#ifdef SKY_TINT\n"
+    "                float3 sky_light = dome.xyz * float3(SKY_TINT_R, SKY_TINT_G, SKY_TINT_B);\n"
     "#else\n"
-    "                found += dome.xyz * (SKY_GAIN * 0.25f * seen_sky * facing * open * outdoors);\n"
+    "                float3 sky_light = dome.xyz;\n"
+    "#endif\n"
+    "#ifdef WIDE\n"
+    "                found += sky_light * (SKY_GAIN * 0.25f * seen_sky * facing * open * sqrt(wide) * outdoors);\n"
+    "#else\n"
+    "                found += sky_light * (SKY_GAIN * 0.25f * seen_sky * facing * open * outdoors);\n"
     "#endif\n"
     "            }\n"
     "        }\n"
@@ -4775,14 +4843,17 @@ static const char *AMBIENT_SOURCE =
     "                if (dot(n, c) > 0.0f) n = -n;\n"
     "                float facing = saturate(0.5f + 0.5f * n.y);\n"
     "                float noise = fract(52.9829189f * fract(dot(float2(p), float2(0.06711056f, 0.00583715f))));\n"
+    "#ifdef STILL\n"
+    "                noise = 0.5f;\n"
+    "#endif\n"
     "                float reach = dsize.y * SKY_REACH;\n"
     "                float seen_sky = 0.0f;\n"
-    "                for (int k = 0; k < 4 && facing > 0.0f; k++) {\n"
-    "                    float a = ((float(k) + noise) / 4.0f - 0.5f) * 2.4f;\n"
+    "                for (int k = 0; k < SKY_DIRS && facing > 0.0f; k++) {\n"
+    "                    float a = ((float(k) + noise) / float(SKY_DIRS) - 0.5f) * 2.4f;\n"
     "                    float2 dir = float2(sin(a), -cos(a));\n"
     "                    float h = 0.0f;\n"
-    "                    for (int i = 1; i <= 8; i++) {\n"
-    "                        int2 q = p + int2(round(dir * (reach * exp2(float(i - 8)))));\n"
+    "                    for (int i = 1; i <= SKY_STEPS; i++) {\n"
+    "                        int2 q = p + int2(round(dir * (reach * exp2(float(i - SKY_STEPS) * (8.0f / float(SKY_STEPS))))));\n"
     "                        if (q.y < 0 || q.x < 0 || q.x >= int(dsize.x)) break;\n"
     "                        float3 v = seen(depth, q, dsize, s.near_z, s.tan_y);\n"
     "                        if (v.z >= 900.0f) break;\n"
@@ -4792,6 +4863,7 @@ static const char *AMBIENT_SOURCE =
     "                    }\n"
     "                    seen_sky += 1.0f - saturate(h);\n"
     "                }\n"
+    "                seen_sky *= 4.0f / float(SKY_DIRS);\n"
     "                shine = saturate(SHINE_GAIN * outdoors * facing * 0.25f * seen_sky);\n"
     "                float top = max(luma(dome.xyz) * SHINE_TOP, cap);\n"
     "                float has_l = luma(there);\n"
@@ -4913,7 +4985,7 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
     static id<MTLComputePipelineState> made[7], made_off[7];  // made_off: without WIDE and SHINE (VICTORY_METAL_AB=<s>:light)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        ambient_cells = [device newBufferWithLength:(2 * 2304 + 5) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        ambient_cells = [device newBufferWithLength:(2 * 2304 + 9) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         ambient_points = [device newBufferWithLength:160 * 90 * 48 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         if (ambient_cells) memset(ambient_cells.contents, 0, ambient_cells.length);
         if (ambient_points) memset(ambient_points.contents, 0, ambient_points.length);
@@ -5024,6 +5096,24 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
             fprintf(stderr, "victory_metal: VICTORY_AMBIENT_SKYVIS: sky light added, %.2f of the dome's mean, outdoors from %.2f to %.2f of the picture sky, horizon search %.2f of the height\n",
                     sv[0], sv[1], sv[2], sv[3]);
         }
+        // VICTORY_AMBIENT_SKYTINT=<r>,<g>,<b> (off by default; needs VICTORY_AMBIENT_SKYVIS): multiplies the sky term.
+        const char *sky_tint = getenv("VICTORY_AMBIENT_SKYTINT");
+        float tr = 1.0f, tg = 1.0f, tb = 1.0f;
+        if (sky_tint && sscanf(sky_tint, "%f,%f,%f", &tr, &tg, &tb) == 3 && tr >= 0.0f && tg >= 0.0f && tb >= 0.0f &&
+            tr < 8.0f && tg < 8.0f && tb < 8.0f) {
+            if (!ambient_macros) ambient_macros = [NSMutableDictionary new];
+            ambient_macros[@"SKY_TINT"] = @"1";
+            ambient_macros[@"SKY_TINT_R"] = [NSString stringWithFormat:@"%.6ff", tr];
+            ambient_macros[@"SKY_TINT_G"] = [NSString stringWithFormat:@"%.6ff", tg];
+            ambient_macros[@"SKY_TINT_B"] = [NSString stringWithFormat:@"%.6ff", tb];
+            fprintf(stderr, "victory_metal: VICTORY_AMBIENT_SKYTINT: the sky term times %.2f, %.2f, %.2f\n", tr, tg, tb);
+        }
+        // VICTORY_AMBIENT_DOMESTATS=1 (diagnostics, off by default): the sky dome's unclamped texels, in the 5 s line.
+        const char *dome_stats = getenv("VICTORY_AMBIENT_DOMESTATS");
+        if (dome_stats && atoi(dome_stats) > 0) {
+            if (!ambient_macros) ambient_macros = [NSMutableDictionary new];
+            ambient_macros[@"DOME_STATS"] = @"1";
+        }
         // VICTORY_AMBIENT_STEADY=<trail ms>[,<sky rise s>,<sky fall s>] (off by default; values left out: 300, 1, 20; 8 Dec
         // night): steadies the stand-in light for a moving camera (STEADY in ambient_keep and ambient_mean): each cell is the
         // mean of its whole area and follows it over <trail ms>, and the outdoors share (VICTORY_AMBIENT_SKYVIS) rises by
@@ -5062,6 +5152,18 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
             if (!ambient_macros) ambient_macros = [NSMutableDictionary new];
             ambient_macros[@"CUT_HOLD"] = @"1";
             fprintf(stderr, "victory_metal: VICTORY_AMBIENT_CUTHOLD: when the radiance image is empty (64 probes, all zero) the stand-in light keeps the last frame's cells\n");
+        }
+        // VICTORY_AMBIENT_STILL=1 or <directions>,<steps> (off by default; 6 directions of 16 steps for 1; the noisy
+        // search has 4 of 8): no per-pixel noise in the stand-in light (STILL).
+        const char *still_e = getenv("VICTORY_AMBIENT_STILL");
+        if (still_e && *still_e && strcmp(still_e, "0") && strcmp(still_e, "off")) {
+            int dirs = 6, steps = 16, a = 0, b = 0;
+            if (sscanf(still_e, "%d,%d", &a, &b) == 2 && a >= 2 && a <= 16 && b >= 4 && b <= 32) { dirs = a; steps = b; }
+            if (!ambient_macros) ambient_macros = [NSMutableDictionary new];
+            ambient_macros[@"STILL"] = @"1";
+            ambient_macros[@"STILL_DIRS"] = [NSString stringWithFormat:@"%d", dirs];
+            ambient_macros[@"STILL_STEPS"] = [NSString stringWithFormat:@"%d", steps];
+            fprintf(stderr, "victory_metal: VICTORY_AMBIENT_STILL: no per-pixel noise; the sky search takes %d directions of %d steps\n", dirs, steps);
         }
         // VICTORY_AMBIENT_WIDE=<gain>[,<radius m>,<cover>] (off by default; values left out: 1, 2, 0.5; 8 Dec night): a second,
         // wider shade (WIDE in ambient_raise) out to <radius> metres, raised to the power <gain>, on the estimate, the floor and the sky's

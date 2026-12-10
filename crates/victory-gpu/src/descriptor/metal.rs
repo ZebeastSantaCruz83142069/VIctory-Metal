@@ -91,12 +91,29 @@ fn view_hold_mode() -> u8 {
     })
 }
 
-/// A held entry: the heap (its address, entries buffer and entries), the slot and the entry.
+/// A held entry: the heap (its address, entries buffer and entries), the slot and the entry; the texture it views,
+/// if any, and the frame it was first held in (`VICTORY_METAL_VIEW_HOLD_ORDER`).
 struct Held {
     handle: Handle,
     entries: usize,
     entry: Entry,
+    texture: Option<Arc<crate::metal::texture::MetalTexture>>,
+    since: u64,
 }
+
+/// An entry is copied after this many frames even if its texture's upload has not been taken.
+const HELD_MAX_FRAMES: u64 = 2;
+
+impl Held {
+    /// Whether the texture's upload is in this stream or an earlier one: nothing is left to take.
+    fn uploaded(&self) -> bool {
+        self.texture.as_ref().is_none_or(|t| !crate::metal::texture::awaits_upload(t).0)
+    }
+}
+
+/// `VICTORY_METAL_VIEW_HOLD_ORDER`, since the last line: slots written while an upload was taken and not queued, held
+/// entries whose upload was not in the stream at hand, and of those the ones copied anyway.
+static ORDER_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Held entries not yet in a submission, by (heap address, slot).
 static HELD: Mutex<Option<HashMap<(usize, u32), Held>>> = Mutex::new(None);
@@ -119,15 +136,18 @@ fn hold_entry(me: usize, handle: Handle, entries: *mut Entry, index: u32, entry:
     if mode == 0 {
         return false;
     }
-    let (awaits, first) = tex.map_or((false, false), |t| crate::metal::texture::awaits_upload(t));
+    let (mut awaits, first) = tex.map_or((false, false), |t| crate::metal::texture::awaits_upload(t));
+    let order = crate::metal::texture::hold_order_mode();
+    let unqueued = !awaits && order != 0 && tex.is_some_and(|t| crate::metal::texture::upload_unqueued(t));
     let any = HELD_N.load(Ordering::Acquire) != 0 || SLOTS_N.load(Ordering::Acquire) != 0;
-    if !awaits && !any {
+    if !awaits && !any && !unqueued {
         return false;
     }
     if any {
         let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(h) = held.as_mut().and_then(|m| m.get_mut(&(me, index))) {
             h.entry = entry;
+            h.texture = tex.cloned();
             HOLD_COUNTS[3].fetch_add(1, Ordering::Relaxed);
             return true;
         }
@@ -136,6 +156,10 @@ fn hold_entry(me: usize, handle: Handle, entries: *mut Entry, index: u32, entry:
         let slots = HELD_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
         slots.as_ref().and_then(|m| m.get(&(me, index))).is_some_and(|&token| !crate::metal::queue::token_finished(token))
     };
+    if unqueued && !crate::metal::queue::token_finished(crate::metal::queue::pending_token()) {
+        ORDER_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        awaits = order == 1;
+    }
     if !awaits && !in_flight {
         return false;
     }
@@ -148,7 +172,8 @@ fn hold_entry(me: usize, handle: Handle, entries: *mut Entry, index: u32, entry:
     }
     let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
     let m = held.get_or_insert_with(HashMap::new);
-    m.insert((me, index), Held { handle, entries: entries as usize, entry });
+    let held_entry = Held { handle, entries: entries as usize, entry, texture: tex.cloned(), since: crate::frame::current() };
+    m.insert((me, index), held_entry);
     HELD_N.store(m.len(), Ordering::Release);
     HAS_HELD.store(true, Ordering::Release);
     HOLD_COUNTS[if in_flight { 4 } else { 2 }].fetch_add(1, Ordering::Relaxed);
@@ -179,6 +204,13 @@ pub(crate) fn take_held(stream: &mut crate::metal::Stream) -> Option<HeldCopies>
                 "VICTORY_METAL_VIEW_HOLD frame {frame}: entries naming a texture still to upload with GPU work queued: {} new textures, {} finer levels; held {}, rewritten while held {}, held behind a copy {}, copies {}",
                 c[0], c[1], c[2], c[3], c[4], c[5]
             );
+            if crate::metal::texture::hold_order_mode() != 0 {
+                let o: Vec<u64> = ORDER_COUNTS.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
+                tracing::info!(
+                    "VICTORY_METAL_VIEW_HOLD_ORDER frame {frame}: slots written while an upload was taken and not queued {}, held entries ahead of their upload {}, copied anyway {}",
+                    o[0], o[1], o[2]
+                );
+            }
         }
     }
     if SLOTS_N.load(Ordering::Acquire) != 0 {
@@ -196,8 +228,41 @@ pub(crate) fn take_held(stream: &mut crate::metal::Stream) -> Option<HeldCopies>
     let held: Vec<((usize, u32), Held)> = {
         let mut h = HELD.lock().unwrap_or_else(|e| e.into_inner());
         HAS_HELD.store(false, Ordering::Release);
-        let held: Vec<((usize, u32), Held)> = h.as_mut().map(|m| m.drain().collect()).unwrap_or_default();
-        HELD_N.store(0, Ordering::Release);
+        let order = crate::metal::texture::hold_order_mode();
+        let now = crate::frame::current();
+        let held: Vec<((usize, u32), Held)> = h
+            .as_mut()
+            .map(|m| -> Vec<((usize, u32), Held)> {
+                if order == 0 {
+                    return m.drain().collect();
+                }
+                let mut take = Vec::with_capacity(m.len());
+                let mut ahead = Vec::new();
+                for (k, v) in m.iter() {
+                    if v.uploaded() {
+                        take.push(*k);
+                    } else {
+                        ahead.push((*k, now >= v.since + HELD_MAX_FRAMES));
+                    }
+                }
+                ORDER_COUNTS[1].fetch_add(ahead.len() as u64, Ordering::Relaxed);
+                for (k, old) in ahead {
+                    // `count` copies them all, as without the switch.
+                    if old || order == 2 {
+                        if old {
+                            ORDER_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+                        }
+                        take.push(k);
+                    }
+                }
+                take.into_iter().filter_map(|k| m.remove(&k).map(|v| (k, v))).collect()
+            })
+            .unwrap_or_default();
+        let left = h.as_ref().map_or(0, HashMap::len);
+        HELD_N.store(left, Ordering::Release);
+        if left != 0 {
+            HAS_HELD.store(true, Ordering::Release);
+        }
         if !held.is_empty() {
             let mut slots = HELD_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
             let m = slots.get_or_insert_with(HashMap::new);
@@ -806,6 +871,14 @@ impl MetalHeap {
         }
         self.slot_wraps[idx_u].store(0, Ordering::Relaxed);
         self.slot_nulls[idx_u].store(0, Ordering::Relaxed);
+        // VICTORY_METAL_VIEW_HOLD_ORDER keeps entries held longer: a cleared slot drops its own.
+        if HELD_N.load(Ordering::Acquire) != 0 && crate::metal::texture::hold_order_mode() == 1 {
+            let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(m) = held.as_mut() {
+                m.remove(&(self as *const MetalHeap as usize, index));
+                HELD_N.store(m.len(), Ordering::Release);
+            }
+        }
         // SAFETY: inside our entries.
         unsafe { write_entry(self.entries.add(idx_u), unwritten(self.sampler)) };
         if let Some((_, addresses, _)) = &self.memory {
