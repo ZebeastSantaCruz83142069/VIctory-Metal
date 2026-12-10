@@ -2,8 +2,8 @@
 //! builder pipeline under `VICTORY_BVH_BUILDER=1` (`builder::forms`): a
 //! title compute pipeline made from a console container whose bytes lie in
 //! the builder's image, dispatched through a list's state, and what it
-//! wrote read back. The container and the read-back are VIctory-macOS
-//! #527's test (`a_dispatch_counted_in_threads_runs_only_those_threads`),
+//! wrote read back. The container and the read-back are the test
+//! `a_dispatch_counted_in_threads_runs_only_those_threads`'s,
 //! here with the form whose lanes past the count start with EXEC off.
 
 use super::{Counted, ComputeHead, Bytecode, PIPELINE_IIDS, builder, counted, create_compute, make, pipeline};

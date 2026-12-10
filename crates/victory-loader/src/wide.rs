@@ -288,7 +288,7 @@ fn trampoline(
                 // (`tls.rs`) has by now turned `mov r64, gs:[0x58]` into
                 // `call thunk; nop4`. Copied as it is, the call would land
                 // as far from its thunk as the trampoline is from the site
-                // (Series 1.0.2.1, site +0x1a5ec31: a call into nothing).
+                // (seen in the measured title: a call into nothing).
                 match b[0] {
                     0xe8 if n == TLS_CALL_LEN && b[5..] == TLS_CALL_FILL => {
                         let old = i32::from_le_bytes(b[1..5].try_into().ok()?);
@@ -573,7 +573,7 @@ mod tests {
 
     #[test]
     fn reaims_a_tls_load_the_redirect_made_a_call() {
-        // Series 1.0.2.1 +0x1a5ec31, listed `s4 c9`: vmovups [rdi], ymm0 ;
+        // A site in the measured title, listed `s4 c9`: vmovups [rdi], ymm0 ;
         // mov rax, gs:[0x58], the load made `call thunk; nop4` by tls.rs
         // (thunks 64 KiB below the image) before the stores were split.
         let base = 0x6fff_ed55_0000u64;

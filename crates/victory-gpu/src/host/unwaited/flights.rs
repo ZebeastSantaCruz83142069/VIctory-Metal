@@ -2,14 +2,13 @@
 //! `VICTORY_ASYNC_SUBMIT=1`): the title's next submission is prepared while
 //! the one left to the host GPU still runs.
 //!
-//! After hyphennn's flights (fork commit 578d459, `VICTORY_LATE_WAIT`): a
-//! submission is sent and not waited for, and the next is prepared while
+//! A submission is sent and not waited for, and the next is prepared while
 //! the GPU runs it; what it owes is settled only where something could see
-//! it. There several flights are in the air and settled together; here one
+//! it. Several flights could be in the air and settled together; here one
 //! submission stays on the GPU at a time, as with the switch off, because
 //! this line keeps per host copy, not per submission, what the copy-back
 //! needs (snapshots, pending ranges, the mark bitmaps, the trackers' "taken"
-//! pages; `docs/unwaited.md` of 64bitMango's line §7.1 lists them), and
+//! pages), and
 //! because our host copies are buffers the GPU reads in place: a title copy
 //! the next submission makes on the CPU would change bytes the one left
 //! still reads (on the console such a copy is ordered behind it on the
@@ -38,8 +37,8 @@
 //! running lists read from pages their own preparation took (the console's
 //! rule: a title does not change what a submitted list reads before it
 //! knows the list ran). The heap sync writes slots the running lists may
-//! read, as the rounds ahead do. A view heap made meanwhile (`Host::quiet`,
-//! VIctory-macOS #31) waits for the GPU first.
+//! read, as the rounds ahead do. A view heap made meanwhile (`Host::quiet`)
+//! waits for the GPU first.
 //!
 //! `VICTORY_FLIGHTS_WITH=alias` (E2 of `notes/overlap-stages-design.md`)
 //! keeps title buffers zero-copy (`crate::alias`), where the shaders of the
@@ -83,7 +82,7 @@ use super::*;
 /// its parts.
 pub(crate) mod footprint;
 
-/// mac: E5's sizing counter (`notes/two-in-air.md`): at each give that
+/// mac: E5's sizing counter: at each give that
 /// finishes the submission left while it still runs, what the next one had
 /// on it. Log only.
 pub(crate) mod two;
@@ -301,9 +300,9 @@ static FINISHED_BY: [AtomicU64; WHYS] = [const { AtomicU64::new(0) }; WHYS];
 static WAITED_BY: [AtomicU64; WHYS] = [const { AtomicU64::new(0) }; WHYS];
 /// Refreshes the early form refused all the same (0 if the rules hold).
 static REFUSED: AtomicU64 = AtomicU64::new(0);
-/// E1 (`notes/overlap-stages-design.md`): later parts of a copy-order split
+/// E1: later parts of a copy-order split
 /// that finished it before they were prepared, and the microseconds they
-/// waited for the GPU (counted under "the title's next submission" only);
+/// waited for the GPU (counted under "The title's next submission" only);
 /// microseconds of landing (finishing it once the GPU was done) by those
 /// and by [`Why`]; of the finishes by a declaration and by a title copy,
 /// those on aliased copies and between aliased buffers, and their waits.
@@ -876,7 +875,7 @@ impl Host {
 
     /// [`Host::quiet`] on the thread that prepares the next submission: a
     /// view heap is to be made and filled, and the submission left may
-    /// still run (VIctory-macOS #31): the GPU is waited for first. Under
+    /// still run: the GPU is waited for first. Under
     /// the submission lock.
     pub(in crate::host) fn stand_beside(&self) {
         if VALUE.load(Acquire) != 0 {

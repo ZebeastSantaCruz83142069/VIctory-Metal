@@ -1,11 +1,10 @@
 //! Passes over the screen get pipeline workers and a longer wait of their
-//! own (from Belobug 18e57db, written against this line's queues in
-//! [`super::make`]).
+//! own (written against this line's queues in [`super::make`]).
 //!
 //! The title fills its lighting tables with full-screen draws it makes
 //! once, at the world's first frame. Queued behind a world's worth of other
-//! pipelines, theirs were not made in time and the draws were dropped: on
-//! the fork such a run had no diffuse light at all (grey, sepia image; white
+//! pipelines, theirs were not made in time and the draws were dropped: such
+//! a run had no diffuse light at all (grey, sepia image; white
 //! bloom indoors).
 //!
 //! A pipeline counts as a screen pass when it has a vertex shader, no
@@ -14,14 +13,14 @@
 //! may wait [`budget`] for them between two presents, counted from the first
 //! such wait, in place of the half second all other pipelines share.
 //!
-//! macOS port, three differences from the fork:
+//! macOS port, three design points:
 //! - The wait is a time on the clock between two presents, not a sum of
 //!   waits per frame number. Two recording threads that wait at the same
 //!   time, or a frame number that moves on during a wait, cannot add up to
 //!   more than the budget, which is what keeps it under the title's 30 s
 //!   watchdog.
 //! - The default is 15 s, not 20: frames of this line take up to 7 s on
-//!   their own (10.7 s seen once), where the fork's take milliseconds.
+//!   their own (10.7 s seen once).
 //! - The long wait is given once per backlog. When it runs out with a
 //!   pipeline still not made (runs of this line have had compiles that
 //!   never end), screen passes wait as the others do until every queued one

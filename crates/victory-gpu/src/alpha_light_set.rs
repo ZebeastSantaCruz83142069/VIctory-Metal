@@ -45,18 +45,17 @@ pub(crate) fn mode(value: Option<&str>) -> (Option<Mode>, bool) {
 /// of its name (shader containers hold their program's name, followed by a
 /// part of their own and `_Wrapped`): the last of the alpha lighting chain
 /// that writes the volume. In capture-8 (`notes/picture-next.md`, "Fog
-/// indirect input") `CS_ShadeAlpha` writes the volume, only
-/// `CS_VarianceFilterAlpha` reads it, into its own images, and
-/// `CS_SpatialFilterAlpha` reads those and writes the volume again; the fog
-/// gathers (`CS_Gather_Classified_*`), particles and the textured
-/// transparent pass read it after that. So one pass after this program
+/// indirect input") the alpha shading program writes the volume, only the
+/// variance filter reads it, into its own images, and the spatial filter
+/// reads those and writes the volume again; the fog gathers, particles and
+/// the textured transparent pass read it after that. So one pass after this program
 /// leaves no reader with what the chain wrote.
 pub(crate) const PROGRAM: &[u8] = b"CS_SpatialFilterAlpha";
 
 /// Where that program writes the volume (32x16x64 R11G11B10_FLOAT, #3082
 /// in capture-8): root parameter and place in its table, in dwords, as
-/// its used-resource list names it (`shader-info`, capture-8's program
-/// `CS_SpatialFilterAlpha_08e7839f`, hash 0b922bb75dab88ed). Its other
+/// its used-resource list names it (`shader-info`, the spatial filter's
+/// program in capture-8). Its other
 /// output, (1, 16), is an R8G8B8A8_UNORM volume of the same size, left
 /// alone.
 pub(crate) const VOLUME: (u8, u32) = (1, 24);

@@ -24,22 +24,30 @@
 #[cfg(windows)]
 mod crash;
 pub mod descriptor_sites;
+#[cfg(windows)]
+mod after;
+#[cfg(windows)]
+pub mod detour;
+pub mod relocate;
+#[cfg(windows)]
+mod replay;
 pub mod map_budget;
 pub mod map_evict;
 pub mod masked;
 pub mod pool_watch;
 pub mod probe_guard;
+pub mod resolution;
 pub mod srl_slice;
+pub mod stream_budget;
 pub mod time_step;
+pub mod upscaler_patch;
 pub mod wide;
 #[cfg(windows)]
 mod patch;
 pub mod prepare;
 pub(crate) mod publish;
-pub mod resolution;
 pub mod resolve;
-pub mod upscaler_patch;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod stacks;
 #[cfg(windows)]
 mod threads;
@@ -54,7 +62,11 @@ pub use clzero::translate_clear_loops;
 #[cfg(windows)]
 mod insertq;
 #[cfg(windows)]
+pub mod amd_sites;
+#[cfg(windows)]
 pub use insertq::translate_insertq;
+#[cfg(windows)]
+mod rewrite;
 #[cfg(windows)]
 mod windows;
 
@@ -67,10 +79,25 @@ pub use crash::{
 };
 #[cfg(windows)]
 pub use patch::patch_code;
+// What the added recording threads are made with
+// (`apps/victory/src/subrender.rs`).
+#[cfg(windows)]
+pub use after::call_after;
+#[cfg(windows)]
+pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
+pub use relocate::{MoveError, Moved, function_ends};
+#[cfg(windows)]
+pub use relocate::move_data;
+#[cfg(windows)]
+pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
+#[cfg(windows)]
+pub use tls::title_tls_index;
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use stacks::dump_stacks_on_schedule;
+#[cfg(windows)]
+pub use stacks::dump_stacks_now;
 #[cfg(windows)]
 pub use threads::{disable_thread_calls, in_title_image};
 #[cfg(windows)]

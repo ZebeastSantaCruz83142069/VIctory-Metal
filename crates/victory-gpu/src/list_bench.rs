@@ -14,7 +14,7 @@
 //! table, dispatch) between barriers; then the list is closed. The main
 //! thread submits all lists and waits for them, as a frame does.
 //!
-//! Issue #2586 measured about 8,500 calls a frame on each of five title
+//! A measurement found about 8,500 calls a frame on each of five title
 //! threads; the defaults are close to that. The numbers are not a title's:
 //! they are the same for every build, so two builds can be compared on one
 //! machine.

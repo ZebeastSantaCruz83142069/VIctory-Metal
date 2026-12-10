@@ -38,7 +38,7 @@ static SPANS: [std::sync::atomic::AtomicU64; 2] =
 /// sections show one after another (`Registry::views_over`), so that a
 /// view of a resource there has one buffer: a resource the title placed
 /// across physical sections (a 174 MB UAV under every differing shadow
-/// sample on ottco-dev#35). NoCopy over the title's own view mapping;
+/// sample). NoCopy over the title's own view mapping;
 /// section views are not write-watched. It aliases the sections'
 /// canonical buffers, over the same pages while the views stay, and goes
 /// when a view under it changes ([`free_spans`]). Whether one is there.
@@ -273,7 +273,7 @@ pub fn private_committed(at: usize, len: usize) {
     }
     if lift_on() {
         // The range is fresh and the title does not have it yet: the Mac
-        // side may lift Wine's write watch over it for a moment (#35), while
+        // side may lift Wine's write watch over it for a moment, while
         // we wait.
         // SAFETY: our own box, 8-aligned, alive in `s.gpu` below (a `Box`
         // keeps its address when moved).
@@ -731,7 +731,7 @@ fn input_layout(
 }
 
 /// `VICTORY_METAL_DUMP=<folder>`: every pipeline, stage and render record
-/// the title makes is appended, as the ring holds it, to `<folder>/ring.bin`
+/// The title makes is appended, as the ring holds it, to `<folder>/ring.bin`
 /// (reply addresses are the run's; a replay patches them). The Mac-native
 /// replay tool (`tools/metal/replay`) converts and builds them without Wine.
 fn dump(record: &Record) {
@@ -749,7 +749,7 @@ fn dump(record: &Record) {
 }
 
 /// Native copies of pipelines and stages left out because the ring was full:
-/// the title's pipeline threads never wait for the native side.
+/// The title's pipeline threads never wait for the native side.
 static LEFT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Render pipelines sent to the Mac side, with their answers (1 made, else
@@ -1103,8 +1103,7 @@ fn push_and_wait(rec: &Record) -> bool {
     s.client.wait(fence, WAIT).is_ok()
 }
 
-/// Texture identity, step 1 (`VICTORY_METAL_TEXTURES=1`, ottco-dev#29 item
-/// 1): each host texture is made inside a key window in the ring header
+/// Texture identity, step 1 (`VICTORY_METAL_TEXTURES=1`): each host texture is made inside a key window in the ring header
 /// (`Shared::open_texture_window`), so the Mac side can tell which
 /// `MTLTexture` D3DMetal makes for it (`victory-metal-host`'s `identity`).
 /// Count only: the PE side counts the windows it opened, the Mac side what
@@ -1133,7 +1132,7 @@ pub(crate) mod textures {
     static NEXT: AtomicU64 = AtomicU64::new(1);
 
     /// A new bridge texture id: what each key window gets, and what any
-    /// other texture the bridge makes (#34's `MakeTexture`) takes, so one
+    /// other texture the bridge makes (`MakeTexture`) takes, so one
     /// table on the Mac side holds them all.
     pub(crate) fn new_id() -> u32 {
         NEXT.fetch_add(1, Relaxed) as u32
@@ -2131,22 +2130,22 @@ pub(crate) mod recorder {
     pub(crate) const TARGETS: u32 = 1 << 1;
     /// A stage reading texture or sampler descriptors.
     pub(crate) const TEXTURES: u32 = 1 << 2;
-    /// An indirect execution the native side can't clamp (#32): a
+    /// An indirect execution the native side can't clamp: a
     /// signature of more than one argument, or records or a count outside
     /// the registry.
     pub(crate) const INDIRECT: u32 = 1 << 3;
     /// A title buffer copy or move with a range outside the registry
-    /// (the others are `Cmd::CopyBuffers`, #28).
+    /// (the others are `Cmd::CopyBuffers`).
     pub(crate) const COPY: u32 = 1 << 4;
     /// A value write to memory with no answered Mac-side buffer over it:
     /// outside the registry, or in a region Metal refused or has not answered
-    /// (the others are `Cmd::WriteValues`, #26; timestamps stay a CPU write
+    /// (the others are `Cmd::WriteValues`; timestamps stay a CPU write
     /// after the fence, and so do these with `VICTORY_METAL_CPU_WRITES=1`).
     pub(crate) const WRITE: u32 = 1 << 5;
     /// A UAV clear.
     pub(crate) const CLEAR: u32 = 1 << 6;
     /// A draw or dispatch whose native top-level argument buffer is not
-    /// whole (#22), or every one without `VICTORY_METAL_ARGS`.
+    /// whole, or every one without `VICTORY_METAL_ARGS`.
     pub(crate) const ROOT_ARGS: u32 = 1 << 7;
     /// A pass of VIctory's own that the native side has no copy of (the
     /// ambient estimate, `crate::ambient`).
@@ -2192,7 +2191,7 @@ pub(crate) mod recorder {
         "render state",
     ];
 
-    /// One command of a list's native copy, in the list's order (#35, step
+    /// One command of a list's native copy, in the list's order (step
     /// 1: recorded beside the host list, nothing pushed).
     #[derive(Clone, Debug, PartialEq)]
     pub(crate) enum NativeOp {
@@ -2256,7 +2255,7 @@ pub(crate) mod recorder {
         COPIES[5].fetch_add(no_args, Relaxed);
     }
 
-    /// Native execution (#35 step 3, `VICTORY_METAL_NATIVE_EXEC=1`, with
+    /// Native execution (native copy, step 3, `VICTORY_METAL_NATIVE_EXEC=1`, with
     /// the recorder): whole lists' copies are encoded as ring records
     /// (`victory_metal_proto::native`) and counted. Nothing is pushed yet:
     /// D3D12 still runs every list until memory coherence (step 2) is
@@ -3077,7 +3076,7 @@ pub(crate) mod mirror {
             }
         };
         // A view of the buffer at `at` (`len` bytes): the part it shows,
-        // the title range the host's views read too
+        // The title range the host's views read too
         // (`descriptor::host::buffer_range`: from `FirstElement` for
         // `NumElements`, elements of the format's size for a typed view);
         // none past the buffer's end. Metal Shader Converter's entry for a
@@ -3237,7 +3236,7 @@ pub(crate) mod mirror {
         Some([d[0], d[1], d[2], d[3], d[4], d[5], d[6], border, d[11], d[12], 0, 0, 0])
     }
 
-    /// Why a view's entry is written as zero (shadow compare, #35).
+    /// Why a view's entry is written as zero (shadow compare).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum Zero {
         /// No view (cleared), a texture view the texture path left out, or
@@ -4881,7 +4880,7 @@ mod pass_plan_tests {
     }
 }
 
-/// The shadow compare (#35 step 2, `VICTORY_METAL_SHADOW=1` with
+/// The shadow compare (native copy, step 2, `VICTORY_METAL_SHADOW=1` with
 /// `VICTORY_METAL_NATIVE_EXEC=1`): for one sampled submission in
 /// `VICTORY_METAL_SHADOW_EVERY` (200) that the title waits for, the
 /// native copy runs from the same memory as D3D12 did and its result is

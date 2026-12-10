@@ -7,7 +7,7 @@
 //! missing for a long time or for good: refused (64-lane waves on a host of
 //! 32-lane waves), not translated, or still being made. The stages that do
 //! run then work on what the missing ones never wrote, and write the result
-//! into title memory: on fxceless/victory-fork, garbage bounds that crashed
+//! into title memory: garbage bounds that crashed
 //! the title. So the builder's dispatches run only in frames where every
 //! pipeline it has created has its host pipeline; otherwise none of them
 //! run (the structures keep what they held).
@@ -15,7 +15,7 @@
 //! Its pipelines are known by where they come from: created by its code (a
 //! return address in its image on the stack) or from bytecode in its image.
 //!
-//! Mac, `VICTORY_BVH_BUILDER=1` (off unless set; `notes/rt-builder.md`):
+//! Mac, `VICTORY_BVH_BUILDER=1` (off unless set):
 //! the builder may run. Each of its compute pipelines then gets two forms
 //! of its own ([`forms`]), translated with no half of a console wave
 //! answering on its own (`shader_cache::exact_options`): the plain one, and
@@ -355,8 +355,8 @@ fn all_made(states: &[Option<bool>]) -> bool {
 /// `VICTORY_HALVES_LOCAL=1` or `VICTORY_HALVES_SHARED_LDS=1` on a host of
 /// 32-lane waves). The builder's
 /// programs exchange across the halves; run that way they hung the GPU
-/// within two minutes on an RTX 4070 SUPER (upstream PR #2711, from which
-/// this rule is taken, keyed there on the host's wave size alone).
+/// within two minutes on an RTX 4070 SUPER (a rule keyed elsewhere on the
+/// host's wave size alone).
 fn opens(states: &[Option<bool>], halves: bool) -> bool {
     !halves && all_made(states)
 }

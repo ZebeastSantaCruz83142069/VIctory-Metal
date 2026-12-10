@@ -64,7 +64,7 @@ impl<'a> Lower<'a> {
         let (zero, one) = (k(self, 0), k(self, 1));
         // The global unordered-access fence, with the group's where the
         // stage has groups: DXIL validation refuses mode 10 in a pixel
-        // shader (found by evan-kolberg, #240).
+        // shader.
         let fence_mode = if matches!(self.x.native.stage, HwStage::Cs | HwStage::Ms) {
             2 | 8
         } else {
@@ -223,7 +223,7 @@ impl<'a> Lower<'a> {
                 // still in a round's held block (its lock not yet freed)
                 // reconverges before its wave-mates' turns: without it, on
                 // M1 and M2 GPUs the turns spun to the bound on a lock their
-                // own wave held (cocobailey, #240). `open & any` is `open`.
+                // own wave held. `open & any` is `open`.
                 // All four words, so lanes past 31 count on wider waves;
                 // `waveAnyTrue` in its place hung the rounds on an M1 Max.
                 let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);

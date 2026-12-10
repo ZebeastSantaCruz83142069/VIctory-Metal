@@ -1,6 +1,6 @@
 //! macOS port: a way out of one title lookup that can loop forever.
 //!
-//! Grand Theft Auto VI 1.0.2.1 (b99f876b...) has a hash-table lookup at
+//! The title (the supported build) has a hash-table lookup at
 //! RVA 0x50eb750 whose probe loop only ends when it finds its key. On the
 //! Mac the key is sometimes absent a few minutes into the opening sequence:
 //! the calling thread then probes forever at full speed, the title's other
@@ -14,6 +14,11 @@
 //! passes counts a give-up and leaves through the function's own epilogue,
 //! as its "nothing to do" path does. This is a stopgap that keeps the run
 //! alive, not a fix for the missing key.
+//!
+//! Where it patches: the profile's `[probe_guard]`
+//! (`victory_game::profile::ProbeGuard`), else [`built_in`]. Either is
+//! checked against what the trampoline is written for ([`fits`]) and
+//! compared with the image before anything is written.
 //!
 //! Only offsets and short byte patterns of the build are stored here
 //! (docs/asset-policy.md).
@@ -31,8 +36,51 @@ const EPILOGUE_BYTES: [u8; 5] = [0x48, 0x83, 0xc4, 0x28, 0x5b];
 /// could hold (4 million groups of 144 bytes are 576 MB).
 const LIMIT: u32 = 1 << 22;
 
-/// Where the give-up counter lives once [`patch`] has run (0 before).
+/// Where the give-up counter lives once [`patch`] has run (0 before), and
+/// the offset of the loop's end that was patched.
 static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SITE_AT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Where the patch goes, each place with the bytes there: the loop's end
+/// (`inc eax; jmp <loop head>`), the loop head (`and eax, r10d`) and the
+/// epilogue the trampoline leaves through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Table {
+    pub site: (u32, Vec<u8>),
+    pub loop_head: (u32, Vec<u8>),
+    pub epilogue: (u32, Vec<u8>),
+}
+
+/// The table of the build this was written for.
+pub fn built_in() -> Table {
+    Table {
+        site: (SITE, SITE_BYTES.to_vec()),
+        loop_head: (LOOP_HEAD, LOOP_HEAD_BYTES.to_vec()),
+        epilogue: (EPILOGUE, EPILOGUE_BYTES.to_vec()),
+    }
+}
+
+/// Whether `table` names the code the trampoline is written for: the
+/// loop's end an `inc eax` and a `jmp rel32` to the loop head, the loop head
+/// `and eax, r10d` (the trampoline keeps its count in the upper half of
+/// r10), and an epilogue with bytes to compare.
+pub fn fits(table: &Table) -> Result<(), &'static str> {
+    let (site, bytes) = (table.site.0, &table.site.1);
+    if bytes.len() != 7 || bytes[..3] != [0xff, 0xc0, 0xe9] {
+        return Err("the loop's end is not `inc eax; jmp rel32`");
+    }
+    let delta = i32::from_le_bytes(bytes[3..7].try_into().expect("four bytes"));
+    if i64::from(site) + 7 + i64::from(delta) != i64::from(table.loop_head.0) {
+        return Err("the loop's end does not jump to the loop head");
+    }
+    if table.loop_head.1 != [0x44, 0x21, 0xd0] {
+        return Err("the loop head is not `and eax, r10d`");
+    }
+    if table.epilogue.1.is_empty() {
+        return Err("the epilogue has no bytes to compare");
+    }
+    Ok(())
+}
 
 fn rel32(code: &mut Vec<u8>, at: u64, target: u64) -> Option<()> {
     let next = at.checked_add(code.len() as u64 + 4)?;
@@ -43,7 +91,7 @@ fn rel32(code: &mut Vec<u8>, at: u64, target: u64) -> Option<()> {
 
 /// The trampoline placed at `at` for the image at `base`, counting give-ups
 /// in the dword at `counter`; `None` if a target is out of rel32 reach.
-fn trampoline(base: u64, at: u64, counter: u64) -> Option<Vec<u8>> {
+fn trampoline(base: u64, at: u64, counter: u64, table: &Table) -> Option<Vec<u8>> {
     let mut c = vec![
         0xff, 0xc0, // inc eax (the instruction we replaced)
         0x49, 0xc1, 0xc2, 0x20, // rol r10, 32: the pass count comes down
@@ -53,11 +101,11 @@ fn trampoline(base: u64, at: u64, counter: u64) -> Option<Vec<u8>> {
     c.extend(LIMIT.to_le_bytes());
     c.extend([0x49, 0xc1, 0xc2, 0x20]); // rol r10, 32: the mask is back; ZF is kept
     c.extend([0x0f, 0x85]); // jne <loop head>
-    rel32(&mut c, at, base + u64::from(LOOP_HEAD))?;
+    rel32(&mut c, at, base + u64::from(table.loop_head.0))?;
     c.extend([0xf0, 0xff, 0x05]); // lock inc dword [rip + counter]
     rel32(&mut c, at, counter)?;
     c.push(0xe9); // jmp <epilogue>
-    rel32(&mut c, at, base + u64::from(EPILOGUE))?;
+    rel32(&mut c, at, base + u64::from(table.epilogue.0))?;
     Some(c)
 }
 
@@ -68,24 +116,23 @@ fn jump(site: u64, at: u64) -> Option<[u8; 7]> {
     Some([0xe9, d[0], d[1], d[2], d[3], 0x90, 0x90])
 }
 
-/// Patches the lookup of the image mapped at `base` if it is the build this
-/// was written for. Before any title thread runs. Says what it did.
+/// Patches the lookup of the image mapped at `base` where `table` names
+/// it. Before any title thread runs. Says why if it does not.
 #[cfg(windows)]
-pub fn patch(base: u64) -> Result<(), &'static str> {
+pub fn patch(base: u64, table: &Table) -> Result<(), &'static str> {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc,
         VirtualProtect,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let at = |rva: u32| (base + u64::from(rva)) as *const u8;
-    // SAFETY: the image is mapped and these RVAs are inside its code.
-    let known = unsafe {
-        std::slice::from_raw_parts(at(SITE), SITE_BYTES.len()) == SITE_BYTES
-            && std::slice::from_raw_parts(at(LOOP_HEAD), LOOP_HEAD_BYTES.len()) == LOOP_HEAD_BYTES
-            && std::slice::from_raw_parts(at(EPILOGUE), EPILOGUE_BYTES.len()) == EPILOGUE_BYTES
+    fits(table)?;
+    let there = |(rva, bytes): &(u32, Vec<u8>)| {
+        // SAFETY: the image is mapped and the table's offsets are inside its
+        // code (the profile's checked, the built-in table this build's).
+        unsafe { std::slice::from_raw_parts((base + u64::from(*rva)) as *const u8, bytes.len()) == &bytes[..] }
     };
-    if !known {
+    if ![&table.site, &table.loop_head, &table.epilogue].into_iter().all(there) {
         return Err("not the build it was written for (bytes differ)");
     }
     // One page of code and one of data within reach of a rel32 jump.
@@ -104,8 +151,8 @@ pub fn patch(base: u64) -> Result<(), &'static str> {
     }
     let code_at = pool as u64;
     let counter = code_at + PAGE as u64;
-    let site = base + u64::from(SITE);
-    let (Some(code), Some(jump)) = (trampoline(base, code_at, counter), jump(site, code_at)) else {
+    let site = base + u64::from(table.site.0);
+    let (Some(code), Some(jump)) = (trampoline(base, code_at, counter, table), jump(site, code_at)) else {
         return Err("the trampoline is out of reach");
     };
     let mut old = 0;
@@ -115,12 +162,13 @@ pub fn patch(base: u64) -> Result<(), &'static str> {
         std::ptr::copy_nonoverlapping(code.as_ptr(), code_at as *mut u8, code.len());
         VirtualProtect(pool, PAGE, PAGE_EXECUTE_READ, &mut old);
         if VirtualProtect(site as *const _, jump.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-            return Err("the title's code could not be made writable");
+            return Err("The title's code could not be made writable");
         }
         std::ptr::copy_nonoverlapping(jump.as_ptr(), site as *mut u8, jump.len());
         VirtualProtect(site as *const _, jump.len(), old, &mut old);
         FlushInstructionCache(GetCurrentProcess(), std::ptr::null(), 0);
     }
+    SITE_AT.store(table.site.0, std::sync::atomic::Ordering::Relaxed);
     COUNTER.store(counter as usize, std::sync::atomic::Ordering::Relaxed);
     Ok(())
 }
@@ -134,6 +182,7 @@ pub fn watch() {
         return;
     }
     let at = at as usize;
+    let site = SITE_AT.load(std::sync::atomic::Ordering::Relaxed);
     let _ = std::thread::Builder::new().name("victory lookup guard".into()).spawn(move || {
         let mut seen = 0;
         loop {
@@ -145,7 +194,7 @@ pub fn watch() {
                 tracing::warn!(
                     total,
                     new = total.wrapping_sub(seen),
-                    "the title's lookup at +0x50eb750 gave up: its key is not in the table (VICTORY_GUARD_LOOKUP)"
+                    "The title's lookup (its probe loop at +{site:#x}) gave up: its key is not in the table (VICTORY_GUARD_LOOKUP)"
                 );
                 seen = total;
             }
@@ -160,7 +209,7 @@ mod tests {
     #[test]
     fn the_trampoline_jumps_back_into_the_image() {
         let (base, at, counter) = (0x6fff_ed55_0000u64, 0x6fff_ed45_0000u64, 0x6fff_ed45_1000u64);
-        let code = trampoline(base, at, counter).unwrap();
+        let code = trampoline(base, at, counter, &built_in()).unwrap();
         assert_eq!(code.len(), 38);
         assert_eq!(&code[..2], &SITE_BYTES[..2], "the replaced inc eax comes first");
         let target = |end: usize| {
@@ -188,5 +237,26 @@ mod tests {
     fn the_replaced_jump_went_to_the_loop_head() {
         let delta = i32::from_le_bytes(SITE_BYTES[3..7].try_into().unwrap());
         assert_eq!((i64::from(SITE) + 7 + i64::from(delta)) as u32, LOOP_HEAD);
+        assert_eq!(fits(&built_in()), Ok(()));
+    }
+
+    /// A table of other code is refused before anything is compared.
+    #[test]
+    fn a_table_of_other_code_does_not_fit() {
+        let mut moved = built_in();
+        moved.loop_head.0 += 1;
+        assert!(fits(&moved).unwrap_err().contains("loop head"));
+        let mut other = built_in();
+        other.site.1[1] = 0xc1; // inc ecx
+        assert!(fits(&other).is_err());
+        let mut register = built_in();
+        register.loop_head.1 = vec![0x44, 0x21, 0xd8]; // and eax, r11d
+        assert!(fits(&register).is_err());
+        let mut short = built_in();
+        short.site.1.pop();
+        assert!(fits(&short).is_err());
+        let mut nothing = built_in();
+        nothing.epilogue.1.clear();
+        assert!(fits(&nothing).is_err());
     }
 }

@@ -1,6 +1,6 @@
 //! Depth textures the title also writes through unordered access (decision
 //! 0007, "One host texture per texture memory"). The console allows both
-//! uses of one texture (Grand Theft Auto VI's shadow-map copies and its
+//! uses of one texture (the title's shadow-map copies and its
 //! material depth, written by compute and then tested as depth); the host
 //! does not: a depth-stencil resource takes no unordered access, in any
 //! format. Such a texture gets a writable twin, a colour texture per plane
@@ -18,7 +18,7 @@
 //! plane, also when the next pass overwrites all of it; console 24-bit
 //! depth gets no twin; a copy a list owes only because it cannot know which
 //! side the lists before it left newer is the submission's with
-//! `VICTORY_DEPTH_NO_TWIN` (from ScarlettMac 4921b7e6). Upgrade when a
+//! `VICTORY_DEPTH_NO_TWIN`. Upgrade when a
 //! frame trace shows such a use, or the copies (counted on the frame-rate
 //! line) cost. The twin itself cannot go: the host makes no unordered view
 //! of a depth-stencil resource, in any format, so the two uses cannot share
@@ -94,7 +94,7 @@ pub(crate) struct Use {
     depth: Arc<HostTexture>,
 }
 
-/// From ScarlettMac 4921b7e6, `VICTORY_DEPTH_NO_TWIN=1`: the copy between a
+/// `VICTORY_DEPTH_NO_TWIN=1`: the copy between a
 /// depth texture and its twin that a list owes only because it cannot know
 /// which side the lists before it left newer is the submission's, which
 /// knows and copies nothing when neither side is stale. The twin itself stays: the host makes no unordered
@@ -215,7 +215,7 @@ fn make(console: u32, depth: &ID3D12Resource) -> Option<Twin> {
 
 /// Scratch buffers shared by the twins, one per power-of-two size: a
 /// buffer each held as much video memory as its twin's planes for good
-/// (about 325 MB for Grand Theft Auto VI's 315 twins in the menu).
+/// (about 325 MB for the title's 315 twins in the menu).
 /// Sharing is safe: every copy through one ([`Twin::copy`]) starts in the
 /// common state and returns the buffer to it, so copies in one list are
 /// ordered by those transitions, and lists run one after another on the
@@ -613,7 +613,7 @@ fn compile() -> windows::core::Result<Converter> {
 mod tests {
     use super::*;
 
-    /// The material-depth frame of Grand Theft Auto VI: written through
+    /// The material-depth frame of the title: written through
     /// unordered views, read as a shader resource in the same list, written
     /// again; read in the next list; tested as depth in a later one; the
     /// next frame writes it through unordered views again.

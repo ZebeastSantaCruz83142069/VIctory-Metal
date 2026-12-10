@@ -30,7 +30,7 @@
 //!   of two immediate samplers chosen by uniform control flow takes two
 //!   entries; the sampling runs with both and the result is chosen.
 //! * **Root CBVs** as root descriptors `b<i>` in [`ROOT_CBV_SPACE`], `i`
-//!   the title's root parameter index ([`HostShader::root_cbvs`]); the
+//!   The title's root parameter index ([`HostShader::root_cbvs`]); the
 //!   address the title sets is the buffer's.
 //! * **Root SRVs and root UAVs** (raw buffers; changed 2026-11-24) are
 //!   resource-heap views the host makes: a raw SRV (UAV) of the whole host
@@ -47,7 +47,7 @@
 //!   use title memory (below) root SRVs and UAVs are title memory instead;
 //!   elsewhere [`HostShader::root_srvs`] and [`HostShader::root_uavs`] now
 //!   hold only the host's own tables (`VIEW_STRIDES`).
-//! * **Vertex fetch** (added 2026-11-23). Grand Theft Auto VI's mesh and
+//! * **Vertex fetch** (added 2026-11-23). The title's mesh and
 //!   vertex programs fetch vertices themselves with typed-format loads
 //!   (`tbuffer_load_format_*`): the format (8_8_8_8 unorm, 16_16 snorm,
 //!   2_10_10_10 unorm, 8_8_8_8 and 16_16_16_16 uint...) is in the
@@ -87,7 +87,7 @@
 //!   vertex shader's outputs completes each rectangle with its fourth
 //!   corner opposite the right angle ([`right_angle`]), as the console's
 //!   hardware does.
-//! * **Non-provoking vertex values** (#203): a pixel program's reads of
+//! * **Non-provoking vertex values**: a pixel program's reads of
 //!   P10 and P20 (`v_interp_mov_f32`) are flat inputs of their own
 //!   ([`VERTEX_DELTAS`]), which a geometry shader made from the vertex
 //!   shader computes per triangle ([`vertex_delta_gs`]). The host's
@@ -144,8 +144,8 @@
 //!   access's first and last byte: what the host copies back) and for each
 //!   page with no copy an access reached, or for an address whose 256 MiB
 //!   region has no block, bit `level-1 index` (block 0's bits). Reads there
-//!   give 0, writes are dropped. With [`Options::cross_page_reads`] (Mac,
-//!   from VIctory-macOS #595) a read of more than a dword whose bytes
+//!   give 0, writes are dropped. With [`Options::cross_page_reads`] (Mac)
+//!   a read of more than a dword whose bytes
 //!   reach the next 64 KiB page looks that page up too and reads its
 //!   dwords there through that page's memory, which need not be the first
 //!   page's (without it they lie past the first page's copy and read 0
@@ -166,7 +166,7 @@
 //!   and type (bits 28-31) with an identity swizzle; zeros for anything
 //!   else.
 //! * **Descriptors read as data** (with [`Options::descriptor_as_data`],
-//!   added 2026-11-27 from ScarlettMac 4921b7e6): a program that reads a
+//!   added 2026-11-27): a program that reads a
 //!   descriptor's dwords as numbers and never as a resource is refused
 //!   where a dword has no value (the console compiler reads a buffer's size
 //!   out of its V#). With the option the host's table above also holds a
@@ -204,12 +204,12 @@
 //!   the host makes that buffer [`VIEW_WRITES_BYTES`] long, zeroed. Locks
 //!   are free again when the shader ends. The lanes of a wave take turns,
 //!   one lane a turn. With [`Options::atomic_lock_rounds`] (added
-//!   2026-11-26, #240) every lane first tries its lock once in each of
+//!   2026-11-26) every lane first tries its lock once in each of
 //!   [`ATOMIC_LOCK_ROUNDS`] rounds, the lanes that take it finishing in
 //!   that round together, and only the lanes still not done take turns,
 //!   in a branch a wave whose lanes all finished skips. On D3DMetal (M5 Pro)
 //!   a wave's 64-bit `umax` on distinct texels took 29 µs in turns and
-//!   6 µs in rounds. With [`Options::atomic_umax`] (also #240) a
+//!   6 µs in rounds. With [`Options::atomic_umax`] a
 //!   glc-clear `umax` first reduces each texel's lanes of the wave to
 //!   their maximum key, one representative a group, in registers, so
 //!   only the representatives run the rounds and the turns. In a pixel
@@ -219,7 +219,7 @@
 //!   [`ATOMIC_LOCK_SPINS`] tries in compute and mesh programs
 //!   ([`ATOMIC_LOCK_SPINS_DRAWN`] in the others, whose draws macOS ends
 //!   when they run long) and goes on without it, so a lock nobody frees
-//!   cannot hang the GPU, but that lane's update can be lost (#240). A
+//!   cannot hang the GPU, but that lane's update can be lost. A
 //!   lock is left taken when the host GPU ends a shader that held it, so
 //!   the host frees all of them after a submission it ended. A lane that
 //!   gives up adds one to the dword at [`ATOMIC_LOCKS_GAVE_UP_AT`], which
@@ -724,8 +724,7 @@ pub const ROOT_VIEW_OFFSET: u32 = 4;
 /// [`UserData::dword`] (0 to 2). Read only by translations made with
 /// [`Options::thread_counts`]; there a lane is on at entry when its thread
 /// lies below the count in each dimension wider than one thread, and a
-/// count of 0 puts every lane on. The code is the one fxceless/victory-fork
-/// and VIctory-macOS #527 use.
+/// count of 0 puts every lane on.
 pub const USER_DISPATCH_THREADS: u32 = 0x106;
 /// `RootType::Other` code of a user-data dword the host fills with the
 /// time between its last two presents, in seconds as an `f32` (mac): read
@@ -772,7 +771,7 @@ pub struct Options {
     pub atomic_umax: bool,
     /// Compute-stage biased samples run as gradient samples with the quad
     /// gradients scaled by `2^bias`, for hosts that ignore the bias of a
-    /// compute shader's sample (D3DMetal, #30).
+    /// compute shader's sample (D3DMetal).
     pub bias_as_gradients: bool,
     /// The host's waves have at most 32 lanes (`WaveLaneCountMax` 32:
     /// NVIDIA, Intel), so it refuses `WaveSize(64)`: a console wave64
@@ -788,7 +787,7 @@ pub struct Options {
     /// With [`Options::host_wave32`]: a program that reads across the two
     /// 32-lane halves is translated with each half answering from its own
     /// lanes, as if it were the whole wave, instead of being refused
-    /// (`lower::halves`, "Half-local reads"; after upstream PR #2711).
+    /// (`lower::halves`, "Half-local reads").
     /// Approximate where the console's wave exchanged across its halves.
     /// The translation differs, so the shader cache keys on it.
     pub halves_local: bool,
@@ -849,26 +848,25 @@ pub struct Options {
     /// stays as it was. The shader cache keys on it.
     pub halves_walk: bool,
     /// With [`Options::halves_local`]: a read across the halves that
-    /// [`Options::halves_exchange`] does not hand over is handed over the
-    /// way VIctory-macOS does it (#309, #360, #376: two group-shared dwords
+    /// [`Options::halves_exchange`] does not hand over is handed over
+    /// (two group-shared dwords
     /// per console wave between two group barriers, in a block every lane
     /// of the group runs together, loops on a count every host wave
     /// computes alike among them), and only elsewhere answered from the
     /// reader's own half. Without half-local reads that hand-over is always
-    /// made, as in VIctory-macOS. The shader cache keys on it.
+    /// made. The shader cache keys on it.
     pub halves_across: bool,
     /// The dwords of one console load (`s_buffer_load_dwordx2` to `x16`
     /// from a raw view, `global_load_dwordx2` to `x4`) are read by one
     /// `rawBufferLoad` for every four of them, not one each, where the
     /// four's offset is a constant they all lie below 2^32 from
-    /// (`lower::Mac::wide_loads`; after 64bitMango 759c4d6b and
-    /// fxceless/victory-fork c36971b2). The shader cache keys on it. Mac.
+    /// (`lower::Mac::wide_loads`). The shader cache keys on it. Mac.
     pub wide_loads: bool,
     /// 16-bit float results are the host's conversion
     /// (`dx.op.legacyF32ToF16`, toward zero by a step back where the
     /// program's MODE asks for that) instead of rounded in integer code,
     /// and the fused `v_fma_f16` an f32 multiply-add before it
-    /// (`lower::host16`; from notmytempo, credit ryriiiigh). The same
+    /// (`lower::host16`). The same
     /// results where the host's conversion rounds to nearest even and keeps
     /// f16 denormals, apart from a fused multiply-add whose f32 sum lands
     /// on the midpoint of two f16s (one f16 ulp; `lower::host16` says when).
@@ -889,19 +887,24 @@ pub struct Options {
     /// `ds_swizzle_b32` within the quad) as one `QuadOp` where the pattern
     /// swaps lanes across X, Y or the diagonal, one `QuadReadLaneAt` where
     /// every lane reads the same one, and no read for the identity, instead
-    /// of four reads and a select (`lower::quad_swap`; from notmytempo,
-    /// credit ryriiiigh). Exact. The shader cache keys on it. Mac.
+    /// of four reads and a select (`lower::quad_swap`).
+    /// Exact. The shader cache keys on it. Mac.
     pub quad_swap: bool,
     /// Every BVH node test (`image_bvh_intersect_ray`, `_bvh64_`) misses
     /// without reading the node: a box node gives no child, a triangle
-    /// node the triangle miss (`lower::bvh`; after trustno1-coder
-    /// 24a479d3, `VICTORY_BVH_MISS`). For hosts where the title's
+    /// node the triangle miss (`lower::bvh`;
+    /// `VICTORY_BVH_MISS`). For hosts where the title's
     /// structures are never built. The shader cache keys on it. Mac.
     pub bvh_miss: bool,
+    /// The BVH node test by node kind (`lower::bvh`, `Mac::bvh_branch`,
+    /// `VICTORY_BVH_BRANCH`): 0 as before, 1 a branch per kind, 2 that
+    /// and the box bounds decoded per layout. Same results, less work where a wave's nodes agree.
+    /// The shader cache keys on it. Mac.
+    pub bvh_branch: u8,
     /// A descriptor's dwords the program only reads as numbers come from
     /// the descriptor's source instead of stopping it at the first dword
     /// the source cannot answer (`lower::mac`, "Descriptor dwords read as
-    /// data"; from ScarlettMac 4921b7e6): a buffer's record count from the
+    /// data"): a buffer's record count from the
     /// host's view of the slot, and the resource itself for a scalar load
     /// through a root descriptor. Off, a program that reads a buffer's
     /// dword 2 is refused. The shader cache keys on it. Mac.
@@ -922,8 +925,8 @@ pub struct Options {
     /// thread still runs, as the console's lanes exist, but a thread past a
     /// count starts with EXEC off: it stores nothing, is no bit of a ballot
     /// or a count of EXEC, and still meets the group's barriers and the
-    /// halves' hand-overs. Other stages ignore it. After
-    /// LakshanSivakumar/Native-Victory-macOS 0ae6cfcd. Mac; the shader cache
+    /// halves' hand-overs. Other stages ignore it.
+    /// Mac; the shader cache
     /// keys on it.
     pub thread_counts: bool,
     /// With [`Options::halves_walk`]: the walk also opens a region whose
@@ -948,8 +951,8 @@ pub struct Options {
     pub halves_whole_wave_no_lds: bool,
     /// A vector buffer load (`buffer_load_dword*`) through a descriptor the
     /// program builds around its own constant table (`s_getpc_b64`) reads
-    /// the table's dwords, 0 past its byte count (`lower::code_table`; from
-    /// LakshanSivakumar/Native-Victory-macOS 578eb743). Off, such a load is
+    /// the table's dwords, 0 past its byte count (`lower::code_table`).
+    /// Off, such a load is
     /// a missing value, which can leave a program running without the
     /// table (their display LUT of one value). The shader cache keys on
     /// it. Mac.
@@ -958,7 +961,7 @@ pub struct Options {
     /// loads, root views read as title memory) whose bytes reach the next
     /// 64 KiB page looks that page up as well, in the lanes whose read
     /// crosses, and takes each dword that lies there through that page's
-    /// copy (`lower::pages`; from VIctory-macOS PR #595, 5311f00c). Off,
+    /// copy (`lower::pages`). Off,
     /// those dwords are read through the first page's copy, past its end
     /// where the next page is another copy's: 0. The shader cache keys on
     /// it. Mac.
@@ -978,8 +981,7 @@ pub struct Options {
     /// operands, and the implicit vector reads of a MAC's accumulator and
     /// `v_swap_b32`'s other side. More conservative only: a first-lane read
     /// of such a value is handed over across the halves or refused instead
-    /// of kept. From trustno1-coder/VIctory-NVIDIA #2389 (FIocker,
-    /// 8dd30fc6). The shader cache keys on it. Mac.
+    /// of kept. The shader cache keys on it. Mac.
     pub halves_uniform_strict: bool,
     /// A wave64 compute program of more than 32 threads, on a host of
     /// 32-lane waves, that loads a UAV (or runs an atomic on one) after a
@@ -990,8 +992,7 @@ pub struct Options {
     /// (`lower::uav_order`). A load in divergent code that only divergent
     /// stores reach stays as it was. Exact where it applies; it costs a
     /// group barrier per site, and since addresses are not looked at, also
-    /// in programs whose lanes only load back their own stores. Hand port
-    /// of trustno1-coder/VIctory-NVIDIA #2421 (steven-seagull27, 8be4a73f).
+    /// in programs whose lanes only load back their own stores.
     /// The shader cache keys on it. Mac.
     pub halves_order: bool,
     /// The clean-up passes run over each translated module before it is
@@ -1000,7 +1001,7 @@ pub struct Options {
     /// computes the same values and has the same effects for every input,
     /// with fewer instructions (unread values and duplicates left out,
     /// integer constants folded, guards a branch already decided taken as
-    /// decided). From notmytempo (ryriiiigh), `emit/bitcode/opt.rs`. The
+    /// decided; `emit/bitcode/opt.rs`). The
     /// shader cache keys on it. Mac.
     pub shader_clean: u32,
     /// Exact shortcuts in the float lowering (`lower::fast_math`): a
@@ -1010,8 +1011,7 @@ pub struct Options {
     /// denormal; a legacy multiply with a constant whose exponent bits are
     /// 0 is +0, and a legacy square, or a positive normal constant times a
     /// value converted from an integer, is the plain product. Results are
-    /// what they are without it, bit for bit. After notmytempo's
-    /// `FAST_MATH` (ryriiiigh, `fork/victory-shader-speed.patch`). The
+    /// what they are without it, bit for bit. The
     /// shader cache keys on it. Mac.
     pub fast_math: bool,
     /// With [`Options::halves_whole_wave`]: a first-lane read under a
@@ -1019,10 +1019,17 @@ pub struct Options {
     /// (each half's ballot of EXEC and the value of its own first lane in
     /// it, `lower::exchange`) instead of two (the ballot, then the chosen
     /// lane's value), and with one dword a host wave instead of one a
-    /// thread. The same value. After notmytempo's `FAST_EXCHANGE`
-    /// (ryriiiigh, `fork/victory-shader-speed.patch`: the fused pair
+    /// thread. The same value (a fused pair
     /// exchange). The shader cache keys on it. Mac.
     pub halves_fast_first: bool,
+    /// In a wave64 program run as two 32-lane halves, the cross-lane ops
+    /// that stay within a half (`dpp`, `ds_swizzle_b32`, `ds_bpermute_b32`,
+    /// `v_permlanex16_b32`) take EXEC from a ballot of the host wave made in
+    /// the block that writes EXEC instead of in the branch that uses it:
+    /// Apple's Metal IR converter folds a ballot inside a divergent branch to
+    /// every lane, so narrowed lanes counted as active. The
+    /// shader cache keys on it. Mac.
+    pub halves_exec_ballot: bool,
     /// The console's flush of 32-bit denormals (`Lower::ftz`, five
     /// instructions) is left out where the value cannot be one
     /// (`lower::fast_math`, "Values known flushed"): the result of a
@@ -1030,7 +1037,7 @@ pub struct Options {
     /// minimum of a maximum), a result after an output modifier, a flushed
     /// value clamped, a value converted from an integer; a constant's flush
     /// is a constant. The same results, bit for bit. Mac (in the spirit of
-    /// notmytempo's `FAST_MATH`). The shader cache keys on it.
+    /// [`Options::fast_math`]). The shader cache keys on it.
     pub fast_flush: bool,
     /// With [`Options::view_marks`]: no read marks (module notes, "Read
     /// marks"); write marks as before. The host then never learns which
@@ -1064,7 +1071,7 @@ pub struct Options {
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
-/// from notmytempo's `emit/bitcode/opt.rs`).
+/// `emit/bitcode/opt.rs`).
 pub mod clean {
     /// Instructions without an effect that nothing reads are left out.
     pub const DEAD: u32 = super::bitcode::opt::DEAD;
@@ -1123,8 +1130,8 @@ pub mod clean {
     pub const GLOBAL_RUNS: u32 = 1 << 29;
 }
 
-/// Metal's limit on a mesh shader's outputs per thread group, in bytes
-/// (#132): D3DMetal makes such a pipeline, then marks it a no-op, so its
+/// Metal's limit on a mesh shader's outputs per thread group, in bytes:
+/// D3DMetal makes such a pipeline, then marks it a no-op, so its
 /// draws are dropped without an error.
 pub const METAL_MESH_OUTPUT_BYTES: u32 = 32768;
 
@@ -1476,7 +1483,7 @@ pub fn code_table_loads() -> u32 {
 /// Wave64 compute programs of more than 32 threads that load a UAV (or run
 /// an atomic on one) after a UAV store with no group barrier between, which
 /// the console's lockstep orders and 32-lane host waves do not
-/// (`lower::uav_order`; from trustno1-coder/VIctory-NVIDIA #2421, mac): in
+/// (`lower::uav_order`, mac): in
 /// the translation this thread made last, since the last call, the group
 /// barriers that would order it and the sites in divergent code no barrier
 /// can. `None`: no such program.
@@ -1598,7 +1605,7 @@ fn emit_form_with(
     // primitives) (the code divides by that); the thread count is in PSV0
     // from runtime info version 2 on.
     // shortcut: older containers fall back to the group's lane count, right
-    // when the HLSL group fills its waves (Grand Theft Auto VI's do).
+    // when the HLSL group fills its waves (the title's do).
     let mesh_stride = match &native.io {
         crate::native::StageIo::Ms(ms) => {
             let psv = c.part(FourCC::PSV0).map(|p| p.data);
@@ -1649,6 +1656,7 @@ fn emit_form_with(
             f16_lean: options.f16_lean,
             quad_swap: options.quad_swap,
             bvh_miss: options.bvh_miss,
+            bvh_branch: options.bvh_branch,
             descriptor_as_data: options.descriptor_as_data,
             code_table_loads: options.code_table_loads,
             cross_page_reads: options.cross_page_reads,
@@ -1660,6 +1668,7 @@ fn emit_form_with(
             halves_order: options.halves_order,
             fast_math: options.fast_math,
             fast_first: options.halves_fast_first,
+            exec_half_ballot: options.halves_exec_ballot,
             fast_flush: options.fast_flush,
             no_read_marks: options.no_read_marks,
             no_write_marks: options.no_write_marks,

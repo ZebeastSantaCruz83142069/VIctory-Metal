@@ -1,6 +1,6 @@
 #!/bin/sh
 # Scores the 5 s windows of a bench log: min, p5, p10, median, mean and the share of windows at 20, 25 and 30 fps.
-#   tools/macos/score-bench.sh bench-logs/<tag>.log        (DETAIL=1 also prints every window)
+#   tools/macos/score-bench.sh <bench log>        (DETAIL=1 also prints every window)
 set -eu
 LC_ALL=C; export LC_ALL
 for log in "$@"; do

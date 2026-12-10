@@ -4,11 +4,11 @@
 //!
 //! The console runs the groups that hold the threads asked for; in the last
 //! group of a dimension the threads at or past the count are not in EXEC.
-//! The title's ray-tracing structure builder dispatches its box unpackers
-//! (`28918b7150a7aad5`, `caa78b8ca62bc3d6`) this way and counts their nodes
+//! A ray-tracing structure builder can dispatch its box unpackers this way
+//! and count their nodes
 //! with `s_bcnt1_i32_b64 exec` at entry. Run as group counts they ran 64
 //! times the threads asked for and wrote empty nodes past the structure
-//! (LakshanSivakumar/Native-Victory-macOS 0ae6cfcd, measured there).
+//! (measured).
 //!
 //! Here the host runs whole groups, rounded up, and every host thread runs,
 //! as the console's lanes exist with EXEC off: so the group's barriers and
@@ -17,8 +17,7 @@
 //! is a lane mask of its own ([`crate::ir::Program::thread_counts`]), whose
 //! bit this module gives each lane. Ballots, counts of EXEC and the guards
 //! of stores follow from it as from any other mask. Threads leaving early
-//! instead (VIctory-macOS #527, fxceless/victory-fork #646 where nothing
-//! waits) would be cheaper and is not done: the builder's unpackers have
+//! instead (where nothing waits) would be cheaper and is not done: the builder's unpackers have
 //! group barriers and hand-overs.
 
 use super::*;

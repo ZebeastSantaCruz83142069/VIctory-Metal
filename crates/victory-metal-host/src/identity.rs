@@ -1,4 +1,4 @@
-//! Texture identity (`VICTORY_METAL_TEXTURES=1`, ottco-dev#29 item 1):
+//! Texture identity (`VICTORY_METAL_TEXTURES=1`):
 //! which `MTLTexture` D3DMetal makes for each host texture, kept as a
 //! bridge texture.
 //!

@@ -1,13 +1,11 @@
 //! Textures shaders write that the title's own code then reads on the CPU
-//! (`VICTORY_TEXTURE_BACK`, off by default). The idea and its form are
-//! Geckomacabre's (hyphennn 895c0b8f, pull request #999, merge f5c03f3b),
-//! with the check of 04df4350 that a landing's memory is still the
-//! texture's; the hooks are this line's own.
+//! (`VICTORY_TEXTURE_BACK`, off by default), with a check that a landing's
+//! memory is still the texture's.
 //!
 //! On the console the CPU and the GPU share memory, so what a compute pass
 //! stores into a texture is in title memory for the CPU to read. Here it
 //! stays in the texture's host copy. The title's water is such a case
-//! (fxceless#863, found with `VICTORY_READ_WATCH=1`): its simulation writes
+//! (found with `VICTORY_READ_WATCH=1`): its simulation writes
 //! a 256x256 height map (R32_FLOAT, `f41`) and displacement map
 //! (R32G32_FLOAT, `f16`), its min/max passes a 64x64 R32G32_FLOAT and a
 //! 128x128 R16G16_UINT (`f36`) texture, and its CPU code samples all four.
@@ -39,12 +37,11 @@
 //! Only textures whose host texture the GPU writes are taken: such a host
 //! texture is never brought up to date from title memory
 //! (`crate::texture::title_written`), so our write there is not taken for
-//! the title's and uploads nothing.
+//! The title's and uploads nothing.
 //!
 //! `VICTORY_TEXTURE_BACK=256x256f41,256x256f16,64x64f16,128x128f36`: the
 //! water's four kinds, as `<width>x<height>f<DXGI format>` separated by
-//! commas. `1` (or `on`) stands for the same four: the forks differ on it
-//! (hyphennn and avatarmanz take it as these, DexNom as none). Unset,
+//! commas. `1` (or `on`) stands for the same four. Unset,
 //! empty, `0` or `off`: nothing is copied back, and nothing here runs but
 //! one check of a stored value per texture bound for unordered access. A
 //! value with an entry not of that form turns it off, with a warning.
@@ -62,8 +59,8 @@
 //! shortcut: by kind, not by texture: every texture of those kinds that
 //! shaders write is copied back, whether the title reads it or not (about
 //! a megabyte per list for the water's). Writes through views shaders take
-//! from the heap themselves (`crate::bindless`) are not seen, as in every
-//! fork: the first-sight lines say which kinds were seen.
+//! from the heap themselves (`crate::bindless`) are not seen: the
+//! first-sight lines say which kinds were seen.
 //!
 //! With the frame line ([`log`]): textures landed per frame, their
 //! megabytes and milliseconds (part of the frame line's "copying back"
@@ -89,12 +86,12 @@ use crate::object::This;
 /// A title texture's width, height and DXGI format number.
 pub(crate) type Kind = (u64, u32, u32);
 
-/// The water's four kinds (fxceless#863), and what `1` stands for.
+/// The water's four kinds, and what `1` stands for.
 const WATER: &str = "256x256f41,256x256f16,64x64f16,128x128f36";
 
 /// The kinds value `value` of `VICTORY_TEXTURE_BACK` names (none: off), or
 /// the first entry not understood.
-fn parse(value: Option<&str>) -> Result<Vec<Kind>, String> {
+pub(crate) fn parse(value: Option<&str>) -> Result<Vec<Kind>, String> {
     let value = value.map(str::trim).unwrap_or_default();
     if value.is_empty() || value == "0" || value.eq_ignore_ascii_case("off") {
         return Ok(Vec::new());
@@ -158,7 +155,7 @@ fn kinds() -> &'static [Kind] {
     }
     static KINDS: OnceLock<Vec<Kind>> = OnceLock::new();
     KINDS.get_or_init(|| {
-        let value = std::env::var("VICTORY_TEXTURE_BACK").ok();
+        let value = crate::title_defaults::switch("VICTORY_TEXTURE_BACK");
         parse(value.as_deref()).unwrap_or_else(|entry| {
             tracing::warn!(
                 value = value.as_deref().unwrap_or_default(),
@@ -958,7 +955,7 @@ mod tests {
             assert_eq!(parse(off), Ok(Vec::new()), "{off:?}");
         }
         assert_eq!(parse(Some(WATER)), Ok(water.clone()));
-        // `1` is the same four, not none (as in DexNom's form).
+        // `1` is the same four, not none.
         assert_eq!(parse(Some("1")), Ok(water.clone()));
         assert_eq!(parse(Some("on")), Ok(water));
         assert_eq!(parse(Some(" 64x64F16 , 128X128f36,64x64f16, ")), Ok(vec![(64, 64, 16), (128, 128, 36)]));

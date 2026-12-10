@@ -2153,7 +2153,7 @@ fn image_maxima_of_64_bits_lock_only_where_they_can_change_the_texel() {
         ),
     ];
     // Each with the lock loop alone and with the lock tried in rounds first
-    // (VIctory-macOS #257, what a run has by default since it was merged).
+    // (what a run has by default).
     for ((setting, mac), rounds) in settings.into_iter().flat_map(|s| [(s, false), (s, true)]) {
         let setting = format!("{setting}{}", if rounds { ", rounds first" } else { "" });
         let locks = (true, rounds, false);
@@ -2279,8 +2279,8 @@ fn atomics64_prologue() -> Vec<u32> {
     words
 }
 
-/// 64-bit `umax` of random keys under the locks, in turns and in rounds
-/// (#240): each of 32 lanes takes the maximum of its key into one of the 8
+/// 64-bit `umax` of random keys under the locks, in turns and in rounds:
+/// each of 32 lanes takes the maximum of its key into one of the 8
 /// texels of row 0, so lanes meet on texels and their locks, with high
 /// dwords of 0 to 3, so keys often tie on the high dword and the low one
 /// decides. Each lane swaps the old value it got into its own texel (l, 1).
@@ -2370,7 +2370,7 @@ fn image_atomics_of_64_bits_in_rounds_match_the_turns() {
 }
 
 /// A glc-clear 64-bit `umax` of random keys, reduced a texel a
-/// representative (#240): each of 32 lanes takes the maximum of its key
+/// representative: each of 32 lanes takes the maximum of its key
 /// into one of the 8 texels of row 0, with high dwords of 0 to 3, so
 /// keys often tie on the high dword and the low one decides — the tie
 /// case the issue's thread set for any faster form. With the reduction
@@ -2494,12 +2494,12 @@ fn image_atomic_adds_finish_when_only_the_upper_half_contends() {
 /// groups meet on one lock, 20 times in each form. A lane that waits out
 /// its bound goes on without the lock and can lose its add: with a bound of
 /// 2^16 tries this lost adds on an M5 Pro (2 of 100 runs in turns, 1 of 40
-/// in rounds) and with 8 groups on an M2 Max (patcliftongc, #240); see
+/// in rounds) and with 8 groups on an M2 Max; see
 /// [`super::ATOMIC_LOCK_SPINS`]. Every lost add must have a lane that gave
 /// up behind it ([`super::ATOMIC_LOCKS_GAVE_UP_AT`]): a loss without one
 /// would be another fault. Slow on WARP; run with `--ignored` on a Mac.
 #[test]
-#[ignore = "a stress under contention, for D3DMetal (#240)"]
+#[ignore = "a stress under contention, for D3DMetal"]
 fn image_atomic_adds_of_64_bits_apply_once_under_contention() {
     let words = adds64_words();
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -2577,7 +2577,7 @@ fn adds64_apply_once(words: &[u32], groups: u64, rounds: bool) -> bool {
     true
 }
 
-/// mac (halfwave50 issue #7): every lock word left taken, as a shader the
+/// mac: every lock word left taken, as a shader the
 /// host GPU ended while it held them leaves them, and lanes `0..n` of one
 /// group each add `0xFFFF_FFFF` into their own texel (l, 0). Each waits out
 /// [`super::ATOMIC_LOCK_SPINS`], gives up and adds without the lock: the
@@ -2589,7 +2589,7 @@ fn adds64_apply_once(words: &[u32], groups: u64, rounds: bool) -> bool {
 /// a wave's lanes wait one after another). Run with `--ignored --nocapture`
 /// on a Mac.
 #[test]
-#[ignore = "a timing, for D3DMetal (halfwave50 #7)"]
+#[ignore = "a timing, for D3DMetal"]
 fn a_lock_left_taken_is_waited_out_and_counted() {
     let v0 = vgpr(0);
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -2658,7 +2658,7 @@ fn a_lock_left_taken_is_waited_out_and_counted() {
 }
 
 /// Lanes of compute and mesh programs wait longer for a held lock than
-/// those of the stages whose draws macOS ends when they run long (#240).
+/// those of the stages whose draws macOS ends when they run long.
 #[test]
 fn atomic_lock_bound_follows_the_stage() {
     use super::shader::atomic_lock_spins;
@@ -2679,7 +2679,7 @@ fn atomic_lock_bound_follows_the_stage() {
 /// fixed costs of a run out. Prints the times of a second, warm run; run
 /// with `--ignored --nocapture` on a Mac.
 #[test]
-#[ignore = "a timing, for D3DMetal (#240)"]
+#[ignore = "a timing, for D3DMetal"]
 fn atomic_lock_rounds_timing() {
     let v0 = vgpr(0);
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -2839,7 +2839,7 @@ fn dot4_ref(a: u32, b: u32, acc: u32) -> u32 {
 ///
 /// The operands are made at run time, each a literal plus a word of the
 /// (zeroed) UAV: the RDNA1 driver zero-extends the bytes of a multiplicand
-/// it sees as a constant, though the DXIL asks for signed bytes (#1782).
+/// it sees as a constant, though the DXIL asks for signed bytes.
 #[test]
 fn fspx_programs_run_with_the_hardwares_dot_products() {
     let (a, b, acc) = (0x0302_FB02u32, 0x80FF_7F01u32, 0x7FFF_FFF0u32);

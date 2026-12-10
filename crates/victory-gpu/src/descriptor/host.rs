@@ -265,7 +265,7 @@ pub(crate) struct HostHeap {
     /// and did not look at (for the next sync of any kind).
     left: Mutex<Left>,
     /// Per `SYNC_BLOCK_SLOTS` block, the `views_forgot()` epoch last verified
-    /// (VIctory-macOS #279's quick look, `VICTORY_HEAP_FAST_SKIP=1`; the
+    /// (the quick look, `VICTORY_HEAP_FAST_SKIP=1`; the
     /// records themselves are atomics here, so its bit per made slot is
     /// [`Made::peek`]).
     block_forgot: Box<[AtomicU64]>,
@@ -280,7 +280,7 @@ pub(crate) struct HostHeap {
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
     /// With it the view's own copy of title memory, if it has one. Paged:
-    /// the title views through a fraction of the slots, and a dense table
+    /// The title views through a fraction of the slots, and a dense table
     /// of them all was 37.7 MB, written when the heap was made. Behind one
     /// lock, or (mac: `VICTORY_HEAP_LOCKS=1`) in pieces with a lock each.
     kept: Pieces<Held>,
@@ -375,7 +375,7 @@ const PORTABLE_VIEWS: u32 = 1_000_000;
 /// afresh (constant buffers copied per draw). A list holds the slots it
 /// took until it is reset (its submissions have run) or released.
 /// 2^16 ran out seconds into the world (every world run on an RX 9070 XT,
-/// each a device removal shortly after; #59).
+/// each a device removal shortly after).
 const DYNAMIC: u32 = 1 << 18;
 
 /// The dynamic slots of a heap whose host would not take [`DYNAMIC`] more
@@ -537,7 +537,7 @@ impl HostHeap {
             m.native_slots(count + extra, victory_shader::emit::NULL_BUFFER_VIEW - 2);
         }
         // A slot never written is undefined: shaders reading one (a slot
-        // the title wrote in a way we do not know, or a table entry no
+        // The title wrote in a way we do not know, or a table entry no
         // used-resource entry names) read a wild address. Every slot starts
         // null instead.
         let started = std::time::Instant::now();
@@ -637,7 +637,7 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 
 /// A sampler heap of our own, for the lists that set a root signature whose
 /// sampler heap is indexed directly (`SAMPLER_HEAP_DIRECTLY_INDEXED`) while
-/// the title binds no sampler heap: D3D12 requires one to be bound first
+/// The title binds no sampler heap: D3D12 requires one to be bound first
 /// (the debug layer's id 1419), and breaking that rule removes the device on
 /// NVIDIA. Slot 0 holds a point sampler, so an indexed read of it returns
 /// something defined rather than whatever the memory held.
@@ -974,7 +974,7 @@ impl HostHeap {
     /// buffer and offset (`Mirror::native_buffer`), for
     /// `victory_metal_proto::native::Env::heaps` (`HEAP_INDEX`). `None`
     /// without a mirror (`VICTORY_METAL_MIRROR` off, or a sampler heap).
-    #[allow(dead_code)] // for the native list encoder (#35, #42)
+    #[allow(dead_code)] // for the native list encoder
     pub(crate) fn native_heap(&self) -> Option<(u32, u64)> {
         self.mirror.as_ref().map(|m| m.native_buffer())
 }
@@ -1262,7 +1262,7 @@ impl HostHeap {
         }
     }
 
-    /// Whether slot `index` is made from a record (VIctory-macOS #279's bit
+    /// Whether slot `index` is made from a record (a bit
     /// per slot; here the records are atomics, read without a lock).
     fn made_is_nonzero(&self, index: u32) -> bool {
         self.made.peek(index).is_some_and(|m| m != 0)
@@ -1285,7 +1285,7 @@ impl HostHeap {
         self.make_stale(stale, start, step);
     }
 
-    /// Like [`HostHeap::sync_slots`], with VIctory-macOS #279's look
+    /// Like [`HostHeap::sync_slots`], with the quick look
     /// ([`HostHeap::stale_slots_bytes`]): records that lie inside `buf`
     /// (`[buf_start, buf_start + buf.len())`) are read from it, and empty
     /// and already-verified slots are passed by without the view lock when
@@ -1544,7 +1544,7 @@ impl HostHeap {
     /// mac: the sync before a submission, of the slots rounds ahead of it
     /// left ([`HostHeap::mirror`]): each made from the record it holds now,
     /// as a sync that had found it rewritten would. A slot whose heap page
-    /// the title has unmapped since holds no record (the sync asks the same
+    /// The title has unmapped since holds no record (the sync asks the same
     /// of every page it looks at), and one left by several rounds is made
     /// once.
     pub(crate) fn sync_left(&self, start: u64, step: u64) {
@@ -2198,10 +2198,21 @@ fn write_address(data: usize, index: usize, view: Option<&View>) {
 }
 
 /// The four dwords [`write_address`] leaves for a slot of `view`; `records`:
-/// a buffer view's dword 2 is its record count (from ScarlettMac 4921b7e6,
-/// for programs that read a descriptor's dwords as data,
+/// a buffer view's dword 2 is its record count (for programs that read a descriptor's dwords as data,
 /// `victory_shader::emit::Options::descriptor_as_data`), else 0 as before.
 pub(super) fn address_words(view: Option<&View>, records: bool) -> [u32; 4] {
+    address_words_as(view, records, crate::mac_switches::structure_views())
+}
+
+/// [`address_words`] with `structures`: a ray-tracing structure's view
+/// gives its structure's address ([`structure_location`]; Mac,
+/// `VICTORY_STRUCTURE_VIEWS=1`), else 0 as before.
+fn address_words_as(view: Option<&View>, records: bool, structures: bool) -> [u32; 4] {
+    if structures
+        && let Some(location) = view.and_then(structure_location)
+    {
+        return [location as u32, (location >> 32) as u32 & 0xFFFF, 0, 0];
+    }
     let address = view.and_then(buffer_range).map_or(0, |(a, _)| a);
     match view.and_then(texture_words) {
         Some(words) => words,
@@ -2218,7 +2229,7 @@ pub(super) fn address_words(view: Option<&View>, records: bool) -> [u32; 4] {
     }
 }
 
-/// From ScarlettMac 4921b7e6: a buffer view's size as the console's
+/// A buffer view's size as the console's
 /// descriptor dword 2 holds it, its record count: its bytes for a raw view,
 /// its elements for a structured or typed one (`None` for anything else).
 /// The value a size query on the view answers with, so a program reading
@@ -2233,6 +2244,25 @@ fn buffer_records(view: &View) -> Option<u32> {
     // elements), a structured or typed one's in those elements.
     let count = if raw_buffer(view) { len } else { len / element };
     u32::try_from(count).ok()
+}
+
+/// A ray-tracing acceleration structure's shader view (dimension 11, made
+/// with no resource): the structure's address, its description's words 4-5
+/// (`RaytracingAccelerationStructure.Location`). Such a view is no buffer
+/// view, so without this a shader that reads its descriptor's address as a
+/// number (the structure's root, `emit` "View addresses") reads 0, and
+/// every ray it traces misses. Used under
+/// `VICTORY_STRUCTURE_VIEWS=1` ([`address_words`], `metal::entry`).
+pub(crate) fn structure_location(view: &View) -> Option<u64> {
+    const STRUCTURE: u32 = 11;
+    let View::Shader(_, Some(desc)) = view else {
+        return None;
+    };
+    if desc[1] != STRUCTURE {
+        return None;
+    }
+    let location = u64::from(desc[4]) | u64::from(desc[5]) << 32;
+    (location != 0).then_some(location)
 }
 
 /// Whether a buffer view is raw: no format of its own, its elements 4 bytes
@@ -3024,7 +3054,7 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
 /// 3D), 2D if it names none: a 2D null view where the shader writes a 3D
 /// texture is a mismatch GPU-based validation reports (the world's wind
-/// field, CS_CopyWindFieldBeforeUpdateWithSmooth, 2026-11-24).
+/// field's copy, 2026-11-24).
 fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     let mut desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: DXGI_FORMAT_R32_UINT,
@@ -3361,7 +3391,7 @@ mod tests {
         let changed = [0x1111_1111, 0x2222_2222, 0x3333_3333];
         // SAFETY: one 12-byte element of our pool page.
         unsafe { std::ptr::copy_nonoverlapping(changed.as_ptr().cast::<u8>(), (p + 12) as *mut u8, 12) };
-        assert!(shadow.update(p, len) > 0, "the title write is copied");
+        assert!(shadow.update(p, len) > 0, "The title write is copied");
         let changed_want = |w| {
             [
                 1000, 2000, 3000, w, 0x1111_1111, 0x2222_2222, 0x3333_3333, w, 1006, 2006, 3006, w,
@@ -3530,7 +3560,7 @@ mod tests {
             while !released.is_finished() {
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "the title's release waited for the view's make"
+                    "The title's release waited for the view's make"
                 );
                 std::thread::yield_now();
             }
@@ -3901,7 +3931,7 @@ mod tests {
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 
-    /// From ScarlettMac 4921b7e6: a buffer view's record count, which the
+    /// A buffer view's record count, which the
     /// view addresses carry in a descriptor's dword 2 for shaders that read
     /// it as data (`VICTORY_DESCRIPTOR_AS_DATA=1`): its elements for a
     /// structured or typed view, its bytes for a raw one; and 0 there, as
@@ -3931,6 +3961,24 @@ mod tests {
         assert_eq!((u64::from(lo) | u64::from(hi) << 32, two, three), (address, 4, 0));
         assert_eq!(address_words(Some(&view), false), [lo, hi, 0, 0], "as before without it");
         assert_eq!(address_words(None, true), [0; 4]);
+    }
+
+    /// A ray-tracing structure's view (no resource) is told by its
+    /// description: dimension 11 and a location.
+    #[test]
+    fn a_structure_views_address_is_its_location() {
+        let location = 0x1_2345_6700u64;
+        let mut desc = [0u32; 10];
+        (desc[1], desc[4], desc[5]) = (11, location as u32, (location >> 32) as u32);
+        let view = View::Shader(0, Some(desc));
+        assert_eq!(structure_location(&view), Some(location));
+        assert_eq!(address_words_as(Some(&view), true, true), [location as u32, 1, 0, 0]);
+        assert_eq!(address_words_as(Some(&view), true, false), [0; 4], "as before without the switch");
+        // Another dimension, or no location: not a structure.
+        desc[1] = 1;
+        assert_eq!(structure_location(&View::Shader(0, Some(desc))), None);
+        assert_eq!(structure_location(&View::Shader(0, Some([0, 11, 0, 0, 0, 0, 0, 0, 0, 0]))), None);
+        assert_eq!(structure_location(&View::Shader(0, None)), None);
     }
 
     /// Dynamic slots stay taken until given back, and runs do not wrap.
@@ -4497,7 +4545,7 @@ mod tests {
         let _ = title_heap.as_mut_ptr();
     }
 
-    /// PR #1246 fair queue: previously retried slots and never-looked-at fresh
+    /// Fair queue: previously retried slots and never-looked-at fresh
     /// slots alternate 1:1 (a retried slot first), so a large retry backlog
     /// cannot starve fresh slots; `fair = false` restores retries-first order.
     #[test]
@@ -4576,7 +4624,7 @@ mod tests {
         assert_eq!(due[1].0, 50);
     }
 
-    /// PR #1007 publication invariant: a slot published with its matching key
+    /// Publication invariant: a slot published with its matching key
     /// becomes live without re-entering the upload queue, and a stale key is
     /// rejected after the title overwrites the slot.
     #[test]

@@ -1,7 +1,7 @@
 //! The console's DirectStorage (`XCRDAPI.dll`): a factory that opens files
 //! and creates request queues and status arrays the title polls. Its
 //! interfaces have grown since 2020 (new interface ids, new slots); the
-//! slots here are the ones Grand Theft Auto VI calls, read from its call
+//! slots here are the ones the title calls, read from its call
 //! sites. Slots nobody has needed yet log their offset.
 //!
 //! Submitted requests of every queue run on one pool of workers, as the
@@ -31,7 +31,7 @@ use super::xasync::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_PEN
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put, text};
 use crate::{HleModule, hle_export};
 
-/// The factory interface Grand Theft Auto VI asks for.
+/// The factory interface the title asks for.
 const FACTORY: Guid = Guid::new(
     0x6295_9d11,
     0xd45f,
@@ -169,7 +169,7 @@ extern "system" fn create_status_array(
 }
 
 /// The queue's description: as in 2020 (source type, capacity, priority,
-/// name), plus the queue's options, which Grand Theft Auto VI sets to 1.
+/// name), plus the queue's options, which the title sets to 1.
 /// The console SDK's header: bit 0 is "auto-submit disabled", so the queue
 /// waits for the title's Submit instead of submitting itself half full
 /// (honoured with [`options_on`]).
@@ -240,7 +240,7 @@ extern "system" fn create_queue(
     )
 }
 
-/// Grand Theft Auto VI asks for 32 MiB and stops if this fails.
+/// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     tracing::info!(size, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
@@ -305,7 +305,7 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
         .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
 }
 
-/// Grand Theft Auto VI polls this (entry 0, a `Sleep(1)` loop) and never
+/// The title polls this (entry 0, a `Sleep(1)` loop) and never
 /// reads the result itself.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
     status_result(this, index) != E_PENDING
@@ -375,8 +375,7 @@ struct Lanes {
     pages: u64,
     since: Option<std::time::Instant>,
     /// mac: commands keep the sequence numbers of their enqueue order while
-    /// held ([`order_on`], `VICTORY_DSTORAGE_ORDER=1`; Native-Victory-macOS
-    /// f28024f6).
+    /// held ([`order_on`], `VICTORY_DSTORAGE_ORDER=1`).
     ordered: bool,
     /// mac: Submits that released held commands after reads queued behind
     /// them were numbered, and the reads and status entries they released
@@ -386,8 +385,7 @@ struct Lanes {
 }
 
 /// mac: whether DirectStorage commands keep the sequence numbers of their
-/// enqueue order while a queue that submitted itself holds them (from
-/// Native-Victory-macOS f28024f6, their issue #550): only with
+/// enqueue order while a queue that submitted itself holds them: only with
 /// `VICTORY_DSTORAGE_ORDER=1`. Without it a held read into physical pages,
 /// and a status entry behind it, are numbered only at the title's Submit:
 /// after plain reads queued later, so held reads start after those, and a
@@ -527,7 +525,23 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         let started = std::time::Instant::now();
-        let result = execute(&job.request, &mut input);
+        // `VICTORY_MIPS_ON_CARD`: a mip handle is no memory to
+        // write; a request that names one fails.
+        let result = if names_handle(&job.request) { Err(E_INVALIDARG) } else { execute(&job.request, &mut input) };
+        // A read into a mip handle's transient buffer: its bytes are in (or
+        // failed), and the buffer it completes is detiled and its upload
+        // queued here, before the status entry after it is written
+        // (`Lanes::finish`): a view the title writes after the status never
+        // names a level whose upload is not queued. Its hold on the buffer's
+        // memory goes with it.
+        if let Some(into) = take_hold(&job.request) {
+            victory_gpu::mips::landed(into, result.is_ok());
+        }
+        // `VICTORY_PAGER_ARENA`: a read into the
+        // allocator's arena has run; a block it named may go back.
+        if victory_gpu::pager::on() && job.request.options & PAGE_DESTINATION == 0 && !job.request.destination.is_null() {
+            victory_gpu::pager::read_finished(job.request.destination as usize, job.request.destination_size as usize);
+        }
         lanes = scheduler.lock();
         lanes.finish(&job, result);
         lanes.count(&job, started);
@@ -565,34 +579,40 @@ impl Lanes {
             let (reading_workers, bcpack_workers) = (reading / secs, self.bcpack.1.as_secs_f64() / secs);
             let (staging_waits, pages) = (std::mem::take(&mut self.refused), std::mem::take(&mut self.pages));
             let bcpack_mb = self.bcpack.0 / 1_000_000;
+            let zlib_workers = INFLATING.swap(0, Ordering::Relaxed) as f64 / 1e9 / secs;
+            let destination_workers = DESTINATION.swap(0, Ordering::Relaxed) as f64 / 1e9 / secs;
+            let table_lock_workers = super::xmem::DEST_NS[0].swap(0, Ordering::Relaxed) as f64 / 1e9 / secs;
+            let gpu_wait_workers = super::xmem::DEST_NS[1].swap(0, Ordering::Relaxed) as f64 / 1e9 / secs;
+            let gpu_waits = super::xmem::DEST_N[1].swap(0, Ordering::Relaxed);
+            let report_workers = super::xmem::DEST_NS[2].swap(0, Ordering::Relaxed) as f64 / 1e9 / secs;
+            macro_rules! line {
+                ($level:ident) => {
+                    tracing::$level!(
+                        requests = *requests,
+                        mb_per_s = format_args!("{mb_per_s:.1}"),
+                        busy_workers = format_args!("{busy_workers:.2}"),
+                        reading_workers = format_args!("{reading_workers:.2}"),
+                        zlib_workers = format_args!("{zlib_workers:.2}"),
+                        destination_workers = format_args!("{destination_workers:.2}"),
+                        table_lock_workers = format_args!("{table_lock_workers:.2}"),
+                        gpu_wait_workers = format_args!("{gpu_wait_workers:.2}"),
+                        gpu_waits,
+                        report_workers = format_args!("{report_workers:.2}"),
+                        staging_waits,
+                        bcpack_mb,
+                        bcpack_workers = format_args!("{bcpack_workers:.2}"),
+                        page_destinations = pages,
+                        waiting,
+                        "dstorage: last {secs:.1} s"
+                    )
+                };
+            }
             // `VICTORY_READ_STATS=1`: this line in release builds too (how
             // busy the workers are while the title streams).
             if super::read_stats::on() {
-                tracing::info!(
-                    requests = *requests,
-                    mb_per_s = format_args!("{mb_per_s:.1}"),
-                    busy_workers = format_args!("{busy_workers:.2}"),
-                    reading_workers = format_args!("{reading_workers:.2}"),
-                    staging_waits,
-                    bcpack_mb,
-                    bcpack_workers = format_args!("{bcpack_workers:.2}"),
-                    page_destinations = pages,
-                    waiting,
-                    "dstorage: last {secs:.1} s"
-                );
+                line!(info);
             } else {
-                tracing::debug!(
-                    requests = *requests,
-                    mb_per_s = format_args!("{mb_per_s:.1}"),
-                    busy_workers = format_args!("{busy_workers:.2}"),
-                    reading_workers = format_args!("{reading_workers:.2}"),
-                    staging_waits,
-                    bcpack_mb,
-                    bcpack_workers = format_args!("{bcpack_workers:.2}"),
-                    page_destinations = pages,
-                    waiting,
-                    "dstorage: last {secs:.1} s"
-                );
+                line!(debug);
             }
             self.done = Default::default();
             self.bcpack = Default::default();
@@ -610,15 +630,41 @@ impl Lanes {
             .filter(|(_, l)| l.class == class)
             .filter_map(|(&id, l)| Some((l.clock, *l.reads.keys().next()?, id)))
             .min()?;
-        let lane = self.lanes.get_mut(&id)?;
-        let (&seq, &request) = lane.reads.first_key_value()?;
+        let (&seq, &request) = self.lanes.get(&id)?.reads.first_key_value()?;
         let staging = staging_bytes(&request);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
-            return None;
+            // `VICTORY_DSTORAGE_UNSTAGED=1`: the most deserving read that needs no staging (raw, or from
+            // memory) goes ahead of the one that waits for room, rather than the worker sleeping. Such a read
+            // never takes room the waiting one needs, so that one still starts as soon as it fits.
+            if !unstaged_on() {
+                return None;
+            }
+            let (id, seq) = self.unstaged()?;
+            return self.begin(id, seq, 0);
         }
-        lane.reads.pop_first();
+        self.begin(id, seq, staging)
+    }
+
+    /// The most deserving read that needs no staging: by class time, lane clock and sequence number, among the
+    /// first [`UNSTAGED_SCAN`] reads of each lane.
+    fn unstaged(&self) -> Option<(u64, u64)> {
+        self.lanes
+            .iter()
+            .filter_map(|(&id, l)| {
+                let (&seq, _) = l.reads.iter().take(UNSTAGED_SCAN).find(|(_, r)| staging_bytes(r) == 0)?;
+                Some(((self.clock[l.class], l.clock, seq), id, seq))
+            })
+            .min()
+            .map(|(_, id, seq)| (id, seq))
+    }
+
+    /// Starts read `seq` of lane `id`, holding `staging` bytes of staging.
+    fn begin(&mut self, id: u64, seq: u64, staging: u64) -> Option<Job> {
+        let lane = self.lanes.get_mut(&id)?;
+        let request = lane.reads.remove(&seq)?;
+        let class = lane.class;
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -654,8 +700,8 @@ impl Lanes {
     /// As [`Lanes::submit`]; `explicit` false when a half-full queue submits
     /// itself, which leaves reads into physical pages for the title's
     /// Submit: their page lists point into the title's page table, which
-    /// Grand Theft Auto VI fills for the batch in its own submit path, right
-    /// before Submit (`sub_1400e88f0`), so until then they name no page or a
+    /// The title fills for the batch in its own submit path, right
+    /// before Submit, so until then they name no page or a
     /// page that now holds something else. A status entry behind a held
     /// read waits with it.
     fn submit_as(&mut self, id: u64, explicit: bool) {
@@ -677,7 +723,7 @@ impl Lanes {
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
-        // mac: with `ordered` (Native-Victory-macOS f28024f6), commands are
+        // mac: with `ordered`, commands are
         // numbered in enqueue order as they leave `unsubmitted`, held ones
         // too; without it, held ones get theirs at the Submit, after reads
         // queued later.
@@ -693,7 +739,9 @@ impl Lanes {
             }
             commands = std::mem::take(&mut lane.held);
         }
-        for command in std::mem::take(&mut lane.unsubmitted) {
+        // Drained, so the queue keeps its Vec's room for
+        // the next batch rather than growing a new one each Submit.
+        for command in lane.unsubmitted.drain(..) {
             let seq = ordered.then(|| {
                 self.next_seq += 1;
                 self.next_seq - 1
@@ -796,6 +844,22 @@ impl Lane {
 
 /// Bytes reserved for a file input and for the intermediate decoded by
 /// zlib before BCPack. Both buffers coexist during the inflation step.
+/// Reads of a lane looked through for one that needs no staging.
+const UNSTAGED_SCAN: usize = 256;
+
+/// `VICTORY_DSTORAGE_UNSTAGED=1`: while a read waits for staging room, reads that need
+/// none start ahead of it ([`Lanes::unstaged`]). Completions are still reported in order. Off unless set.
+fn unstaged_on() -> bool {
+    // A test turns it on for its own thread.
+    #[cfg(test)]
+    return tests::UNSTAGED.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_UNSTAGED").is_some_and(|v| v != "0"))
+    }
+}
+
 fn staging_bytes(request: &Request) -> u64 {
     let options = request.options;
     let buffered = options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
@@ -812,20 +876,50 @@ fn staging_bytes(request: &Request) -> u64 {
     input + intermediate
 }
 
+/// Tells `victory_gpu::mips` that an unrun read into a
+/// mip handle's transient buffer failed, so that its buffer and its open
+/// mip change's count are released (the hold is taken from the table
+/// beside the queue, [`take_hold`]). Must be called without holding the scheduler lock.
+fn drop_unrun(command: Command) {
+    if let Command::Read(request) = &command {
+        drop_unrun_read(request);
+    }
+}
+
+/// [`drop_unrun`] for a read.
+fn drop_unrun_read(request: &Request) {
+    if let Some(into) = take_hold(request) {
+        victory_gpu::mips::landed(into, false);
+    }
+}
+
 /// Ends a queue: what was not started is dropped, and this waits for the
 /// reads already running (they write title memory).
 fn close_lane(id: u64) {
     let Some(scheduler) = scheduler() else {
         return;
     };
+    // The reads dropped unrun, which land failed once the
+    // scheduler lock is given up.
+    let mut dropped = Vec::new();
     let mut lanes = scheduler.lock();
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         return;
     };
     lane.closed = true;
-    lane.unsubmitted.clear();
-    lane.held.clear();
-    lane.reads.clear();
+    for command in lane.unsubmitted.drain(..) {
+        if let Command::Read(r) = command {
+            dropped.push(r);
+        }
+    }
+    // mac: the held ones too (reads into physical pages: none holds a
+    // buffer today).
+    for (_, command) in lane.held.drain(..) {
+        if let Command::Read(r) = command {
+            dropped.push(r);
+        }
+    }
+    dropped.extend(std::mem::take(&mut lane.reads).into_values());
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
@@ -835,6 +929,10 @@ fn close_lane(id: u64) {
     }
     lanes.lanes.remove(&id);
     scheduler.finished.notify_all();
+    drop(lanes);
+    for request in &dropped {
+        drop_unrun_read(request);
+    }
 }
 
 /// A read request as the title builds it, 0x48 bytes.
@@ -855,7 +953,7 @@ struct Request {
     source_size: u32,
     /// Compressed size between two decompression stages; unused here.
     intermediate_size: u32,
-    /// Matched by cancellation; Grand Theft Auto VI leaves it 0.
+    /// Matched by cancellation; the title leaves it 0.
     tag: u64,
     name: *const c_char,
 }
@@ -868,7 +966,7 @@ const BCPACK: u64 = 0xf << 1;
 const PAGE_DESTINATION: u64 = 1 << 21;
 const MEMORY_SOURCE: u64 = 1 << 22;
 // Bits 5-20 select a further transform, bit 23 a source in physical pages;
-// Grand Theft Auto VI's packages need neither, so requests with them fail.
+// The title's packages need neither, so requests with them fail.
 
 const PAGE: usize = 64 * 1024;
 
@@ -901,7 +999,72 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
     };
+    hold(&request);
+    // `VICTORY_PAGER_ARENA`: the allocator in the
+    // pager's place is told of a read into its arena, from here to its end.
+    if victory_gpu::pager::on() && request.options & PAGE_DESTINATION == 0 && !request.destination.is_null() {
+        victory_gpu::pager::read_enqueued(request.destination as usize, request.destination_size as usize);
+    }
     queue(this, Command::Read(request));
+}
+
+/// `VICTORY_MIPS_ON_CARD` (a table beside the queue, so that a request stays the
+/// title's plain 0x48 bytes): the holds of the requests whose address
+/// destination lies in a mip handle's transient buffer
+/// (`victory_gpu::mips::destination`), from their enqueue to their end, by
+/// destination and size. Two requests of one destination and size hold the
+/// same bytes, so either's hold serves either.
+type Holds = HashMap<(usize, u32), Vec<victory_gpu::mips::Destination>>;
+static HOLDS: Mutex<Option<Holds>> = Mutex::new(None);
+/// Holds in [`HOLDS`]: with none a request's end takes no lock.
+static HELD: AtomicU64 = AtomicU64::new(0);
+
+/// Whether `request` has an address destination the mip handles may know.
+fn address_destination(request: &Request) -> bool {
+    // In tests the mip handles are asked without the switch (it is read once
+    // per process): a destination none of them knows is title memory.
+    (cfg!(test) || victory_gpu::mips::on()) && request.options & PAGE_DESTINATION == 0 && !request.destination.is_null()
+}
+
+/// Asks where `request`'s destination lies, at its enqueue: one in a mip
+/// handle's transient buffer holds the buffer's memory from here until the
+/// request has run ([`take_hold`])
+/// or is dropped unrun ([`drop_unrun`]).
+fn hold(request: &Request) {
+    if !address_destination(request) {
+        return;
+    }
+    let at = request.destination as usize;
+    let into = victory_gpu::mips::destination(at, request.destination_size as usize);
+    if matches!(into, victory_gpu::mips::Destination::Buffer(_)) {
+        let mut holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        holds.get_or_insert_with(HashMap::new).entry((at, request.destination_size)).or_default().push(into);
+        HELD.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// The hold `request` took at its enqueue, if any.
+fn take_hold(request: &Request) -> Option<victory_gpu::mips::Destination> {
+    if HELD.load(Ordering::Acquire) == 0 || !address_destination(request) {
+        return None;
+    }
+    let key = (request.destination as usize, request.destination_size);
+    let mut holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = holds.as_mut()?;
+    let list = map.get_mut(&key)?;
+    let into = list.pop();
+    if list.is_empty() {
+        map.remove(&key);
+    }
+    if into.is_some() {
+        HELD.fetch_sub(1, Ordering::Release);
+    }
+    into
+}
+
+/// Whether `request`'s address destination is a mip handle itself.
+fn names_handle(request: &Request) -> bool {
+    address_destination(request) && victory_gpu::mips::is_handle(request.destination as u64)
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -924,12 +1087,15 @@ fn queue(this: QueueRef, command: Command) {
     // SAFETY: a queue we created and the title still holds.
     let id = unsafe { &*this }.state.id;
     let Some(scheduler) = scheduler() else {
+        drop_unrun(command);
         return;
     };
     let mut lanes = scheduler.lock();
     loop {
         let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
-            return; // closed: dropped (a status releases its array)
+            drop(lanes);
+            drop_unrun(command);
+            return; // closed: dropped (a status releases its array; mip reads land failed)
         };
         // One slot stays free, as the console's count of empty slots says.
         if lane.entries() + 1 < lane.capacity.max(2) {
@@ -960,6 +1126,8 @@ fn queue(this: QueueRef, command: Command) {
             .unwrap_or_else(|e| e.into_inner());
     }
     let Some(lane) = lanes.lanes.get_mut(&id) else {
+        drop(lanes);
+        drop_unrun(command);
         return;
     };
     lane.unsubmitted.push(command);
@@ -1005,7 +1173,7 @@ extern "system" fn submit(this: QueueRef) {
 
 /// Ends the queue whatever its reference count: what was not started never
 /// completes, and this returns once the reads already running have
-/// finished. Grand Theft Auto VI calls this, not `Release`.
+/// finished. The title calls this, not `Release`.
 extern "system" fn close(this: QueueRef) {
     // SAFETY: as above.
     close_lane(unsafe { &*this }.state.id);
@@ -1078,11 +1246,13 @@ fn execute(request: &Request, input: &mut Vec<u8>) -> Result<(), HRESULT> {
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
-    miniz_oxide::inflate::decompress_slice_iter_to_slice(out, std::iter::once(source), true, false)
-        .map_err(|status| {
-            tracing::debug!(?status, "dstorage: zlib stream");
-            INVALID_DATA
-        })
+    let started = std::time::Instant::now();
+    let result = miniz_oxide::inflate::decompress_slice_iter_to_slice(out, std::iter::once(source), true, false).map_err(|status| {
+        tracing::debug!(?status, "dstorage: zlib stream");
+        INVALID_DATA
+    });
+    INFLATING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    result
 }
 
 /// The BCPack format's constant tables, parsed once for the process. If
@@ -1103,10 +1273,13 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
     }
 }
 
-/// The tables VIctory ships with.
+/// The tables VIctory ships with, or the file `VICTORY_BCPACK_TABLES` names.
 #[cfg(not(test))]
 fn load_bcpack_tables() -> Result<Tables, String> {
-    Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
+    match Tables::from_user_file()? {
+        Some(tables) => Ok(tables),
+        None => Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}")),
+    }
 }
 
 /// Tests decode streams made against tables of their own, from this folder.
@@ -1154,6 +1327,10 @@ fn read_source<'a>(request: &Request, input: &'a mut Vec<u8>) -> Result<Cow<'a, 
 
 /// Nanoseconds workers spent reading files, for the debug summary.
 static READING: AtomicU64 = AtomicU64::new(0);
+/// Nanoseconds workers spent inflating zlib streams, and in `into_destination` outside `fill` (opening the destination,
+/// the page list, mapping and reporting the pages), for the debug summary.
+static INFLATING: AtomicU64 = AtomicU64::new(0);
+static DESTINATION: AtomicU64 = AtomicU64::new(0);
 
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
@@ -1190,6 +1367,23 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 /// physical pages are too when they are consecutive pages of one
 /// allocation, and otherwise go through a buffer.
 fn into_destination(
+    request: &Request,
+    len: usize,
+    fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
+) -> Result<(), HRESULT> {
+    let started = std::time::Instant::now();
+    let filling = std::cell::Cell::new(std::time::Duration::ZERO);
+    let result = into_destination_inner(request, len, |out| {
+        let t = std::time::Instant::now();
+        let r = fill(out);
+        filling.set(filling.get() + t.elapsed());
+        r
+    });
+    DESTINATION.fetch_add(started.elapsed().saturating_sub(filling.get()).as_nanos() as u64, Ordering::Relaxed);
+    result
+}
+
+fn into_destination_inner(
     request: &Request,
     len: usize,
     fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
@@ -1282,8 +1476,8 @@ const LATE_LIST_TRIES: u32 = 8;
 /// Page lists filled after their request started (written late).
 static LATE_LISTS: AtomicU32 = AtomicU32::new(0);
 
-/// Slots by the 2020 order, which the argument shapes at Grand Theft Auto
-/// VI's call sites match (0x18, 0x20, 0x30 and 0x40 are called).
+/// Slots by the 2020 order, which the argument shapes at the
+/// title's call sites match (0x18, 0x20, 0x30 and 0x40 are called).
 static QUEUE_VTABLE: Methods<12> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<Queue> as *const (),
@@ -1653,6 +1847,36 @@ mod tests {
         lane.unsubmitted.push(Command::Read(r));
     }
 
+    /// A Submit leaves the queue's command Vec empty
+    /// with its room and place kept, and numbers the reads in order across
+    /// batches and queues.
+    #[test]
+    fn submit_keeps_command_capacity_across_batches() {
+        let mut l = lanes(STAGING);
+        l.ordered = true;
+        l.lanes.insert(1, Lane::new(0, 64));
+        l.lanes.insert(2, Lane::new(0, 64));
+        let (mut capacity, mut address) = (None, None);
+        for id in [1, 2, 1] {
+            for _ in 0..4 {
+                read(&mut l, id, 0, 16);
+            }
+            if id == 1 {
+                let lane = &l.lanes[&1];
+                assert_eq!(lane.unsubmitted.capacity(), *capacity.get_or_insert(lane.unsubmitted.capacity()));
+                assert_eq!(lane.unsubmitted.as_ptr(), *address.get_or_insert(lane.unsubmitted.as_ptr()));
+            }
+            l.submit(id);
+            assert!(l.lanes[&id].unsubmitted.is_empty());
+        }
+        assert_eq!(l.lanes[&1].unsubmitted.capacity(), capacity.unwrap());
+        assert_eq!(l.lanes[&1].unsubmitted.as_ptr(), address.unwrap());
+        assert_eq!(l.next_seq, 12);
+        let mut seqs: Vec<u64> = l.lanes.values().flat_map(|lane| lane.reads.keys().copied()).collect();
+        seqs.sort_unstable();
+        assert_eq!(seqs, (0..12).collect::<Vec<_>>());
+    }
+
     #[test]
     fn priorities_share_by_bytes_about_tenfold() {
         let mut l = lanes(STAGING);
@@ -1697,6 +1921,54 @@ mod tests {
         assert!(l.start().is_none());
         l.finish(&second, Ok(()));
         assert!(l.start().is_some());
+    }
+
+    thread_local! {
+        /// `VICTORY_DSTORAGE_UNSTAGED` for the tests of the calling thread.
+        pub(super) static UNSTAGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// `VICTORY_DSTORAGE_UNSTAGED`.
+    #[test]
+    fn reads_without_staging_go_ahead_of_one_waiting_for_it() {
+        UNSTAGED.with(|u| u.set(true));
+        let mut l = lanes(100);
+        l.lanes.insert(0, Lane::new(0, 64));
+        l.lanes.insert(1, Lane::new(0, 64));
+        let array = status_array(1).cast::<Instance<StatusArray>>();
+        add_ref_instance(array);
+        // SAFETY: an array we created.
+        unsafe { (*array).state.entries[0].store(E_PENDING, Ordering::Release) };
+        read(&mut l, 0, ZLIB, 60);
+        read(&mut l, 0, ZLIB, 60); // blocks on staging
+        read(&mut l, 0, MEMORY_SOURCE | ZLIB, 60); // memory source: 0 staging
+        l.lanes
+            .get_mut(&0)
+            .unwrap()
+            .unsubmitted
+            .push(Command::Status(Status { array, index: 0 }));
+        read(&mut l, 1, 0, 16); // raw read on another lane: 0 staging
+        l.submit(0);
+        l.submit(1);
+        let first = l.start().unwrap();
+        assert_eq!((first.lane, first.staging), (0, 60));
+        // Lane 1 has lower lane clock (0 < 60), so its raw read goes next,
+        // then lane 0's memory-source read, while lane 0's second compressed
+        // read still waits for staging.
+        let lane1_raw = l.start().unwrap();
+        let lane0_mem = l.start().unwrap();
+        assert_eq!((lane1_raw.lane, lane1_raw.staging), (1, 0));
+        assert_eq!((lane0_mem.lane, lane0_mem.staging), (0, 0));
+        assert!(l.start().is_none());
+        // Finishing the bypassed read must not release the status entry ahead
+        // of the waiting compressed read.
+        l.finish(&lane0_mem, Ok(()));
+        assert_eq!(result(array.cast(), 0), E_PENDING);
+        l.finish(&first, Ok(()));
+        let second = l.start().unwrap();
+        assert_eq!((second.lane, second.staging), (0, 60));
+        l.finish(&second, Ok(()));
+        assert_eq!(result(array.cast(), 0), S_OK);
     }
 
     #[test]
@@ -1988,8 +2260,7 @@ mod tests {
         assert!(l.lanes[&0].statuses.is_empty());
     }
 
-    /// The sequence of Native-Victory-macOS f28024f6's test (their issue
-    /// #550): two auto-submits hold a page read and two status entries
+    /// Two auto-submits hold a page read and two status entries
     /// while plain reads queued later run, one of them failing.
     /// Reads by (sequence number, size) in start order, the two status
     /// results, and [`Lanes::overtaken`].
@@ -2037,8 +2308,7 @@ mod tests {
         (started, results(), l.overtaken)
     }
 
-    /// mac: with `VICTORY_DSTORAGE_ORDER=1` (Native-Victory-macOS
-    /// f28024f6), the held page read starts ahead of plain read C, queued
+    /// mac: with `VICTORY_DSTORAGE_ORDER=1`, the held page read starts ahead of plain read C, queued
     /// after it, and each status entry reports its own segment: status 0
     /// `S_OK`, status 1 plain read B's failure.
     #[test]
@@ -2186,5 +2456,97 @@ mod tests {
         }
         assert_eq!(xmem::XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(xmem::XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    // Three tests: a mip read dropped unrun lands
+    // failed, so its transient buffer and its change's count are released.
+
+    fn mip_handle_with_buffer(len: u64) -> (u64, *mut u8) {
+        use victory_gpu::mips;
+        let handle = mips::hand_out(&mips::Range {
+            kind: mips::Kind::Whole,
+            texinfo: 0x1000,
+            class: 0,
+            desc: [0; 14],
+            first: 0,
+            size: len,
+            cpu_read: true,
+            shifted: false,
+            content: None,
+        });
+        let ptr = mips::read_into(handle, 0, len);
+        mips::issued(handle);
+        assert!(mips::reads_pending(handle));
+        assert!(matches!(mips::destination(ptr as usize, len as usize), mips::Destination::Buffer(_)));
+        (handle, ptr)
+    }
+
+    fn assert_mip_read_dropped(handle: u64, ptr: *mut u8, how: &str) {
+        use victory_gpu::mips;
+        assert!(!mips::reads_pending(handle), "{how}: the mip read must land failed");
+        assert!(
+            matches!(mips::destination(ptr as usize, 64), mips::Destination::Title),
+            "{how}: the transient mip buffer must be removed"
+        );
+        assert!(
+            take_hold(&request(MEMORY_SOURCE, ptr.cast(), 64, std::ptr::null(), 0, 64)).is_none(),
+            "{how}: the read's hold must be taken"
+        );
+        mips::release(handle);
+    }
+
+    #[test]
+    fn close_lane_releases_unsubmitted_mip_destinations() {
+        let q: QueueRef = new_queue(1).cast();
+        let (handle, ptr) = mip_handle_with_buffer(64);
+        enqueue_request(q, &request(MEMORY_SOURCE, ptr.cast(), 64, std::ptr::null(), 0, 64));
+        close(q);
+        assert_mip_read_dropped(handle, ptr, "closing a queue with an unsubmitted mip read");
+        release(q.cast_mut());
+    }
+
+    #[test]
+    fn close_lane_releases_submitted_unstarted_mip_destinations() {
+        let q: QueueRef = new_queue(0).cast();
+        let (handle, ptr) = mip_handle_with_buffer(64);
+        let scheduler = scheduler().unwrap();
+
+        // One byte of staging is taken while a read that needs all of the
+        // staging buffer is submitted (here a deflated one: a plain read
+        // needs none), so no worker starts it before `close(q)` drains
+        // `lane.reads`; other tests' reads that need no staging still run
+        // once it is gone.
+        let source_size = {
+            let mut lanes = scheduler.lock();
+            lanes.staged += 1;
+            u32::try_from(lanes.staging.max(1)).unwrap_or(u32::MAX)
+        };
+        enqueue_request(q, &request(ZLIB, ptr.cast(), 64, std::ptr::null(), 0, source_size as usize));
+        {
+            let mut lanes = scheduler.lock();
+            // SAFETY: the test holds `q` until `release(q)`.
+            let id = unsafe { (*q).state.id };
+            lanes.submit(id);
+            assert_eq!(lanes.lanes[&id].reads.len(), 1);
+        }
+
+        close(q);
+        {
+            let mut lanes = scheduler.lock();
+            lanes.staged -= 1;
+            scheduler.work.notify_all();
+        }
+        assert_mip_read_dropped(handle, ptr, "closing a queue with a submitted, unstarted mip read");
+        release(q.cast_mut());
+    }
+
+    #[test]
+    fn enqueue_on_closed_queue_releases_mip_destination() {
+        let q: QueueRef = new_queue(1).cast();
+        close(q);
+        let (handle, ptr) = mip_handle_with_buffer(64);
+        enqueue_request(q, &request(MEMORY_SOURCE, ptr.cast(), 64, std::ptr::null(), 0, 64));
+        assert_mip_read_dropped(handle, ptr, "enqueueing onto a closed queue");
+        release(q.cast_mut());
     }
 }

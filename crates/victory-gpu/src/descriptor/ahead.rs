@@ -12,9 +12,7 @@
 //! 8 ms with `=1`, a larger number is the pause in ms; a round guards the
 //! heap pages it took again, so each costs the title's threads a write
 //! fault per page they go on writing). The sync before the next submission
-//! finds what is left. The idea is avatarmanz's
-//! (`VICTORY_HEAP_SYNC_ASIDE`, 53c5256), and the rule for slots left for
-//! later is the one of this repository's `prep12/preparing` (d2333358).
+//! finds what is left (`VICTORY_HEAP_SYNC_ASIDE`).
 //!
 //! Why a slot may be made while a submission runs. The title writes a
 //! record into its heap for work it has not submitted yet: on the console

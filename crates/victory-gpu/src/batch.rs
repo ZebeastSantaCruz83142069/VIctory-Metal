@@ -1,5 +1,5 @@
 //! The clamps of many indirect executions in one dispatch
-//! (`crate::indirect`, "batches"; from 64bitMango 131721b7): the table the
+//! (`crate::indirect`, "batches"): the table the
 //! batch's program reads, and which clamps one table can hold. Plain std,
 //! so its tests run everywhere; with them, a model of the clamp's program
 //! and of the batch's, which the host GPU's results are compared with

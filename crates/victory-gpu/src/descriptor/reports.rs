@@ -1,8 +1,7 @@
 //! mac: the title's own descriptor stores report the slots they write
-//! (`VICTORY_HEAP_REPORTS`, off by default; avatarmanz 9997d255 and
-//! 4cb90bee, "renderer port 2", fitted to this line).
+//! (`VICTORY_HEAP_REPORTS`, off by default).
 //!
-//! What the title does (Grand Theft Auto VI 1.0.2.1; `victory-loader`'s
+//! What the title does (the measured title; `victory-loader`'s
 //! `descriptor_sites` has the code): its placed shader-visible view heap is
 //! the memory of its frame allocator, and the descriptor tables of draws
 //! and dispatches are filled there one 32-byte record at a time by six
@@ -576,7 +575,7 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
         let (lo, hi) = ((to as u64).max(start), (to as u64).saturating_add(n as u64).min(start + len));
         if lo < hi {
             COUNTS[COPIES].fetch_add(1, Relaxed);
-            // Every slot the copy wrote a byte of (the fork marks only
+            // Every slot the copy wrote a byte of (not only
             // those whose first word it wrote: a copy that starts inside a
             // record's first word and writes the rest of it would go
             // untold; one slot more at each end costs a look).

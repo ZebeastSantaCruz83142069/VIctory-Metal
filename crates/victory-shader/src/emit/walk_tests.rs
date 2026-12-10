@@ -278,7 +278,7 @@ fn a_count_where_only_some_lanes_ran_is_handed_over() {
     ] {
         // Without the walk: refused, except under a group's branch alone,
         // where every lane of the group runs together and the Mac port's
-        // hand-over answers since it was merged (its #376; refused before).
+        // hand-over answers (refused before).
         match halves(&words, false, exchange()) {
             Err(off) => {
                 assert_ne!(what, "group branch", "{off}");
@@ -337,7 +337,7 @@ fn with_a_retry() -> Vec<u32> {
 }
 
 /// The exchanges' program-only analyses are kept across a lowering's
-/// retries (`exchange::Kept`, halfwave50 PR #13): a program that hands a
+/// retries (`exchange::Kept`): a program that hands a
 /// count over and starts over translates to the same DXIL as with fresh
 /// ones for each retry, with the walk and with whole waves.
 #[test]

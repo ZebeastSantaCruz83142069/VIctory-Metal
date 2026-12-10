@@ -1,6 +1,6 @@
 //! An exact order for LDS that a compute group of one console wave shares,
 //! on a host that runs the group as several narrower waves ([`Mac::lds_order`],
-//! `emit::Options::lds_order`; `notes/cross-half-programs.md`, "Shared LDS").
+//! `emit::Options::lds_order`).
 //!
 //! The console runs such a group in lockstep, so its compiler leaves out
 //! every barrier: an LDS access sees exactly the accesses of the

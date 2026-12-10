@@ -1,12 +1,12 @@
 //! The exact order of LDS that a group of one console wave shares
-//! (`lower::lds_order`, `Options::lds_order`; `notes/cross-half-programs.md`,
+//! (`lower::lds_order`, `Options::lds_order`,
 //! "Shared LDS"). The translation tests and the CPU model of the two halves
 //! run on any host. The GPU test (Windows) runs the programs in halves with
 //! the setting on every hardware adapter and compares with the console's
 //! values.
 //!
-//! The programs have the shape of the title's tile classifier
-//! (2cc4c197ee29e291): lane 0 clears a dword, lanes that find something set
+//! The programs have the shape of a tile classifier: lane 0 clears a dword,
+//! lanes that find something set
 //! it, sometimes in a loop the others leave when they see it set, and then
 //! every lane reads it.
 
@@ -38,6 +38,7 @@ const ORDER: Mac = Mac {
     f16_lean: false,
     quad_swap: false,
     bvh_miss: false,
+    bvh_branch: 0,
     lds_rounds: false,
     descriptor_as_data: false,
     whole_wave: false,
@@ -49,6 +50,7 @@ const ORDER: Mac = Mac {
     halves_order: false,
     fast_math: false,
     fast_first: false,
+    exec_half_ballot: false,
     fast_flush: false,
     no_read_marks: false,
     no_write_marks: false,
@@ -634,7 +636,7 @@ fn console(quads: &[Quad; 64], stale: [u32; 2]) -> Vec<Out> {
 }
 
 /// The dependency the title's tile classifier has
-/// (`notes/cross-half-programs.md`): the clear must come before every set,
+///: the clear must come before every set,
 /// and every set before the reads all lanes make. Over every order of the
 /// two halves' steps: with nothing between the halves some order gives a
 /// wrong tile wherever the tile has something or the group before left the

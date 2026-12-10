@@ -4,7 +4,7 @@
 //! types.
 //!
 //! Host pipelines are made on a pipeline's first draw, not at creation:
-//! Grand Theft Auto VI creates some 60,000 pipelines in its first 20
+//! The title creates some 60,000 pipelines in its first 20
 //! seconds and draws with a few dozen (decision 0007, step 3). Shader
 //! containers are shared by content hash and translated once, on first
 //! use (decision 0003).
@@ -129,6 +129,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 // while `VICTORY_SHADER_NAMES` is off).
                 #[cfg(windows)]
                 crate::shader_names::note_program(stage, &full.to_hex()[..16], bytes);
+                // mac: every program by name (`VICTORY_PROGRAM_NAMES=1`, a
+                // diagnostic: which hash in the GPU times is which pass).
+                #[cfg(windows)]
+                crate::ray_skip::log_name(stage, &full.to_hex()[..16], bytes);
                 Arc::new(Shader::with_hash(stage, bytes, full))
             })
             .clone()
@@ -161,7 +165,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 /// Folder for shader containers kept on disk until translated
 /// (`VICTORY_SPILL_SHADERS=1`): the title passes tens of thousands of
 /// distinct containers and draws with a few hundred, and holding them all
-/// was ~700 MB of an 8 GB Mac's memory (#135).
+/// was ~700 MB of an 8 GB Mac's memory.
 #[cfg(windows)]
 static SPILL_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 
@@ -253,7 +257,7 @@ pub(crate) struct Translated {
     pub(crate) used: Vec<victory_shader::UsedResource>,
     /// Whether its console code reads or writes a buffer with a format
     /// (`buffer_*_format_*`, `tbuffer_*`): the native copy would need the
-    /// typed view's texture, which the mirror does not give (#35).
+    /// typed view's texture, which the mirror does not give.
     pub(crate) format: bool,
 }
 
@@ -329,16 +333,20 @@ impl Shader {
                             );
                         }
                     }
-                    Err(e) => tracing::warn!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        error = %e,
-                        cached,
-                        ms,
-                        user_ms,
-                        kernel_ms,
-                        "shader does not translate; its pipelines' draws are dropped"
-                    ),
+                    Err(e) => {
+                        tracing::warn!(
+                            stage = self.stage,
+                            hash = %self.hash,
+                            error = %e,
+                            cached,
+                            ms,
+                            user_ms,
+                            kernel_ms,
+                            "shader does not translate; its pipelines' draws are dropped"
+                        );
+                        // mac (`VICTORY_SHADER_REPLACE`): said if a replacement was to take its place.
+                        crate::shader_replace::untranslated(&self.hash, self.stage);
+                    }
                 }
                 done.ok()
             })
@@ -349,8 +357,7 @@ impl Shader {
 /// Mac (`VICTORY_CODE_TABLE_LOADS`): a program that loads from its own
 /// constant table through a buffer descriptor is named once, when it is
 /// translated (not when its translation comes from the cache): without the
-/// switch such a load is a missing value (LakshanSivakumar/Native-Victory-macOS
-/// 578eb743, a display LUT of one value).
+/// switch such a load is a missing value (a display LUT of one value).
 #[cfg(windows)]
 fn note_code_table_loads(
     hash: &impl std::fmt::Display,
@@ -368,7 +375,7 @@ fn note_code_table_loads(
     }
 }
 
-/// Mac (trustno1 #2421, `victory_shader::emit::halves_order_sites`): a
+/// Mac (`victory_shader::emit::halves_order_sites`): a
 /// wave64 compute program of more than 32 threads that loads a UAV after a
 /// UAV store with no group barrier between is named once, when it is
 /// translated (not when its translation comes from the cache): the
@@ -445,8 +452,42 @@ fn with_resources(
         None => None,
     };
     let format = program.as_ref().is_some_and(|p| reads_formats(&p.code));
+    // mac (`VICTORY_SHADER_REPLACE`): a named program's replacement has its host-computed
+    // user-data words after the console layout's own.
+    if crate::shader_replace::on()
+        && let Some(p) = &program
+    {
+        crate::shader_replace::note_layout(
+            &blake3::hash(container).to_hex()[..16],
+            crate::shader_replace::layout_words(&p.layout),
+        );
+    }
     let used = program.map(|p| p.used).unwrap_or_default();
     Ok(Translated { host, used, format })
+}
+
+/// mac (`VICTORY_SHADER_REPLACE`): the shader `s` with its
+/// replacement's code and interface in place of its translation's, when the switch names its
+/// program and the replacements' folder has a usable file for it. One per program: the
+/// replacement is checked and logged once.
+#[cfg(windows)]
+pub(crate) fn replaced(s: &Arc<Shader>) -> Option<Arc<Shader>> {
+    static REPLACED: Mutex<Option<HashMap<([u8; 32], bool), Option<Arc<Shader>>>>> = Mutex::new(None);
+    if !crate::shader_replace::names(&s.hash) {
+        return None;
+    }
+    let translated = s.translated()?;
+    // The BVH builder's own forms of a program are other translations of it.
+    let key = (s.full_hash, s.options.is_some());
+    let mut replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
+    replaced
+        .get_or_insert_with(HashMap::new)
+        .entry(key)
+        .or_insert_with(|| {
+            let (host, _) = crate::shader_replace::apply(&s.hash, s.stage, &translated.host)?;
+            Some(s.with_translation(Translated { host, used: translated.used.clone(), format: translated.format }))
+        })
+        .clone()
 }
 
 /// Whether console code has a buffer access with a format; code that
@@ -463,7 +504,7 @@ pub(crate) fn reads_formats(code: &[u8]) -> bool {
 fn link_mesh_outputs() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     // On by default under Wine (D3DMetal): an over-limit mesh pipeline there
-    // is made, draws nothing and its submission never completes (#172).
+    // is made, draws nothing and its submission never completes.
     // mac: and whenever the rows of a linked pair are merged
     // (`merge_mesh_rows`), which is a way of linking.
     *ON.get_or_init(|| {
@@ -524,7 +565,7 @@ pub(crate) fn link_mesh_over() -> u32 {
 /// Whether a mesh pipeline whose outputs are still over Metal's 32 KiB after
 /// linking is refused rather than made. On by default under Wine: on
 /// D3DMetal (3.0 and 4.0 beta 3) such a pipeline hangs the queue for good,
-/// and the title's watchdog then ends the run (#172). Its draws are
+/// and the title's watchdog then ends the run. Its draws are
 /// dropped instead. `VICTORY_MESH_OVER_LIMIT=1` makes it anyway.
 #[cfg(windows)]
 pub(crate) fn refuse_over_limit_mesh() -> bool {
@@ -1146,8 +1187,7 @@ pub(crate) fn held_back(this: This) -> bool {
 
 /// Whether a dispatch with the title pipeline is left out: it is one of
 /// the ray passes `VICTORY_RAY_SKIP` leaves out (`crate::ray_skip`: by
-/// default the activation and the shadow rays upstream, none here unless
-/// set), and the
+/// default none here unless set), and the
 /// acceleration-structure builder does not run this frame
 /// ([`builder::runs`]), so there is nothing to trace against. Counted
 /// there when it is.
@@ -1165,9 +1205,12 @@ pub(crate) fn ray_pass_left_out(this: This, b: bool) -> bool {
     }
     let kind = kind & crate::ray_skip::parts_at(b);
     if kind == 0 || builder::runs() {
+        // mac: counted for `VICTORY_PROGRAM_NAMES=1` (nothing while it is off).
+        crate::ray_skip::count(pipeline(this).ray_pass, false);
         return false;
     }
     crate::ray_skip::left_out(kind);
+    crate::ray_skip::count(kind, true);
     true
 }
 
@@ -1223,6 +1266,12 @@ pub fn note_title_dll(file: &str, base: usize, size: usize) {
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {
     make::waiting()
+}
+
+/// Host pipelines made so far this run (the FPS counter's shader rows).
+#[cfg(windows)]
+pub(crate) fn made_so_far() -> u64 {
+    make::made_so_far()
 }
 
 /// mac: [`making`] for victory-hle (`VICTORY_KEYS=menu:`): the frame line's
@@ -1306,6 +1355,16 @@ fn skipped_shader<'a>(shaders: &'a [Arc<Shader>], hashes: &[String]) -> Option<&
         .iter()
         .find(|shader| hashes.contains(&shader.hash))
         .map(|shader| shader.hash.as_str())
+}
+
+/// Whether one of `this`'s shaders has a logged hash starting with one of `prefixes` (`VICTORY_DRAIN_BEFORE`).
+#[cfg(windows)]
+pub(crate) fn has_shader(this: This, prefixes: &[String]) -> bool {
+    !this.is_null()
+        && pipeline(this)
+            .shaders
+            .iter()
+            .any(|shader| prefixes.iter().any(|p| shader.hash.starts_with(p.as_str())))
 }
 
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -1402,8 +1461,12 @@ fn hand_out(
             None,
         ),
     };
+    // mac (`VICTORY_METAL_RT=only`): the builder's pipelines are never dispatched (its
+    // functions are not called), so none is made ahead of a use that never comes.
     #[cfg(windows)]
-    make::early(&host);
+    if !(builder && crate::mac_switches::metal_rt_only()) {
+        make::early(&host);
+    }
     // mac (`VICTORY_SHADER_AB`): the twin, from each shader's side-B twin
     // (not for the builder's own forms), made beside it from the start.
     #[cfg(windows)]
@@ -1678,6 +1741,13 @@ pub(crate) mod metal;
 mod library;
 #[cfg(windows)]
 mod make;
+
+/// Uses skipped since the last call because their pipeline was still being made when the frame's wait budget
+/// ran out (`VICTORY_LIVE_BUDGET`; for the Metal frame summary).
+#[cfg(windows)]
+pub(crate) fn take_pending_skips() -> u64 {
+    make::take_pending_skips()
+}
 #[cfg(windows)]
 pub(crate) mod no_depth_write;
 #[cfg(any(windows, test))]
@@ -1986,7 +2056,7 @@ mod tests {
         assert_eq!(s.size, 3);
     }
 
-    /// The stream layout Grand Theft Auto VI builds (title+0x86f090): root
+    /// The stream layout the title builds: root
     /// signature, five shader slots (the first a mesh shader), blend, sample
     /// mask, rasterizer, depth-stencil 1, sample description, input layout,
     /// topology, render target and depth formats: 0x2b0 bytes.

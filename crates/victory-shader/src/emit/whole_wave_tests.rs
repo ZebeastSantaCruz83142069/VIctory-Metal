@@ -1,6 +1,6 @@
 //! Whole-wave code and first-lane reads under a narrowed EXEC in programs
 //! run as two 32-lane halves (`Options::halves_whole_wave`, `walk`,
-//! "Whole-wave code"; `lower::exchange`; `notes/far-ray.md`). The
+//! "Whole-wave code"; `lower::exchange`). The
 //! translation tests run on any host; the GPU tests (Windows) run the
 //! programs on every hardware adapter and compare with the console's values.
 //!
@@ -274,7 +274,7 @@ fn fast_first() -> Mac {
     }
 }
 
-/// With `Options::halves_fast_first` (after notmytempo's `FAST_EXCHANGE`)
+/// With `Options::halves_fast_first`
 /// the first lane is handed over at one barrier: the program translates the
 /// same way otherwise (half-local reads or not), with one exchange and at
 /// least one group barrier less, and a host of 64-lane waves is untouched.

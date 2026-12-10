@@ -7,16 +7,15 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 /// Whether `VICTORY_AMBIENT`'s value turns the stand-in on: it is set, and
-/// is not empty, `0` or `off`. Off by default on this line. (In Belobug's
-/// fork the variable is the light's level and the stand-in is on unless it
-/// says `off`; the level is `VICTORY_AMBIENT_LEVEL` here.)
+/// is not empty, `0` or `off`. Off by default on this line. (The level is
+/// `VICTORY_AMBIENT_LEVEL`.)
 pub(crate) fn is_on(value: Option<&str>) -> bool {
     value
         .map(str::trim)
         .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("off"))
 }
 
-/// 0.6 looked balanced in the fork's run a2.
+/// 0.6 looked balanced in a run.
 pub(crate) const LEVEL: f32 = 0.6;
 
 /// `VICTORY_AMBIENT_LEVEL=<level>`: the light's level
@@ -93,7 +92,7 @@ fn overlay(to: &mut [f32], value: Option<&str>) {
 /// scene's depth (reversed, D32 with stencil): root parameter and place in
 /// its table, in dwords. Fixed for this title's shader build; all six
 /// programs of that name in the title's shader database have both places
-/// (`notes/ambient.md`).
+///.
 pub(crate) const PROGRAM: &[u8] = b"CS_ScreenProbes_TemporalResolve";
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
 pub(crate) const DEPTH: (u8, u32) = (0, 464);
@@ -153,7 +152,7 @@ fn holds(container: &[u8], name: &[u8]) -> bool {
     false
 }
 
-/// The pass. From the fork's shader, with what Wine's HLSL compiler
+/// The pass, with what Wine's HLSL compiler
 /// (vkd3d-shader 1.18 in CrossOver 26.3; `docs/macos.md`) needs changed:
 /// - no `[RootSignature]`: Wine ignores it and writes no root signature
 ///   into the bytecode, so `crate::ambient` builds it in code
@@ -250,7 +249,7 @@ void main(uint3 at : SV_DispatchThreadID) {
     float3 around = from_around();
     // What the resolve left is not kept: without rays its inputs are never
     // written and it holds whatever their memory did (bright magenta on
-    // translucent surfaces, blocks of colours indoors: the fork's run v6,
+    // translucent surfaces, blocks of colours indoors: a run of
     // 2026-11-25).
     if (held > 0.0) {
         // Reflections: no brighter than a part of the light around.

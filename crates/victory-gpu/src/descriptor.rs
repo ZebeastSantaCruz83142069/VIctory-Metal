@@ -50,7 +50,7 @@ pub(crate) struct HeapDesc {
     nodes: u32,
 }
 
-/// Newer titles (Grand Theft Auto VI) pass the description followed by
+/// Newer titles (the title) pass the description followed by
 /// memory of their own for the descriptors: an address and its size in
 /// bytes, or a null address to have the heap allocate (inferred from the
 /// title's call sites; older titles pass the plain description).
@@ -101,7 +101,7 @@ impl Heap {
     }
 
     /// The host heap, made on first use from what the title wrote so far.
-    /// Made late because a host view heap the size of Grand Theft Auto VI's
+    /// Made late because a host view heap the size of the title's
     /// costs over 100 MB of commit, which its boot needs for its page pool.
     #[cfg(windows)]
     pub(crate) fn host(&self) -> Option<&host::HostHeap> {
@@ -324,7 +324,7 @@ fn mirror(handle: u64) {
 }
 
 /// Mirrors what the title wrote into its shader-visible heaps without a
-/// call: Grand Theft Auto VI copies descriptors (our records) into its heap
+/// call: the title copies descriptors (our records) into its heap
 /// as bytes, so only a change of its memory shows them. Each slot of a page
 /// written since the last sync is made again if its record changed (in the
 /// world 1,300-14,400 slots a frame, against a few hundred views made by
@@ -349,8 +349,8 @@ pub(crate) fn sync_heaps_ahead(ran: &dyn Fn() -> bool) {
     sync(Some(ran));
 }
 
-/// `VICTORY_HEAP_FAST_SKIP=1`: heap syncs look at a written page the way
-/// VIctory-macOS #279 does ([`host::HostHeap::sync_slots_bytes`]). Off
+/// `VICTORY_HEAP_FAST_SKIP=1`: heap syncs look at a written page once
+/// ([`host::HostHeap::sync_slots_bytes`]). Off
 /// unless asked for: this line's syncs have changed since (rounds ahead,
 /// told slots, slot locks), nothing here has run it in the game, and a
 /// tester of the Mac port reported loading screens that froze with it.
@@ -608,7 +608,7 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                 );
                 let (first, last) = (first as u32, last.min(u64::from(heap.desc.count)) as u32);
                 if told == reports::Told::No {
-                    // VIctory-macOS #279's look, on this line a switch
+                    // The fast look, on this line a switch
                     // (`fast_skip`): the page read once, empty and verified
                     // slots passed by without the view lock.
                     if fast_skip() {
@@ -1073,7 +1073,7 @@ impl RtvRecord {
 
     /// The description words as a host type, the format as the host has it.
     /// Without one, a typeless host copy gets a 2D view (`dimension`) in
-    /// the title's format, which the host needs spelled out.
+    /// The title's format, which the host needs spelled out.
     #[cfg(windows)]
     fn host_desc<T>(&self, dimension: u32) -> Option<T> {
         assert!(size_of::<T>() <= size_of::<[u32; 6]>());
@@ -1251,7 +1251,7 @@ pub(crate) fn log_views(frames: f64) {
                 _ => {}
             }
         }
-        // An estimate (the fork's): an entry of the table, and one of the
+        // An estimate: an entry of the table, and one of the
         // index with its share of a tree node.
         let each = size_of::<(View, u32)>();
         let bytes = views.list.capacity() * each + views.index.len() * each * 3 / 2;
@@ -1296,7 +1296,10 @@ fn record(handle: u64, view: View) {
 /// view (and with `all` a view of placed memory) is named whole in its
 /// record where it fits: no table entry and no table lock (`inline`).
 fn record_as(handle: u64, view: View, inline: crate::mac_switches::ViewInline) {
-    if inline != crate::mac_switches::ViewInline::Off
+    // (A view of a mip handle is named whole whatever the switch says:
+    // `inline::MIP`.)
+    let mip = matches!(&view, View::Placed(_, _, desc) if crate::mips::is_handle(u64::from(desc[11]) << 32));
+    if (inline != crate::mac_switches::ViewInline::Off || mip)
         && let Some([i, generation]) = inline::words(&view, inline == crate::mac_switches::ViewInline::All)
     {
         // SAFETY: the handle is a descriptor slot, at least 16 bytes.
@@ -1373,7 +1376,7 @@ pub(crate) fn forget(resource: usize) {
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
-    let mut removed = false;
+    let mut freed = Vec::new();
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
@@ -1388,11 +1391,15 @@ pub(crate) fn forget(resource: usize) {
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
-        removed = true;
+        freed.push(i);
     }
-    if removed {
+    if !freed.is_empty() {
         VIEWS_FORGOT.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
+    drop(views);
+    // Their kept Metal entries go (`VICTORY_METAL_VIEW_CACHE`).
+    #[cfg(windows)]
+    metal::forget_cached_views(&freed);
 }
 
 /// A current view whose resources cannot be freed while it is used: it holds
@@ -1630,8 +1637,21 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        // `VICTORY_MIPS_ON_CARD`: the method called with a mip
+        // handle, by a view writer the front end does not replace (counted).
+        if crate::mips::is_handle(u64::from(desc[10]) | u64::from(desc[11]) << 32) {
+            return crate::mips::view_of(&resource, &desc, handle, true);
+        }
         record(handle, View::Placed(false, resource, desc));
     }
+}
+
+/// `VICTORY_MIPS_ON_CARD`: the record of a view of a mip handle
+/// (`crate::mips::view_of`) at the title slot `slot`: the placed view with
+/// the handle where its address was. Its heap slot's entry is the handle's
+/// texture's (`metal::entry`), written again when that changes.
+pub(crate) fn write_mip_view(slot: u64, resource: &[u32; 14], desc: &[u32; 16]) {
+    record(slot, View::Placed(false, *resource, *desc));
 }
 
 pub(crate) extern "system" fn create_placed_uav(
@@ -1793,8 +1813,7 @@ pub(crate) extern "system" fn create_heap(
         #[cfg(windows)]
         metal: std::sync::OnceLock::new(),
         #[cfg(windows)]
-        // From notmytempo victory-buffer-tracking.patch (`buffer_only`,
-        // `VICTORY_TRACK_BUFFER_ONLY`; ours `VICTORY_NMT_PAGES=heaps`): no
+        // `VICTORY_NMT_PAGES=heaps`: no
         // tracker, so no guard and no write fault on the heap's pages, and
         // `sync_heaps` passes the heap by: the descriptors the title copies
         // in as bytes are not mirrored. A picture risk (see `crate::nmt_pages`).
@@ -2137,7 +2156,7 @@ pub(crate) mod tests {
         crate::object::release_boxed::<crate::object::Object>(this)
     }
 
-    /// mac: `VICTORY_VIEW_INLINE` (the leak of the fork's run 65): constant
+    /// mac: `VICTORY_VIEW_INLINE` (the leak of a run): constant
     /// buffer views at ever new addresses, and with `all` views of placed
     /// memory, add no table entries, read back as written and are current;
     /// equal views have equal records (the host knows a slot's view by
@@ -2149,8 +2168,11 @@ pub(crate) mod tests {
         let at = |k: u64| slots.as_ptr() as u64 + k * 32;
         // SAFETY: the slots above, 32 bytes each.
         let words = |handle: u64| unsafe { (handle as *const [u32; 3]).read_unaligned() };
-        let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee2_0000 + k as u32);
+        // (The padding words are 0: a view named whole comes back with them 0, `inline::shape_of`.)
+        let mut resource: [u32; 14] = std::array::from_fn(|k| 0x5ee2_0000 + k as u32);
+        (resource[1], resource[13]) = (0, 0);
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a72_0000 + k as u32);
+        desc[3] = 0;
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_2000_0000..0x6_3000_0000).contains(address),
             View::Placed(_, r, _) => *r == resource,
@@ -2358,7 +2380,7 @@ pub(crate) mod tests {
         assert_eq!(heap(existing.0).pending.lock().unwrap().as_slice(), [0]);
     }
 
-    /// Grand Theft Auto VI places its shader-visible heap in its own memory
+    /// The title places its shader-visible heap in its own memory
     /// and checks that the heap starts there.
     #[test]
     fn placed_heaps_start_at_the_title_memory() {

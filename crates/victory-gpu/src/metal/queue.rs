@@ -13,7 +13,7 @@
 //! serial submitted.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -228,12 +228,42 @@ static PENDING_PRESENTS: Mutex<u64> = Mutex::new(0);
 static PRESENT_CV: Condvar = Condvar::new();
 static COMPLETION: Mutex<CompletionState> =
     Mutex::new(CompletionState { owed: VecDeque::new(), last: 0, paying: false });
-/// Wakes the completion thread when something is owed.
+/// Wakes the completion thread when something is owed, or work stays held.
 static OWING: Condvar = Condvar::new();
 static STREAM_ERRORS: AtomicU64 = AtomicU64::new(0);
 
+/// While work stays held, the completion thread tests it again this often: a
+/// title's CPU store may let it go with no call of ours (titles wait for the GPU
+/// by reading a fence's memory), as the D3D12 path's 2 ms timer does.
+const HELD_POLL: Duration = Duration::from_millis(1);
+const IDLE_POLL: Duration = Duration::from_millis(50);
+static HOLDING: AtomicBool = AtomicBool::new(false);
+/// Pieces of held work the completion thread's 1 ms test has run.
+static POLL_RUNS: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_METAL_HELD_POLL=1`: while work is held behind a wait, the completion thread
+/// tests it every millisecond instead of every 50, and a fence's CPU Signal and a read of its completed value run
+/// held work that is ready (`crate::queue::pump_held`). Off unless set.
+pub(crate) fn held_poll() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_HELD_POLL"))
+}
+
+/// Pieces run by the 1 ms test since the last call (`VICTORY_METAL_HELD_POLL`).
+pub(crate) fn take_poll_runs() -> u64 {
+    POLL_RUNS.swap(0, Ordering::Relaxed)
+}
+
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn try_state() -> Option<std::sync::MutexGuard<'static, State>> {
+    match STATE.try_lock() {
+        Ok(s) => Some(s),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
 }
 
 /// At a present of frame `frame` (called on `victory metal submit` or after
@@ -451,10 +481,11 @@ fn pay(owed: Owed) {
     finish_pending(&owed.pending_ids);
 }
 
-/// Runs what may run, queueing ready batches to the async Metal submit worker.
-fn pump(s: &mut State) {
+/// Runs what may run, queueing ready batches to the async Metal submit worker:
+/// the pieces it ran.
+fn pump(s: &mut State) -> u32 {
     if super::metal().is_none() {
-        return;
+        return 0;
     }
     let State { held, .. } = s;
     let fence = |f: usize| pending_fence_value(f);
@@ -469,6 +500,8 @@ fn pump(s: &mut State) {
         // `BUILDING.write()` before sampling `pending_token()`) is guaranteed to
         // capture a token >= this batch's `seq`.
         let _building = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+        // `VICTORY_METAL_PUMP_WRAP_CACHE`; dropped before `_building`.
+        let _wrap_cache = super::memory::pump_wrap_cache().then(super::memory::WrapCacheGuard::enter);
         for (segment, need_barrier) in items {
             o.writes.extend_from_slice(&segment.after);
             let has_commands = !segment.stream.is_empty();
@@ -594,7 +627,7 @@ fn pump(s: &mut State) {
     // Bottom-of-pipe writes come only from finished serials: test again
     // after paying them.
     let mut finished = |_: &[crate::hold::ValueWait], _: &[&Arc<Segment>]| false;
-    held.pump(&mut World {
+    let pumped = held.pump(&mut World {
         read: &read,
         fence: &fence,
         run: &mut run,
@@ -609,6 +642,11 @@ fn pump(s: &mut State) {
             run: &mut run_joined,
         }),
     });
+    let holding = !held.is_empty();
+    if holding != HOLDING.swap(holding, Ordering::Relaxed) && holding && held_poll() {
+        OWING.notify_one();
+    }
+    pumped.pieces
 }
 
 /// Adds `o` to what `serial` owes (after what it owes already).
@@ -711,11 +749,26 @@ fn report_by_kind() {
     );
 }
 
+/// Whether the phases' times are kept
+/// (`VICTORY_METAL_STATS`; the write watch's takes time their steps with it).
+pub(crate) fn stats_timing_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_METAL_STATS").is_some_and(|v| v != "0"))
+}
+
 /// CPU time in [`upload_viewed`] (ns).
 static UPLOAD_NS: AtomicU64 = AtomicU64::new(0);
 /// The last scheduled full refresh. Hold the lock until uploads have
 /// entered the submit FIFO so another title queue cannot overtake them.
 static REFRESHED: Mutex<Option<u64>> = Mutex::new(None);
+
+/// The same, never reset: for a long frame's line (`VICTORY_METAL_HITCH_MS`).
+static UPLOAD_ALL_NS: AtomicU64 = AtomicU64::new(0);
+
+/// [`UPLOAD_ALL_NS`].
+pub(crate) fn upload_all_ns() -> u64 {
+    UPLOAD_ALL_NS.load(Ordering::Relaxed)
+}
 
 /// The CPU time spent bringing viewed textures up to date since the last call.
 pub(crate) fn take_upload_ns() -> u64 {
@@ -739,7 +792,10 @@ fn upload_viewed() {
     let frame = crate::frame::current();
     let full = *refreshed != Some(frame);
     let midframe = !full && super::texture::midframe_due();
-    if !full && !midframe && !super::texture::has_untried() && !super::texture::has_noticed() && !crate::descriptor::metal::has_held() {
+    if !full && !midframe && !super::texture::has_untried() && !super::texture::has_noticed() && !crate::descriptor::metal::has_held()
+        && !crate::descriptor::metal::has_late()
+        && !crate::mips::has_ops()
+    {
         return;
     }
     if super::metal().is_none() {
@@ -747,16 +803,24 @@ fn upload_viewed() {
     }
     let started = std::time::Instant::now();
     let mut uploads = super::Stream::default();
-    let staging = if full {
+    let mut staging = if full {
         super::texture::refresh_viewed(frame, &mut uploads)
     } else if midframe {
         super::texture::refresh_midframe(frame, &mut uploads)
     } else {
         super::texture::refresh_untried(frame, &mut uploads)
     };
+    // `VICTORY_MIPS_ON_CARD`: the mip handles' uploads, card copies and exchanges, in the order queued; the
+    // slots an exchange writes again take their entries late, below.
+    if crate::mips::on() {
+        staging.extend(super::mipcard::drain(&mut uploads));
+    }
+    // `VICTORY_METAL_LATE_ENTRIES`: after the uploads, the entries of slots that waited for them.
+    staging.extend(crate::descriptor::metal::take_late(&mut uploads));
     // VICTORY_METAL_VIEW_HOLD: the entries held for these uploads, copied in after them.
     let held = crate::descriptor::metal::take_held(&mut uploads);
     UPLOAD_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    UPLOAD_ALL_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     if !uploads.is_empty() {
         enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging });
     }
@@ -795,11 +859,34 @@ pub(crate) fn wait(queue: This, fence: This, value: u64) {
     pump(&mut s);
 }
 
-/// Runs what may run now (PresentX, a fence read).
+/// Runs what may run now (PresentX, a fence's CPU Signal).
 pub(crate) fn run_ready() {
     complete();
     let mut s = state();
     pump(&mut s);
+}
+
+/// [`run_ready`]'s pump unless another thread is at it (a title polling a fence).
+pub(crate) fn run_ready_if_free() {
+    if let Some(mut s) = try_state() {
+        pump(&mut s);
+    }
+}
+
+/// Tests: `segment` held on `queue` behind its waits, then a pump.
+#[cfg(test)]
+pub(crate) fn hold(queue: usize, segment: Arc<Segment>) {
+    workers();
+    let mut s = state();
+    let waits = segment.waits.clone();
+    s.held.push(queue, Item::Segment(segment, waits));
+    pump(&mut s);
+}
+
+/// Tests: whether `queue` holds work.
+#[cfg(test)]
+pub(crate) fn holds(queue: usize) -> bool {
+    state().held.holds_work(queue)
 }
 
 /// Starts, once, the dedicated Metal submit worker and completion worker.
@@ -816,6 +903,11 @@ fn workers() {
                         q = crate::cv::wait_watched(&SUBMIT_CV, q);
                     }
                     let first = q.pop_front().unwrap();
+                    // `VICTORY_METAL_LATE_ENTRIES`: `execute` enqueues its batch right after
+                    // its uploads: wait for it rather than commit the uploads alone.
+                    if matches!(first, SubmitJob::Uploads { .. }) && q.is_empty() && crate::descriptor::metal::late_entries() {
+                        q = SUBMIT_CV.wait_timeout(q, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner()).0;
+                    }
                     // Coalesce an Uploads job with an immediately-following non-empty Batch,
                     // and coalesce back-to-back queued non-empty Batches up to 56k words so
                     // steady-state CB count stays low while an idle queue still commits immediately.
@@ -995,13 +1087,26 @@ fn workers() {
                 let next = {
                     let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                     while c.paying || c.owed.is_empty() {
-                        c = OWING.wait_timeout(c, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
-                        if !c.paying && c.owed.is_empty() {
+                        if !held_poll() {
+                            c = OWING.wait_timeout(c, IDLE_POLL).unwrap_or_else(|e| e.into_inner()).0;
+                            if !c.paying && c.owed.is_empty() {
+                                drop(c);
+                                let mut s = state();
+                                if !s.held.is_empty() {
+                                    // Held work whose waits a title store may meet.
+                                    pump(&mut s);
+                                }
+                                c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
+                            }
+                            continue;
+                        }
+                        let poll = if HOLDING.load(Ordering::Relaxed) { HELD_POLL } else { IDLE_POLL };
+                        c = OWING.wait_timeout(c, poll).unwrap_or_else(|e| e.into_inner()).0;
+                        if !c.paying && c.owed.is_empty() && HOLDING.load(Ordering::Relaxed) {
                             drop(c);
-                            let mut s = state();
-                            if !s.held.is_empty() {
-                                // Held work whose waits a title store may meet.
-                                pump(&mut s);
+                            // Held work whose waits a title store may meet.
+                            if let Some(mut s) = try_state() {
+                                POLL_RUNS.fetch_add(u64::from(pump(&mut s)), Ordering::Relaxed);
                             }
                             c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                         }

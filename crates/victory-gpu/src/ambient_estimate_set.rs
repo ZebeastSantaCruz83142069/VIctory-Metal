@@ -28,7 +28,7 @@ pub(crate) fn share(value: Option<&str>) -> Option<f32> {
 /// default here): nothing of it, the estimate replaces the image, as the
 /// constant stand-in does.
 ///
-/// The fork has 4, fixed: there the resolve leaves the sky's light
+/// Elsewhere 4 can be fixed, where the resolve leaves the sky's light
 /// outdoors. On this line it leaves next to nothing where the sun does not
 /// reach (the cell without a stand-in is dark, `notes/PLAN.md`, 26 November
 /// 17:25) and bright specks on foliage (the boat dump's frame 1766).
@@ -39,8 +39,8 @@ pub(crate) fn left(value: Option<&str>) -> f32 {
         .unwrap_or(0.0)
 }
 
-/// How a texel's light is put together from the points' and the slow mean
-/// (numbers fixed in the fork): the part of it that is the slow mean of the
+/// How a texel's light is put together from the points' and the slow mean:
+/// the part of it that is the slow mean of the
 /// whole picture; how strongly the points' directions turn it by the
 /// texel's normal; and the least and the most it may be, as multiples of
 /// the points' mean there.
@@ -51,9 +51,8 @@ pub(crate) const MIX: [f32; 4] = [0.2, 1.2, 0.2, 2.5];
 /// default; the mean part is held to 0..1, the others to 0 and above, the
 /// most to no less than the least).
 ///
-/// For the first looks on this line. Outdoors the fork has the sky's light
-/// from the title's own resolve under the estimate; here the estimate is
-/// alone, and it sees the sky behind whatever faces the camera (the sky's
+/// For the first looks on this line. Outdoors the estimate is
+/// alone, with no sky's light from the title's own resolve under it, and it sees the sky behind whatever faces the camera (the sky's
 /// cells lie far away along the view), so such a surface gets the least
 /// multiple of what is around it plus the mean part. A larger mean part or
 /// a smaller turn gives it more of the sky.
@@ -111,7 +110,7 @@ pub(crate) const FLOOR: f32 = 0.3;
 /// the constant stand-in's light (`crate::ambient`: by default the light
 /// that follows the sky dome, `gain * mean^power + least`). The share cuts
 /// the sky's part; the formula's least level, the night's, is kept whole.
-/// 0: no floor, the estimate alone, as in the fork. 1: never darker than
+/// 0: no floor, the estimate alone. 1: never darker than
 /// the constant stand-in.
 ///
 /// Where little light is on screen the estimate has nothing to spread: a
@@ -119,9 +118,8 @@ pub(crate) const FLOOR: f32 = 0.3;
 /// patch) settles at black, since each frame's light is the walls' colour
 /// times the last frame's, and a night street stays black where the
 /// constant shows the asphalt (the opening, run 21:38:20 of 26 November:
-/// 0.0002 to 0.03 written where the constant's least is 0.05). The fork has
-/// the title's own resolve under the estimate there; on this line that
-/// leaves nothing. The floor is the light from what is not on screen.
+/// 0.0002 to 0.03 written where the constant's least is 0.05). The title's
+/// own resolve under the estimate there leaves nothing on this line. The floor is the light from what is not on screen.
 pub(crate) fn floor(value: Option<&str>) -> f32 {
     value
         .and_then(|v| v.trim().parse().ok())
@@ -176,7 +174,7 @@ pub(crate) fn floor_of(
 /// title's own screen traces, by the start of its name, and where it writes
 /// it (R11G11B10_FLOAT, half the picture's size): root parameter and place
 /// in its table, in dwords. One program of that name in the title's shader
-/// database (`e6d8226a6870f577`), with that place.
+/// database, with that place.
 pub(crate) const RADIANCE_PROGRAM: &[u8] = b"CS_CacheScreenSpaceRadiance";
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 
@@ -184,8 +182,7 @@ pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// last that writes that volume before it is summed up along the view), by
 /// the start of its name, and where the volume is (R11G11B10_FLOAT, three
 /// dimensions; the program reads and writes it through one view). One
-/// program of that name in the title's shader database
-/// (`b7de1a805fbbac3c`), with that place.
+/// program of that name in the title's shader database, with that place.
 pub(crate) const AIR_PROGRAM: &[u8] = b"CS_AccumulateLocalLightInscatteringVolume";
 pub(crate) const AIR: (u8, u32) = (1, 32);
 
@@ -264,9 +261,8 @@ pub(crate) struct Settle {
     pub(crate) fresh: f32,
 }
 
-/// What `VICTORY_AMBIENT_SETTLE` is when unset: by the clock, as in the
-/// fork from 9576c45f on (rooms stopped being too bright or too dark for
-/// seconds after walking in). At this line's frame rates the slow mean
+/// What `VICTORY_AMBIENT_SETTLE` is when unset: by the clock (rooms
+/// stopped being too bright or too dark for seconds after walking in). At this line's frame rates the slow mean
 /// then goes most of the way in one frame.
 const SETTLE_UNSET: &str = "250,3";
 
@@ -303,8 +299,7 @@ pub(crate) fn follow(settle: Option<Settle>, frame_ms: f32) -> f32 {
     }
 }
 
-/// The passes. From the fork's shader (`victory-gpu/src/ambient.rs` at
-/// avatarmanz 9576c45f), with what Wine's HLSL compiler (vkd3d-shader 1.18
+/// The passes, with what Wine's HLSL compiler (vkd3d-shader 1.18
 /// in CrossOver 26.3; `docs/macos.md`) and D3DMetal need changed:
 /// - no `[RootSignature]`: Wine ignores it, so `crate::ambient_estimate`
 ///   builds it in code (`crate::compute::pipeline`): the constants in `b0`,
@@ -508,7 +503,7 @@ void main(uint3 at : SV_DispatchThreadID) {
         float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
         float3 n = normalize(cross(dy, dx) + float3(0.0, 0.0, -1e-9));
         if (dot(n, c) > 0.0) n = -n;
-        // How open it is (as in beloooo's cd9f78ce).
+        // How open it is.
         float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
         float noise = frac(52.9829189 * frac(dot((float2)p, float2(0.06711056, 0.00583715))));
         if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
@@ -1286,7 +1281,7 @@ mod tests {
     }
 
     #[test]
-    fn the_mix_keeps_the_forks_numbers_unless_set() {
+    fn the_mix_keeps_its_default_numbers_unless_set() {
         assert_eq!(mix(None), [0.2, 1.2, 0.2, 2.5]);
         assert_eq!(mix(Some("")), MIX);
         assert_eq!(mix(Some("0.5")), [0.5, 1.2, 0.2, 2.5]);

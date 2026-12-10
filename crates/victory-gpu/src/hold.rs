@@ -2,7 +2,7 @@
 //!
 //! The console's lists wait on memory values (`Wait32BitValueX`,
 //! `Wait64BitValueX`) that lists on other queues write at their end
-//! (`Write32/64BitValueBottomOfPipeX`): Grand Theft Auto VI's four compute
+//! (`Write32/64BitValueBottomOfPipeX`): the title's four compute
 //! queues start each list with a wait for the frame's value of a word that
 //! a graphics list writes, and some lists wait again after their first
 //! commands. Our submissions run to completion when the title makes them,
@@ -156,8 +156,7 @@ pub(crate) struct World<'a, S> {
     /// wait memory does not meet is met by what work in the air will leave
     /// there: the segment then goes to the GPU behind that work.
     pub(crate) met_ahead: &'a dyn Fn(&ValueWait) -> bool,
-    /// mac: pieces joined across queues (`VICTORY_COALESCE_PIECES=1`, from
-    /// VIctory-macOS #419), else `None`: each queue's piece runs alone.
+    /// mac: pieces joined across queues (`VICTORY_COALESCE_PIECES=1`), else `None`: each queue's piece runs alone.
     pub(crate) joining: Option<Joining<'a, S>>,
 }
 
@@ -531,7 +530,7 @@ mod tests {
         held.push(2, Item::Segment("d", vec![ge(0x200, 1)]));
         held.push(2, Item::Segment("e", vec![]));
         pump(&mut held, &fake);
-        // Asked twice, after the piece before it ran (#434: a segment's
+        // Asked twice, after the piece before it ran (a segment's
         // waits are tested only once the earlier segments of its queue ran).
         assert_eq!(fake.borrow().next, [vec!["b", "c"], vec!["b", "c"]]);
         assert_eq!(fake.borrow().log, ["q2: a"]);

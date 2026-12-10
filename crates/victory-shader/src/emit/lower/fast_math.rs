@@ -1,7 +1,6 @@
 //! Exact shortcuts in the float lowering ([`Mac::fast_math`],
-//! `emit::Options::fast_math`, `VICTORY_FAST_MATH=1`). After notmytempo's
-//! `FAST_MATH` (ryriiiigh, `fork/victory-shader-speed.patch`: `max_min` and
-//! `legacy_mul`), adapted to this line's float mode.
+//! `emit::Options::fast_math`, `VICTORY_FAST_MATH=1`): `max_min` and
+//! `legacy_mul`, for this line's float mode.
 //!
 //! The console runs with IEEE mode off and reads 32-bit denormals as zeros.
 //! The host does neither, so [`Lower::max_min`] flushes both operands and
@@ -35,8 +34,8 @@
 //! minimum, maximum and product are used as before, on the same operands
 //! wherever the result could differ.
 //!
-//! notmytempo's form compares with a float compare and so treats a
-//! denormal constant as no zero; here a constant's exponent bits decide, as
+//! A float compare would treat a denormal constant as no zero; here a
+//! constant's exponent bits decide, as
 //! the lowering's own tests do.
 //!
 //! # Values known flushed

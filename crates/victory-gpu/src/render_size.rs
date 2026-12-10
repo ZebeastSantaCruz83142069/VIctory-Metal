@@ -2,7 +2,7 @@
 //! so its tests run everywhere.
 //!
 //! Whether the title's dynamic resolution changes the size it draws the 3D
-//! scene at (`notes/render-size.md`). On Series X it makes its targets for
+//! scene at. On Series X it makes its targets for
 //! the largest render size (the upscaler's +0x94, `max(2/3, scale)`,
 //! `victory-loader` `resolution.rs`) and draws at 2560x1440 for a 3840x2160
 //! output; a dynamic resolution would draw a smaller viewport into the same

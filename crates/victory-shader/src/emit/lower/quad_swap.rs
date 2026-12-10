@@ -1,5 +1,5 @@
-//! Mac (`Mac::quad_swap`, `emit::Options::quad_swap`, `VICTORY_QUAD_SWAP=1`;
-//! from notmytempo's `quad_pick`, credit ryriiiigh): quad permutations as
+//! Mac (`Mac::quad_swap`, `emit::Options::quad_swap`, `VICTORY_QUAD_SWAP=1`):
+//! quad permutations as
 //! one quad operation.
 //!
 //! In pixel and mesh programs a quad permutation (DPP `quad_perm`, and

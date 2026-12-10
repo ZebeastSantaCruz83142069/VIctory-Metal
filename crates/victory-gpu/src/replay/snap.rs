@@ -1151,7 +1151,7 @@ impl Capture {
             self.present_at >> 20,
         ));
         notes.push(format!(
-            "the title stood still {:.1} s in the frame's first submission, {:.1} s in all: {}",
+            "The title stood still {:.1} s in the frame's first submission, {:.1} s in all: {}",
             self.first.as_secs_f64(),
             self.took.values().sum::<std::time::Duration>().as_secs_f64(),
             self.took

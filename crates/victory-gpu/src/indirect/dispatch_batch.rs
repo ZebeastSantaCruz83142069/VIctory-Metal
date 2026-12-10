@@ -1,9 +1,7 @@
 //! mac: the clamps of a run of indirect dispatches as one dispatch of ours
 //! in the title's own host list (`VICTORY_DISPATCH_BATCH=1`, off by
-//! default). From ryriiiigh's notmytempo (`indirect/dispatch_batch.rs`,
-//! itself adapted from avatarmanz/VIctory-7900XTX 037596241 and 8d6b1a6c7);
-//! Credit: ryriiiigh (notmytempo). Here it runs this line's batch program
-//! (`super::BATCH_SOURCE`, 64bitMango's design), whose results the tests of
+//! default). It runs this line's batch program
+//! (`super::BATCH_SOURCE`), whose results the tests of
 //! `crate::batch` and `crate::indirect` compare with the clamp alone.
 //!
 //! Without it every indirect dispatch has a clamp of ours just before it:

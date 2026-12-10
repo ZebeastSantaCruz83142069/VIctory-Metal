@@ -1,7 +1,6 @@
 //! One frame's host D3D12 work recorded and run again without the title, to
 //! find out what it costs the GPU and to try changes on it in seconds
-//! (docs/replay.md). After the Windows fork's tool of the same name
-//! (avatarmanz/VIctory-7900XTX, `crates/victory-gpu/src/replay`).
+//! (docs/replay.md).
 //!
 //! [`record`] hooks the host's D3D12 objects (`hook`) and keeps what a frame
 //! needs; `snap` writes one frame down; [`play`] runs it. `wire` is what a

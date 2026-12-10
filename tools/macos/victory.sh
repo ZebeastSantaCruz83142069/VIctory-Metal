@@ -6,8 +6,8 @@
 # WINE defaults to the Wine that tools/macos/build-crossover-wine.sh builds:
 # this checkout's own (target/wine-cx), else the one behind the space-free
 # link in ~/Library/Caches/victory-macos. Every checkout's setup points that
-# link at its own target/ (a fleet task's too), so it names whichever ran
-# setup last; only the build needs it.
+# link at its own target/, so it names whichever ran setup last; only the
+# build needs it.
 # VICTORY_DIAGNOSTICS=1 builds with the diagnostics feature (debug logs,
 # black-frame reports, frame capture and the other debugging switches).
 set -e
@@ -44,6 +44,15 @@ if [ -z "${VICTORY_HELPER_DXC:-}" ] && [ -f "$DXC_LIB" ]; then
         export DXC_LIB VICTORY_HELPER_DXC="$helper"
     fi
 fi
+# CrossOver can run a Windows program as a named link to wine-preloader.
+# MetalFX temporal upscaling checks that the running process has a valid code signature.
+# Check all launchers on every start, including after a source build of Wine.
+wine_loader="$(dirname "$WINE")/../lib/wine/x86_64-unix/wine"
+for loader in "$WINE" "$wine_loader" "$wine_loader-preloader"; do
+    [ -f "$loader" ] || continue
+    codesign --verify "$loader" 2> /dev/null || codesign -f -s - "$loader" > /dev/null 2>&1 ||
+        echo "victory.sh: could not sign $loader; MetalFX temporal upscaling will fall back to spatial" >&2
+done
 if [ "${VICTORY_DIAGNOSTICS:-0}" = 1 ]; then
     cargo build --quiet --release -p victory --features diagnostics --target "$TARGET"
 else
@@ -53,8 +62,8 @@ fi
 metadata=$(cargo metadata --format-version 1 --no-deps)
 target_dir=$(printf '%s\n' "$metadata" | /usr/bin/plutil -extract target_directory raw -o - -)
 # VICTORY_SET=<name> reads the switches in tools/macos/sets/<name>.txt (one
-# NAME=value a line, # comments), as a named set testers can compare runs by
-# (#555). A variable already set in the environment wins over the set.
+# NAME=value a line, # comments), as a named set testers can compare runs by.
+# A variable already set in the environment wins over the set.
 if [ -n "${VICTORY_SET:-}" ]; then
     case "$VICTORY_SET" in
         *[!A-Za-z0-9_-]*) echo "VICTORY_SET names a file in tools/macos/sets: $VICTORY_SET" >&2; exit 1 ;;
@@ -89,6 +98,16 @@ export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b${W
 # VICTORY_METAL=1: the native Metal bridge (docs/metal/). Builds the Mac-side
 # dylib and injects it into Wine's process; victory.exe connects to it through
 # the file VICTORY_METAL_BOX names.
+# A macOS path is turned into the Wine one (Z: is the Mac's /): the title profile
+# (VICTORY_TITLE_PROFILE), and any argument that names an existing file or folder.
+case "${VICTORY_TITLE_PROFILE:-}" in /*) VICTORY_TITLE_PROFILE="Z:$(printf '%s' "$VICTORY_TITLE_PROFILE" | tr '/' '\\')"; export VICTORY_TITLE_PROFILE ;; esac
+for arg in "$@"; do
+    case "$arg" in
+        /*) [ -e "$arg" ] && arg="Z:$(printf '%s' "$arg" | tr '/' '\\')" ;;
+    esac
+    set -- "$@" "$arg"
+    shift
+done
 set --  "$WINE" "$target_dir/$TARGET/release/victory.exe" "$@"
 if [ "${VICTORY_METAL:-0}" = 1 ]; then
     cargo build --quiet --release -p victory-metal-host --target x86_64-apple-darwin

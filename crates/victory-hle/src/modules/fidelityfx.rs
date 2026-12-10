@@ -146,11 +146,24 @@ macro_rules! once {
     }};
 }
 
+// Apple's MetalFX in place of the title's FidelityFX upscaler
+// on the native Metal backend (`VICTORY_FIDELITYFX_METALFX`).
+mod spatial;
+
+/// For the settings menu (`crate::settings`): how the MetalFX stand-in stands.
+pub(crate) fn metalfx_status() -> String {
+    spatial::status()
+}
+
 /// Serves the title's FidelityFX calls with the PC upscaler in `dir`
 /// (`VICTORY_FIDELITYFX_DIR`) if it offers one for the host GPU; else the
 /// title's own DLLs run. Call once, before the import registry is first
 /// used: it holds this module only when serving.
 pub fn use_host_dir(dir: Option<&Path>) {
+    if spatial::selected() {
+        tracing::info!("FidelityFX: Apple's MetalFX upscales in its place (VICTORY_FIDELITYFX_METALFX)");
+        return;
+    }
     let Some(dir) = dir else {
         tracing::info!(
             "no FidelityFX folder (VICTORY_FIDELITYFX_DIR): a title's own FidelityFX DLLs run"
@@ -171,7 +184,7 @@ pub fn use_host_dir(dir: Option<&Path>) {
 
 /// Whether the host's FidelityFX serves the title's.
 pub(crate) fn serving() -> bool {
-    HOST.get().is_some()
+    HOST.get().is_some() || spatial::selected()
 }
 
 fn load(dir: &Path) -> Result<(Host, String), String> {
@@ -438,6 +451,9 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
 }
 
 pub(crate) fn module() -> HleModule {
+    if spatial::selected() {
+        return spatial::module();
+    }
     HleModule {
         name: "fidelityfx",
         dlls: &["amd_fidelityfx_loader_xbox.dll"],

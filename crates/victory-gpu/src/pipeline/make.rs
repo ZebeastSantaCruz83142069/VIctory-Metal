@@ -5,7 +5,7 @@
 //! Theft Auto VI's first world frame wants over 1,200 new pipelines: made
 //! on its recording threads, that frame took more than 30 s and the
 //! title's GPU watchdog ended the run (decision 0007, "Pipelines made off
-//! the title's threads").
+//! The title's threads").
 //!
 //! A first use queues the pipeline and waits for it within a budget per
 //! frame, so the cheap ones (menus, one-off passes such as a colour-grading
@@ -15,7 +15,7 @@
 //! title's creation, because an earlier run drew them).
 //!
 //! Passes over the screen have workers and a longer wait of their own (see
-//! [`screen`], from Belobug 18e57db): the title fills its lighting tables
+//! [`screen`]): the title fills its lighting tables
 //! with such draws once, at the world's first frame.
 //! With the title watchdog disabled, Metal compute dispatches have a separate
 //! per-pipeline deadline because a lost initialization dispatch can affect
@@ -43,6 +43,8 @@ pub(crate) struct Pending {
     /// whether a worker took it (it may be in both queues).
     now: AtomicBool,
     taken: AtomicBool,
+    /// The first title frame a use waited for it (`VICTORY_LIVE_BUDGET`); `u64::MAX` before.
+    first_wait_frame: AtomicU64,
     made: OnceLock<Option<HostPipeline>>,
     /// The Metal pipeline (`VICTORY_GPU=metal`), made where `made` is.
     metal: OnceLock<Option<super::metal::MetalPipeline>>,
@@ -94,6 +96,7 @@ impl Pending {
             queued: AtomicBool::new(false),
             now: AtomicBool::new(false),
             taken: AtomicBool::new(false),
+            first_wait_frame: AtomicU64::new(u64::MAX),
             made,
             metal: OnceLock::new(),
             compute_wait_expired: AtomicBool::new(false),
@@ -118,6 +121,7 @@ impl Pending {
             queued: AtomicBool::new(false),
             now: AtomicBool::new(false),
             taken: AtomicBool::new(false),
+            first_wait_frame: AtomicU64::new(u64::MAX),
             made,
             metal: OnceLock::new(),
             compute_wait_expired: AtomicBool::new(false),
@@ -289,8 +293,71 @@ fn budget_from(value: Option<&str>) -> Duration {
         .map_or(BUDGET, |ms| Duration::from_millis(ms).min(BUDGET))
 }
 
+/// `VICTORY_LIVE_BUDGET=1`: once the title is past its first 300 frames, a
+/// use waits for a pipeline that is still being made by these budgets instead of [`BUDGET`]'s half second, and
+/// is skipped for that frame past them (the frame line's `skipped`). A pipeline's first waited frame, with at
+/// most [`BURST_QUEUE`] pipelines queued, waits longer, so one new pipeline or a few are there within the frame;
+/// a burst of them, or a slow one's later frames, wait only the short time, and the workers make them behind the
+/// frames. `VICTORY_GRAPHICS_BUDGET_MS` and `VICTORY_COMPUTE_BUDGET_MS` give the time outright (and turn this on).
+const GRAPHICS_QUIET_MS: u64 = 80;
+const COMPUTE_QUIET_MS: u64 = 100;
+const GRAPHICS_BURST_MS: u64 = 12;
+const COMPUTE_BURST_MS: u64 = 20;
+const BURST_QUEUE: u64 = 8;
+
+fn live_budget_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_LIVE_BUDGET"))
+}
+
+/// `VICTORY_GRAPHICS_BUDGET_MS`: the wait for a graphics pipeline past the first 300 frames.
+fn graphics_budget_override() -> Option<u64> {
+    static MS: OnceLock<Option<u64>> = OnceLock::new();
+    *MS.get_or_init(|| std::env::var("VICTORY_GRAPHICS_BUDGET_MS").ok().and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
+/// `VICTORY_COMPUTE_BUDGET_MS`: the same for a compute pipeline.
+fn compute_budget_override() -> Option<u64> {
+    static MS: OnceLock<Option<u64>> = OnceLock::new();
+    *MS.get_or_init(|| std::env::var("VICTORY_COMPUTE_BUDGET_MS").ok().and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
+/// A frame's wait budget for a pipeline that is no screen pass.
+fn live_budget(on: bool, graphics: bool, frame: u64, first_frame: bool, waiting: u64, override_ms: Option<u64>) -> Duration {
+    if frame < 300 || !(on || override_ms.is_some()) {
+        return BUDGET;
+    }
+    if let Some(ms) = override_ms {
+        return Duration::from_millis(ms);
+    }
+    let ms = if first_frame && waiting <= BURST_QUEUE {
+        if graphics { GRAPHICS_QUIET_MS } else { COMPUTE_QUIET_MS }
+    } else if graphics {
+        GRAPHICS_BURST_MS
+    } else {
+        COMPUTE_BURST_MS
+    };
+    Duration::from_millis(ms)
+}
+
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
+
+/// Pipelines made so far this run (the FPS counter's shader rows).
+static MADE: AtomicU64 = AtomicU64::new(0);
+
+/// Pipelines made so far this run, for the FPS counter.
+pub(crate) fn made_so_far() -> u64 {
+    MADE.load(Ordering::Relaxed)
+}
+
+/// Uses skipped because the pipeline was still being made when the frame's wait budget ran out.
+static PENDING_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+/// Such skips since the last call (for the frame summary).
+pub(crate) fn take_pending_skips() -> u64 {
+    PENDING_SKIPS.swap(0, Ordering::Relaxed)
+}
 
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
@@ -304,6 +371,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         start(p, true);
         wait(p, crate::frame::current());
+        if p.made.get().is_none() {
+            PENDING_SKIPS.fetch_add(1, Ordering::Relaxed);
+        }
     }
     p.made.get()?.as_ref()
 }
@@ -392,7 +462,16 @@ fn wait(p: &Pending, frame: u64) {
     if FRAME.swap(frame, Ordering::Relaxed) != frame {
         WAITED_US.store(0, Ordering::Relaxed);
     }
-    let left = budget().saturating_sub(Duration::from_micros(WAITED_US.load(Ordering::Relaxed)));
+    let first_frame = match p.first_wait_frame.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => true,
+        Err(prev) => prev == frame,
+    };
+    let graphics = p.graphics().is_some();
+    let override_ms = if graphics { graphics_budget_override() } else { compute_budget_override() };
+    let live = live_budget(live_budget_on(), graphics, frame, first_frame, WAITING.load(Ordering::Relaxed), override_ms);
+    // `VICTORY_PIPELINE_WAIT_MS` still bounds the wait, unless one of the explicit budgets is in force.
+    let allowed = if override_ms.is_some() && frame >= 300 { live } else { live.min(budget()) };
+    let left = allowed.saturating_sub(Duration::from_micros(WAITED_US.load(Ordering::Relaxed)));
     let (elapsed, made) = wait_until_made(p, left);
     let waited = elapsed.as_micros() as u64;
     WAITED_US.fetch_add(waited, Ordering::Relaxed);
@@ -489,6 +568,7 @@ fn queue(p: Arc<Pending>, now: bool) {
         // No worker: made here instead.
         if !p.taken.swap(true, Ordering::Relaxed) {
             p.make();
+            MADE.fetch_add(1, Ordering::Relaxed);
             WAITING.fetch_sub(1, Ordering::Relaxed);
             if p.screen {
                 screen::made();
@@ -538,6 +618,7 @@ fn work(kind: usize) {
             continue; // its other queue entry
         }
         p.make();
+        MADE.fetch_add(1, Ordering::Relaxed);
         if p.screen {
             screen::made();
         }
@@ -580,6 +661,25 @@ mod tests {
         assert!(wait_until_made(&pending, Duration::ZERO).1);
         wait_compute(&pending);
         assert!(!pending.compute_wait_expired.load(Ordering::Relaxed));
+    }
+
+    /// `VICTORY_LIVE_BUDGET`: off, half a second always; on, the first 300 frames keep it,
+    /// a quiet first use waits longer than a burst or a slow pipeline's later frames, and an override is taken as given.
+    #[test]
+    fn adaptive_live_budget_waits_longer_on_quiet_first_use_and_drops_on_bursts_or_repeats() {
+        assert_eq!(live_budget(false, true, 500, true, 1, None), BUDGET);
+        assert_eq!(live_budget(true, true, 100, true, 1, None), BUDGET);
+        assert_eq!(live_budget(true, false, 299, false, 50, Some(0)), BUDGET);
+        assert_eq!(live_budget(false, true, 500, true, 1, Some(250)), Duration::from_millis(250));
+        assert_eq!(live_budget(true, true, 500, false, 50, Some(250)), Duration::from_millis(250));
+        assert_eq!(live_budget(true, false, 500, true, 1, Some(0)), Duration::ZERO);
+        assert_eq!(live_budget(true, true, 500, true, 1, None), Duration::from_millis(GRAPHICS_QUIET_MS));
+        assert_eq!(live_budget(true, true, 500, true, BURST_QUEUE, None), Duration::from_millis(GRAPHICS_QUIET_MS));
+        assert_eq!(live_budget(true, false, 500, true, BURST_QUEUE, None), Duration::from_millis(COMPUTE_QUIET_MS));
+        assert_eq!(live_budget(true, true, 500, true, BURST_QUEUE + 1, None), Duration::from_millis(GRAPHICS_BURST_MS));
+        assert_eq!(live_budget(true, false, 500, true, BURST_QUEUE + 1, None), Duration::from_millis(COMPUTE_BURST_MS));
+        assert_eq!(live_budget(true, true, 501, false, 1, None), Duration::from_millis(GRAPHICS_BURST_MS));
+        assert_eq!(live_budget(true, false, 501, false, 1, None), Duration::from_millis(COMPUTE_BURST_MS));
     }
 
     /// An early start is queued once; a draw waiting for it puts it ahead,

@@ -143,6 +143,7 @@ const EARLY: Mac = Mac {
     f16_lean: false,
     quad_swap: false,
     bvh_miss: false,
+    bvh_branch: 0,
     lds_rounds: false,
     descriptor_as_data: false,
     whole_wave: false,
@@ -154,6 +155,7 @@ const EARLY: Mac = Mac {
     halves_order: false,
     fast_math: false,
     fast_first: false,
+    exec_half_ballot: false,
     fast_flush: false,
     no_read_marks: false,
     no_write_marks: false,
@@ -173,7 +175,7 @@ const EARLY: Mac = Mac {
 fn the_early_depth_rule_is_bit_12_without_depth_stencil_or_coverage() {
     let rule = lower::early_depth_rule;
     let colours = [target()];
-    // The title's four values with bit 12 (`notes/hair.md`).
+    // The title's four values with bit 12.
     for control in [PREPASS, 0x1050, 0x1010, 0x1410] {
         assert!(rule(control, POSITION, &colours), "{control:#x}");
         assert!(
@@ -331,6 +333,7 @@ const WRITERS: Mac = Mac {
     f16_lean: false,
     quad_swap: false,
     bvh_miss: false,
+    bvh_branch: 0,
     lds_rounds: false,
     descriptor_as_data: false,
     whole_wave: false,
@@ -342,6 +345,7 @@ const WRITERS: Mac = Mac {
     halves_order: false,
     fast_math: false,
     fast_first: false,
+    exec_half_ballot: false,
     fast_flush: false,
     no_read_marks: false,
     no_write_marks: false,

@@ -32,11 +32,9 @@
 //! translation and so of the shader cache's key; off by default, and then
 //! [`Module::optimise`] is never called.
 //!
-//! Mac: ported from notmytempo (ryriiiigh), `emit/bitcode/opt.rs`. Left out
-//! of the port: his `FIRST` bit (a change to his `lower.rs`, not a pass over
-//! the module); his `Usage` (the flags a module declares follow what
-//! `Module::uses` finds in what `Module::write` writes, here as before); and
-//! his removal of unused declarations and constant tables (`Module::write`
+//! Mac. Not here: the flags a module declares are not changed (they follow
+//! what `Module::uses` finds in what `Module::write` writes); and unused
+//! declarations and constant tables are not removed (`Module::write`
 //! already leaves them out, so function and global numbers stay as the
 //! lowering made them). Added: no facts for the entry block (a branch back to
 //! it would otherwise be taken for its only way in).

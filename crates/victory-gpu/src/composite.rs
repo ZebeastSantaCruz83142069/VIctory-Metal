@@ -1,4 +1,4 @@
-//! Draws a presented overlay plane over the picture plane (#15).
+//! Draws a presented overlay plane over the picture plane.
 //!
 //! The title can present a scene and a UI plane at different resolutions.
 //! VIctory blends the other plane over the selected picture when
@@ -13,7 +13,7 @@ use windows::core::{Result, s};
 /// Whether the pass runs: `VICTORY_PRESENT_COMPOSITE=1` or `=0` says so;
 /// unset, on for a Series S, whose picture is plane 1 under a 1920x1080
 /// overlay with the HUD: without the pass the window showed the overlay
-/// alone, the world black (ottco-dev/VIctory-macOS-halfwave50#3).
+/// alone, the world black.
 pub(crate) fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| wanted_by(std::env::var("VICTORY_PRESENT_COMPOSITE").ok().as_deref(), crate::console::current()))

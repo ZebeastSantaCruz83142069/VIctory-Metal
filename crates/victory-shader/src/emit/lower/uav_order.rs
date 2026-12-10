@@ -1,6 +1,5 @@
 //! Console wave64 compute programs whose UAV accesses lean on the console
-//! wave's lockstep (hand port of trustno1-coder/VIctory-NVIDIA #2421,
-//! steven-seagull27, 8be4a73f, for Marvisak/VIctory#3766).
+//! wave's lockstep.
 //!
 //! On the console a wave64 runs its 64 lanes together: what one lane stores
 //! to a UAV is there for a later load by any lane of the same wave, with no

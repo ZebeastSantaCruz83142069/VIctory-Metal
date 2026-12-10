@@ -1,6 +1,5 @@
-//! mac: from VIctory-macOS #462 31485db9 (gdemontalivet), "opt-in per-list
-//! descriptor table entry memoization" (`VICTORY_TABLE_MEMO`, off by
-//! default as upstream).
+//! mac: opt-in per-list descriptor table entry memoization
+//! (`VICTORY_TABLE_MEMO`, off by default).
 //!
 //! A list's draws bind the same table entries again and again. Each one
 //! mirrors the title's slot into the host heap (a look in the view table,
@@ -14,7 +13,7 @@
 //! - for buffers, constants and samplers: the list's sets of refreshes and
 //!   slots asked are the same (`HostList::deferred_epoch`: a title copy or
 //!   a reset clears them), and no host copy of a buffer was made or given
-//!   up since (`crate::shadow::generation`; changed from upstream, so that a
+//!   up since (`crate::shadow::generation`, so that a
 //!   copy made for the range later is asked for);
 //! - for textures: no texture of the list changed state and no depth twin
 //!   was copied or written since (`HostList::epoch`), and the title
@@ -28,8 +27,8 @@
 //!
 //! `VICTORY_TABLE_MEMO=2` (or `verify`) runs the whole preparation on hits
 //! too, and counts hits after which it changed the list's epochs or added
-//! steps (must be 0). Left out from upstream: its `TESTED_DEPTH` bookkeeping,
-//! which nothing on this line reads.
+//! steps (must be 0). There is no tested-depth bookkeeping: nothing on this
+//! line would read it.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -52,7 +51,7 @@ pub(super) fn mode() -> u8 {
             tracing::info!(
                 mode,
                 "VICTORY_TABLE_MEMO: table entries a list prepared already are not prepared again while nothing they \
-                 depend on changed (VIctory-macOS #462; 2 prepares them anyway and checks)"
+                 depend on changed (2 prepares them anyway and checks)"
             );
         }
         mode
@@ -90,7 +89,7 @@ impl Drop for ModeHere {
     }
 }
 
-/// FNV-1a over the key's words (upstream's `MemoHasher`).
+/// FNV-1a over the key's words.
 #[derive(Default)]
 pub(super) struct Fnv(u64);
 

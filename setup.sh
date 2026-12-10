@@ -50,8 +50,8 @@ rustup target add x86_64-pc-windows-gnullvm > /dev/null
 
 # Wine's build breaks on paths with spaces, so the large build folders live
 # under a space-free link in the cache folder. There is one link for every
-# checkout, so it names whichever checkout ran setup last (a fleet task's
-# too): the build goes through it, and tools/macos/victory.sh and
+# checkout, so it names whichever checkout ran setup last: the build goes
+# through it, and tools/macos/victory.sh and
 # test-wine.sh take this checkout's own target/wine-cx first.
 ALIAS="$HOME/Library/Caches/victory-macos"
 mkdir -p "$ALIAS" "$ROOT/target"
@@ -139,9 +139,22 @@ version_out=$(tools/macos/victory.sh --version) || {
   die "VIctory failed to build or start under Wine. Run tools/macos/victory.sh --version to see why"
 }
 
+# 8. The bridge to Metal for the native backend (tools/macos/repro-native.sh). Built
+# again when tools/macos/metal-bridge.sh is newer than the stub it made.
+bridge=target/metal/x86_64-windows/victory_metal.dll
+if [[ ! -f $bridge || tools/macos/metal-bridge.sh -nt $bridge ]]; then
+  say "building the Metal bridge"
+  mingw_cc="$BREW/bin/x86_64-w64-mingw32-gcc"
+  [[ -x $mingw_cc ]] || die "no $mingw_cc: brew install mingw-w64 and run ./setup.sh again"
+  sh tools/macos/metal-bridge.sh target/metal "$mingw_cc" || die "the Metal bridge failed to build"
+fi
+
 print
 print -P "%F{green}Setup finished.%f"
-print "Put your own copy of the game in a folder, set game_dir in victory.toml, check it with"
+print "Put your own copy of the game in a folder outside this repository, set game_dir in victory.toml,"
+print "check it with"
 print "  tools/macos/victory.sh config"
-print "and start it with:"
-print "  tools/macos/victory.sh run --execute <the game's executable>"
+print "and start it on the native Metal backend with:"
+print "  tools/macos/repro-native.sh \"/path/to/<the game's executable>.exe\""
+print "The first start translates every shader (10 minutes or more, slow, some things missing such as water)."
+print "Quit once the counter's 'Shaders N left' reaches 0 and start again: later starts use the cache."

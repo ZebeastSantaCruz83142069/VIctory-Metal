@@ -1,8 +1,8 @@
 //! mac: multi-page parallel heap sync with staged CPU descriptors
 //! (`VICTORY_HEAP_SYNC_FAST=1`, `crate::mac_switches::heap_sync_fast`).
 //!
-//! Kept in its own file so upstream changes to `descriptor/host.rs` and
-//! `descriptor/host/quick.rs` apply cleanly.
+//! Kept in its own file, apart from `descriptor/host.rs` and
+//! `descriptor/host/quick.rs`.
 //!
 //! What changes when `VICTORY_HEAP_SYNC_FAST=1` is on:
 //! 1. Dirty 64 KiB heap pages of a submission are scanned together instead of

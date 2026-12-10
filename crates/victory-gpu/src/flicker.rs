@@ -1,5 +1,5 @@
 //! mac: `VICTORY_FLICKER_WATCH=1` (off by default): log lines for objects
-//! that go black for one frame while their shape is right (notes/flicker.md).
+//! that go black for one frame while their shape is right.
 //! Two ways a draw reads nothing for one submission are told:
 //!
 //! - **Heap slots read while null.** A view heap slot of a texture the title

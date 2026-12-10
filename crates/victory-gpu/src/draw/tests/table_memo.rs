@@ -1,4 +1,4 @@
-//! mac: `VICTORY_TABLE_MEMO` (from VIctory-macOS #462 31485db9), its two
+//! mac: `VICTORY_TABLE_MEMO`, its two
 //! host tests adapted: copies made are held on the test's thread, as other
 //! tests make copies meanwhile.
 

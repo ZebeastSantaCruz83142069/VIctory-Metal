@@ -1,5 +1,4 @@
-//! UAV order across 32-lane host waves (`lower::uav_order`; hand port of
-//! trustno1-coder/VIctory-NVIDIA #2421): which wave64 compute programs load
+//! UAV order across 32-lane host waves (`lower::uav_order`): which wave64 compute programs load
 //! a UAV after a UAV store with no group barrier between, and where a
 //! group barrier orders them.
 

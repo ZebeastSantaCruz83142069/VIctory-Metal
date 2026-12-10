@@ -1,5 +1,5 @@
-//! Mac: `Options::shader_clean` (the clean-up passes of `bitcode::opt`,
-//! from notmytempo) reaches the translation; off, the translation is the
+//! Mac: `Options::shader_clean` (the clean-up passes of `bitcode::opt`)
+//! reaches the translation; off, the translation is the
 //! one without it, byte for byte.
 
 use super::bitcode::opt::check;

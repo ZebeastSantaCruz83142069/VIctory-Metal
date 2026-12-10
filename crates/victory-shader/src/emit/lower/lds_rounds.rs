@@ -1,6 +1,6 @@
 //! LDS that a group of one console wave shares round after round of a
 //! loop, with lanes that leave on the way ([`Mac::lds_rounds`],
-//! `emit::Options::lds_rounds`; `notes/replay-determinism.md`, "HairOnly,
+//! `emit::Options::lds_rounds`, "HairOnly,
 //! 27 November").
 //!
 //! The console runs such a group as one wave in lockstep, so its compiler
@@ -8,9 +8,7 @@
 //! On a host of 32-lane waves the group is two waves, and
 //! [`split_wave_barriers`] gives them the console's order with group
 //! barriers in blocks every lane runs together ([`in_step`]). It finds none
-//! in the title's hair shadow-mask program
-//! (`shadowmask:CS_GenerateShadowMasks_HairOnly`, `0a5ecfee6b79e13b`): thread
-//! 0 alone writes one LDS dword in each round of a loop over the tile's
+//! in a hair shadow-mask program: thread 0 alone writes one LDS dword in each round of a loop over the tile's
 //! lights, and every lane reads it right after, where the threads meet
 //! again. Two things stand in the way there:
 //!

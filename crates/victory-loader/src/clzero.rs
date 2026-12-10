@@ -5,10 +5,10 @@ use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{MEM_RELEASE, PAGE_EXECUTE_READ, VirtualFree, VirtualProtect};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-const LOOP_BYTES: usize = 12;
+pub(crate) const LOOP_BYTES: usize = 12;
 const CODE_PER_LOOP: usize = 8192;
 
-fn limit_compare(code: &[u8; LOOP_BYTES]) -> Option<[u8; 3]> {
+pub(crate) fn limit_compare(code: &[u8; LOOP_BYTES]) -> Option<[u8; 3]> {
     let &[0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, rex @ (0x48 | 0x4c), 0x39, m, 0x72, 0xf4] = code else {
         return None;
     };

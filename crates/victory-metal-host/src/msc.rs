@@ -1,6 +1,6 @@
 //! DXIL to metallib with Apple's Metal Shader Converter, in this process
 //! (`libmetalirconverter.dylib`, loaded when first needed, so the dylib still
-//! loads where it is not installed). Settings as measured on GTA VI's whole
+//! loads where it is not installed). Settings as measured on the title's whole
 //! shader cache (docs/metal/DECISIONS.md D8): macOS 26, Apple9.
 
 use std::ffi::{CStr, c_char, c_void};

@@ -1,7 +1,7 @@
 //! mac: `VICTORY_FLIGHTS_FOOTPRINT=fast|verify` (off by default, and only
 //! with flights, `VICTORY_FLIGHTS=1`): how the footprint of the submission
 //! left ([`Footprint`]) is worked out, and the clocks of its parts on the
-//! flights line (every flights arm; `notes/flights-footprints.md`).
+//! flights line (every flights arm).
 //!
 //! The walk ([`Footprint::of`], off): for every entry of the heaps its lists
 //! ran with (one per list per heap, so the same heap many times), every hull

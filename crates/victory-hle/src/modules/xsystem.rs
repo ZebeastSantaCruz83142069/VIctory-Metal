@@ -36,12 +36,12 @@ const CONSOLE_ID: &str = "00000000000000000000000000000000000001";
 /// The retail sandbox.
 const SANDBOX: &str = "RETAIL";
 /// Base64 of 32 bytes: 44 characters (45 bytes with the NUL).
-const DEVICE_ID: &str = "VkljdG9yeSBvZmZsaW5lIGRldmljZSBpZGVudGl0eSE=";
+const DEVICE_ID: &str = "V2luTWFjIG9mZmxpbmUgZGV2aWNlIGlkZW50aXR5ISE=";
 
 pub static OBJECT: Object = Object::new("system", &VTABLE);
 pub static ANALYTICS_OBJECT: Object = Object::new("analytics", &ANALYTICS_VTABLE);
 
-/// The interface as Grand Theft Auto VI (2026) asks for it; it calls the
+/// The interface as the title (2026) asks for it; it calls the
 /// same three slots (0x18, 0x20, 0x28) with the same arguments.
 pub const IID_2026: Guid = Guid::new(
     0x1861_cf2e,
@@ -381,7 +381,7 @@ mod tests {
             assert_eq!(get(this, size, buffer.as_mut_ptr(), &mut used), S_OK);
             assert!(used <= size && buffer[used - 1] == 0, "slot {slot:#x}");
         }
-        assert_eq!(&buffer[..7], b"VkljdG9");
+        assert_eq!(&buffer[..7], b"V2luTWF");
     }
 
     #[test]

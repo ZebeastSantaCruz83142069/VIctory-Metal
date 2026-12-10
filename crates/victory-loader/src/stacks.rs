@@ -21,8 +21,15 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::crash::{MAX_FRAMES, locate, unwind_into};
 
+/// Prints every other thread's stack to stderr now: for a caller that has
+/// seen the title stand still (`victory_gpu::watch_hitches`).
+pub fn dump_stacks_now() {
+    dump_stacks();
+}
+
 /// Reads `VICTORY_STACKS` and, if set, starts a thread that prints every
 /// thread's stack at each listed time (seconds from now).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub fn dump_stacks_on_schedule() {
     let Ok(list) = std::env::var("VICTORY_STACKS") else {
         return;
@@ -30,7 +37,7 @@ pub fn dump_stacks_on_schedule() {
     let times = schedule(&list);
     let start = std::time::Instant::now();
     // `VICTORY_STACKS_FILE=<path>`: the dumps go to that file instead, in a
-    // form that needs no lock another thread could hold (#50: in a freeze
+    // form that needs no lock another thread could hold (in a freeze
     // the dump thread never printed, as if a stuck thread held stderr, the
     // heap or the loader lock). The module table is written now, while
     // all is well; the dumps give raw addresses.

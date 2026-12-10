@@ -1,5 +1,5 @@
 //! Size queries on writable images (`lower::mac`, `Mac::uav_level0`,
-//! `Options::uav_size_level0`; `notes/uav-size.md`). The console compiler
+//! `Options::uav_size_level0`). The console compiler
 //! reads an image's size from its descriptor or with `image_get_resinfo`;
 //! both become DXIL's `getDimensions`, for a writable image with an
 //! undefined level (as DXC writes it) or, with the setting, with level 0.
@@ -240,7 +240,7 @@ mod gpu {
     /// of one-level textures in four formats and two sizes (the second the
     /// title's reduced shadow atlas), a view of level 1 of three (D3D12:
     /// the size of the view's level), and a view without a description.
-    /// A read-only image is the control. Printed for `notes/uav-size.md`;
+    /// A read-only image is the control. Printed for 
     /// the test fails where level 0 does not give the view's size.
     #[test]
     fn level_0_gives_a_writable_images_size_on_every_gpu() {

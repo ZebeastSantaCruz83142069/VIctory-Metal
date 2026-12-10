@@ -11,7 +11,7 @@
 //!
 //! The default folder is `~/Library/Caches/victory-metal/msc`, outside the
 //! repository (the files hold metallibs made from the title's shaders). It
-//! has no size bound (about 250-350 MB after two sessions of GTA VI);
+//! has no size bound (about 250-350 MB after two sessions of the title);
 //! deleting it is safe at any time the game is not running, and costs only
 //! the conversions again. Entries of another file format, which no key of
 //! this build can name, are deleted once a run, in the background

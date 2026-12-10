@@ -1,7 +1,7 @@
 //! mac: stage 1b of `notes/full-alias-study.md`. Can a reserved D3D12
 //! buffer be tiled (`UpdateTileMappings`) in scrambled 64 KiB page order
 //! from a heap whose memory the CPU maps (custom, write-back, L0: the form
-//! of `crate::alias::PhysicalHeap`, #275, and Belobug cc4d18dd), so that
+//! of `crate::alias::PhysicalHeap`), so that
 //! (a) what the CPU writes through the heap's mapping shaders read through
 //! the reserved buffer, and (b) what shaders write through the reserved
 //! buffer the CPU reads through the heap's mapping, with no copy call in
@@ -176,8 +176,7 @@ fn placed(device: &ID3D12Device, heap: &ID3D12Heap, offset: usize, size: usize) 
 }
 
 /// Tiles `first..first + heap_tiles.len()` of `resource` onto those heap
-/// tiles, in one call of one-tile ranges, or (`each`) one call per tile as
-/// Belobug's `map_tiles` does.
+/// tiles, in one call of one-tile ranges, or (`each`) one call per tile.
 fn map(queue: &ID3D12CommandQueue, resource: &ID3D12Resource, heap: &ID3D12Heap, first: u32, heap_tiles: &[u32], each: bool) {
     let n = heap_tiles.len() as u32;
     if each {
@@ -662,8 +661,7 @@ fn unmap(queue: &ID3D12CommandQueue, resource: &ID3D12Resource, n: u32) {
 
 /// (c): what changing the mappings of N tiles costs, on a 1,024-tile heap,
 /// scrambled: mapping fresh tiles of a new reserved buffer, mapping the same
-/// tiles again to other heap tiles (in one call, and one call a tile, as
-/// Belobug's `map_tiles`), and mapping them to nothing. The time in the
+/// tiles again to other heap tiles (in one call, and one call a tile), and mapping them to nothing. The time in the
 /// call and then to a fence signalled after it (the queue's own work);
 /// medians of 3, each on a new buffer.
 fn mapping_cost(device: &ID3D12Device) {

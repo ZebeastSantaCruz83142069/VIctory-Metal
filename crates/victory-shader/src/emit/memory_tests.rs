@@ -1804,8 +1804,7 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
 
 /// A program that reads four dwords at the pointer in its first two user
 /// dwords, with a scalar load and with a global load, and stores them to
-/// dwords 0-3 and 4-7 of the UAV in its table; lowered with `mac`. From
-/// VIctory-macOS #595 (5311f00c), whose wrap test shares it upstream.
+/// dwords 0-3 and 4-7 of the UAV in its table; lowered with `mac`.
 fn four_dwords_at_a_pointer(mac: lower::Mac) -> HostShader {
     let mut w = vec![s_mov_b32(5, 0x80)]; // s[4:5]: the table at s4
     w.extend(s_load(2, 8, 4, 0)); // s[8:11]: the result UAV
@@ -1908,7 +1907,7 @@ fn four_dwords_at_a_pointer(mac: lower::Mac) -> HostShader {
 }
 
 /// Four dwords from 8 bytes before the end of one host copy's last page,
-/// where another copy's first page follows (VIctory-macOS #595's test, with
+/// where another copy's first page follows (with
 /// the Mac switch): with `Mac::cross_page_reads` the first two are the first
 /// copy's last, the other two the second copy's first, and no page is
 /// marked. Without it, as on main-mac before, the two on the next page lie

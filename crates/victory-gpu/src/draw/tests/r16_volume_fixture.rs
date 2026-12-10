@@ -1,4 +1,4 @@
-//! The generated R16_FLOAT volume from #242. Keep the DXC executable and
+//! The generated R16_FLOAT volume. Keep the DXC executable and
 //! its DLLs together. Run this ignored test in a fresh process with
 //! `VICTORY_PC_DXC` set and `VICTORY_GPU_TIMING` unset.
 

@@ -31,7 +31,7 @@
 //! lane runs by leaving out the skips around them.
 //!
 //! With [`Mac::whole_wave`] (`emit::Options::halves_whole_wave`, off unless
-//! asked for; `notes/far-ray.md`) also:
+//! asked for) also:
 //!
 //! * a lane's value where the group runs together ([`Lower::exchange_together`]),
 //!   not only where every lane runs once, with a barrier after the loads
@@ -113,14 +113,12 @@
 //! Float reductions are not handed over: a sum's rounding order is the
 //! console's own.
 //!
-//! The exchange through group-shared memory between two barriers is
-//! belobug's (Belobug/VIctory-Belobug-AMD 5eac4fa, `Lower::exchange`, two
-//! dwords for the halves' ballots) and hyphennn's (fxceless/victory-fork
-//! 578d459, `exchange_halves`); both run every lane through every branch
-//! to place it anywhere, which hung an NVIDIA card with barriers in loops
-//! (e9765a7 there). This form keeps the per-lane control flow, stays out of
-//! divergent code, stores per lane instead of per half, and needs one
-//! barrier where they need two.
+//! An exchange through group-shared memory between two barriers that runs
+//! every lane through every branch to place it anywhere (two dwords for the
+//! halves' ballots) hung an NVIDIA card with barriers in loops. This form
+//! keeps the per-lane control flow, stays out of divergent code, stores per
+//! lane instead of per half, and needs one barrier where that one needs
+//! two.
 
 use super::*;
 
@@ -372,8 +370,8 @@ impl Lower<'_> {
         self.exchanged_lane(x, first)
     }
 
-    /// Mac (`fast_first`, after notmytempo's `FAST_EXCHANGE`, which hands
-    /// the two over in one): [`Lower::exchanged_first`] with one hand-over
+    /// Mac (`fast_first`, the two handed over in one):
+    /// [`Lower::exchanged_first`] with one hand-over
     /// instead of two. Each half takes its own lanes' ballot of the
     /// console's EXEC `m` and the value of `x` in its lowest lane in it
     /// (lane 0 where it has none, by the host's lane read); both dwords go

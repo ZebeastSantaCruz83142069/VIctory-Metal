@@ -46,3 +46,36 @@ pub fn record<R>(
     });
     out
 }
+
+/// Parameters for a native MetalFX temporal (or spatial) upscaling dispatch.
+#[derive(Clone, Copy, Debug)]
+pub struct TemporalUpscale {
+    pub color: *const Object,
+    pub depth: *const Object,
+    pub motion: *const Object,
+    pub exposure: *const Object,
+    pub reactive: *const Object,
+    pub output: *const Object,
+    pub input_size: [u32; 2],
+    pub output_size: [u32; 2],
+    pub max_render: [u32; 2],
+    pub jitter: [f32; 2],
+    pub mv_scale: [f32; 2],
+    pub pre_exposure: f32,
+    pub sharpness: f32,
+    pub near_plane: f32,
+    pub far_plane: f32,
+    pub fov_deg: f32,
+    pub delta_time: f32,
+    pub flags: u64,
+}
+
+/// Record a bilinear upscale on the active native Metal command list.
+pub fn spatial_upscale(list: *const Object, src: *const Object, dst: *const Object, input: [u32; 2], output: [u32; 2]) -> bool {
+    crate::metal::on() && crate::list::metal::spatial_upscale(list, src, dst, input, output)
+}
+
+/// Record a MetalFX temporal/spatial upscale on the active native Metal command list.
+pub fn temporal_upscale(list: *const Object, desc: &TemporalUpscale) -> bool {
+    crate::metal::on() && crate::list::metal::temporal_upscale(list, desc)
+}

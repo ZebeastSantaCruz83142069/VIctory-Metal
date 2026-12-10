@@ -1,6 +1,6 @@
 // VIctory's host binding contract (crates/victory-shader/src/emit/shader.rs, emit/host.rs
 // root_signature_for): user data as root constants at b0 space0, root views in space 1,
-// the title-memory page table t0 / written-pages bitmap u0 / view addresses t1 in space 2,
+// The title-memory page table t0 / written-pages bitmap u0 / view addresses t1 in space 2,
 // static samplers in space 0, both heaps directly indexed.
 #define RS "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT | CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | SAMPLER_HEAP_DIRECTLY_INDEXED), " \
            "RootConstants(num32BitConstants=16, b0, space=0), " \
