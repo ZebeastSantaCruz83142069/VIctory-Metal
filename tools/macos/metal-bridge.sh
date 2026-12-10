@@ -9379,14 +9379,20 @@ static NTSTATUS submit(void *p)
         u64 cur_raster[7] = {0}, cur_blend[2] = {0}, cur_sref[2] = {0};
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
         int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0;
-        int dic_run = 0;  // VICTORY_METAL_DIRECT_INDIRECT_COMPUTE: the barrier of this run of dispatches is in
-        static int dic_env = -1;
-        if (dic_env < 0) {
+        int direct_indirect_run = 0;
+        // Single, uncounted compute dispatches can read the original arguments
+        // without a clamp. Mode 2 uses a fence when this encoder may have written
+        // the arguments.
+        static int direct_indirect_mode = -1;
+        if (direct_indirect_mode < 0) {
             const char *e = getenv("VICTORY_METAL_DIRECT_INDIRECT_COMPUTE");
-            dic_env = e && atoi(e) > 0;
-            if (dic_env) fprintf(stderr, "victory_metal: VICTORY_METAL_DIRECT_INDIRECT_COMPUTE: single uncounted indirect dispatches run from the title's arguments\n");
+            int mode = e ? atoi(e) : 0;
+            direct_indirect_mode = mode > 0 ? mode : 0;
+            if (direct_indirect_mode)
+                fprintf(stderr, "victory_metal: single uncounted indirect dispatches run from the title's arguments (VICTORY_METAL_DIRECT_INDIRECT_COMPUTE=%d)\n",
+                        direct_indirect_mode);
         }
-        const int dic_on = dic_env && !(ab_period() && ab_dic_only && !ab_state);  // one value for a whole submission
+        const int dic_on = direct_indirect_mode && !(ab_period() && ab_dic_only && !ab_state);
         int compute_conc = 0, want_conc = 0;
         // Serial compute encoders match D3DMetal (`[commands computeCommandEncoder]`)
         // and prevent races when a title dispatches back-to-back compute passes
@@ -9411,18 +9417,6 @@ static NTSTATUS submit(void *p)
                         serial_compute == 2 ? "a barrier at every change of pipeline"
                         : serial_compute == 3 ? "a barrier where a direct dispatch changes the pipeline"
                         : "The title's barriers alone");
-        }
-        // VICTORY_METAL_DIRECT_INDIRECT_COMPUTE (unset is 0 here): an indirect compute
-        // dispatch of one record and no count buffer runs from the title's own arguments, with no clamp dispatch
-        // ahead of it and no encoder ended for one. `1`: always. `2`: the encoder is ended first (a fence) where
-        // work of this encoder may have written the arguments: after a barrier, or where the pipeline changes.
-        // The clamp it leaves out caps a record's groups; a title's record of garbage is the GPU's to run.
-        static int direct_ind_c = -1;
-        if (direct_ind_c < 0) {
-            const char *v = getenv("VICTORY_METAL_DIRECT_INDIRECT_COMPUTE");
-            direct_ind_c = (v && v[0]) ? atoi(v) : 0;
-            if (direct_ind_c > 0)
-                fprintf(stderr, "victory_metal: single uncounted indirect dispatches run from the title's arguments (VICTORY_METAL_DIRECT_INDIRECT_COMPUTE=%d)\n", direct_ind_c);
         }
         int compute_wrote_since_enc = 0, ind_c_saw_barrier = 0;
         static id<MTLDepthStencilState> default_depth = nil;
@@ -9739,6 +9733,8 @@ static NTSTATUS submit(void *p)
             u64 kind = header & 0xffff, len = (header >> 16) & 0xffff;
             if (len == 0 || at + len > a->words) { ok = 0; break; }
             const u64 *o = w + at + 1;
+            const int previous_direct_indirect = direct_indirect_run;
+            direct_indirect_run = 0;
             rf_op_title = kind == K_DISPATCH || kind == K_INDIRECT || kind == K_CLEAR_UAV;
             if (kind != K_PASS && kind != K_END_PASS) {
                 if (adj && kind == K_BARRIER) { if (!adj_bar) atomic_fetch_add(&bp_bar, 1); adj_bar = 1; }
@@ -9780,16 +9776,16 @@ static NTSTATUS submit(void *p)
                     const int direct = dic_on && records == 1 && !o[5] && o[1];
                     if (direct) {
                         // =2: the encoder is ended first where its own work may have written the arguments.
-                        if (direct_ind_c == 2 && compute_wrote_since_enc && (ind_c_saw_barrier || (cur_cpipe && cur_cpipe != o[8]))) {
+                        if (direct_indirect_mode == 2 && (compute_wrote_since_enc || compute_dirty)
+                            && (ind_c_saw_barrier || cur_cpipe != o[8])) {
                             END_COMPUTE
                             COMPUTE
                             atomic_fetch_add(&ind_direct_splits, 1);
                         }
                         off = o[2];
-                        // Once per run of these (dic_run), as the clamp path orders a whole run once: a title barrier
-                        // stands between a dispatch that writes arguments and the one that reads them.
-                        if (compute_dirty && !dic_run) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                        dic_run = 1;
+                        // Order the argument fetch once per uninterrupted run. A bridge
+                        // command such as a UAV clear can also write the next record.
+                        if (compute_dirty && !previous_direct_indirect) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
                     } else if (clamped_at && clamped_at[k]) {
                         off = clamped_at[k];
                     } else if (scratch && clamped_at) {
@@ -9902,6 +9898,7 @@ static NTSTATUS submit(void *p)
                     for (u64 r = 0; r < records; r++)
                         [compute dispatchThreadgroupsWithIndirectBuffer:args_buf indirectBufferOffset:off + 20 * r
                                                  threadsPerThreadgroup:MTLSizeMake(o[13], o[14], o[15])];
+                    direct_indirect_run = direct;
                     compute_dirty = 1;
                     compute_wrote_since_enc = 1;
                     break;
@@ -10034,7 +10031,6 @@ static NTSTATUS submit(void *p)
                         || (gt_enabled() == 4 && gt_cur && gt_cur->kind == 0 && gt_cur->pipe && gt_cur->pipe != o[0]))) END_COMPUTE
                 FP_COUNT(o[0]);
                 want_conc = serial_compute == 1 && conc_n && conc_pipe(o[0]);
-                dic_run = 0;
                 // VICTORY_METAL_CONCURRENT_RUN=<n>: a run of n or more dispatches (with barriers between, which are kept) that
                 // would start a compute encoder goes to a concurrent one; shorter runs stay serial.
                 static int run_min = -1;
@@ -10096,7 +10092,6 @@ static NTSTATUS submit(void *p)
                 break;
             case K_BARRIER:
                 pair_bar = 1; enc_bar = 1; rf_bar = 1;
-                dic_run = 0;
                 if (compute && rf_c_relaxed) { rf_rc_ended++; END_COMPUTE }  // VICTORY_METAL_RELAX_FENCE=4
                 // Inside a compute encoder or a render pass, a memory barrier;
                 // skip redundant barriers with no intervening work (new encoders

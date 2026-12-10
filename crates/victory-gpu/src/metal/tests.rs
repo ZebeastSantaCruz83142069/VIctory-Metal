@@ -861,9 +861,9 @@ fn gpu_written_arguments_drive_indirect_dispatch_in_one_submission() {
 /// their arguments written by a dispatch earlier in the same submission:
 /// the kind `VICTORY_METAL_DIRECT_INDIRECT_COMPUTE` runs from the title's own
 /// arguments. Memory holds zeros at the submit, so a dispatch that fetched
-/// its arguments before the producer ran would run no group; 64 rounds, each
-/// twice in one submission, must count 3 + 4 + 5 groups. It passes with the
-/// switch off (clamped copies) and is the check of each value of it.
+/// its arguments before the producer ran would run no group. A bridge-side
+/// UAV clear writes one more record immediately after each indirect run. Both
+/// the clamped path and direct modes must count 3 + 4 + 5 + 1 groups.
 #[cfg(victory_dxc_metal)]
 #[test]
 fn gpu_written_single_record_uncounted_indirect_dispatch_in_one_submission() {
@@ -885,12 +885,24 @@ fn gpu_written_single_record_uncounted_indirect_dispatch_in_one_submission() {
                 let what = stream::Indirect::Dispatch { pipeline: consumer.handle, threads: consumer.threads, heaps: (0, 0), arguments: &output };
                 list.indirect(what, (wrapped.handle, off), 16, 1, None, 1 << 20);
             }
+            // The producer does not touch this record. Start from zero on both
+            // passes so an early indirect fetch cannot see the previous clear.
+            list.clear_uav(0, wrapped.handle, 0x40, 3, 0, [1; 4]);
+            let what = stream::Indirect::Dispatch {
+                pipeline: consumer.handle,
+                threads: consumer.threads,
+                heaps: (0, 0),
+                arguments: &output,
+            };
+            list.indirect(what, (wrapped.handle, 0x40), 16, 1, None, 1 << 20);
+            list.barrier();
+            list.clear_uav(0, wrapped.handle, 0x40, 3, 0, [0; 4]);
             list.barrier();
         }
         let serial = m.submit(&mut list).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
         assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish in round {round}");
         assert_eq!(m.errors(), before, "a command buffer ended in an error in round {round}");
-        assert_eq!(memory.words()[0x200 / 4], 12, "round {round}: 3 + 4 + 5 groups from arguments the GPU wrote");
+        assert_eq!(memory.words()[0x200 / 4], 13, "round {round}: 3 + 4 + 5 + 1 groups from arguments the GPU wrote");
     }
     m.release(wrapped.handle);
     m.release(producer.handle);
