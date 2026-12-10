@@ -7650,15 +7650,15 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
         if (light_ab) fprintf(stderr, "victory_metal: VICTORY_METAL_AB=%d:light: the stand-in light's%s%s%s turn each phase\n", ab_period(),
                               extra[@"WIDE"] ? " WIDE" : "", extra[@"SHINE"] ? " SHINE" : "",
                               off_extra.count ? " and the air's bound (VICTORY_AMBIENT_AIR)" : "");
+        // Keep the math mode the same in the baseline and reuse pipelines.
+        // The running mean checks for nonfinite values by their bits.
+        const char *safe_math_env = getenv("VICTORY_AMBIENT_SAFE_MATH");
+        const int safe_math = safe_math_env && strcmp(safe_math_env, "1") == 0;
         static NSString *names[7] = {@"ambient_keep", @"ambient_mean", @"ambient_place", @"ambient_gather", @"ambient_raise", @"ambient_air", @"ambient_hold"};
         for (int variant = 0; variant < (light_ab ? 2 : 1); variant++) {
             NSMutableDictionary<NSString *, NSObject *> *macros = ambient_macros ? [ambient_macros mutableCopy] : [NSMutableDictionary new];
             if (variant == 0) [macros addEntriesFromDictionary:extra];
             else [macros addEntriesFromDictionary:off_extra];
-            // mac: fast math, as these kernels have run here ; their NaN checks read
-            // the bits. VICTORY_AMBIENT_SAFE_MATH=1: exact math, as WinMac compiles them.
-            static int safe_math = -1;
-            if (safe_math < 0) { const char *v = getenv("VICTORY_AMBIENT_SAFE_MATH"); safe_math = v && strcmp(v, "1") == 0; }
             MTLCompileOptions *ambient_options = nil;
             if (macros.count || safe_math) {
                 ambient_options = [MTLCompileOptions new];
@@ -7689,7 +7689,7 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
             id<MTLComputePipelineState> (^build)(NSDictionary<NSString *, NSObject *> *, NSString *) = ^(NSDictionary<NSString *, NSObject *> *macros, NSString *name) {
                 MTLCompileOptions *o = [MTLCompileOptions new];
                 o.preprocessorMacros = macros;
-                o.mathMode = MTLMathModeSafe;
+                if (safe_math) o.mathMode = MTLMathModeSafe;
                 NSError *err = nil;
                 id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:AMBIENT_SOURCE] options:o error:&err];
                 id<MTLFunction> f = [l newFunctionWithName:name];
