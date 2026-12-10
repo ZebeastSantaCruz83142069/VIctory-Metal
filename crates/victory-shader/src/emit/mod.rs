@@ -321,10 +321,14 @@ mod mask_flag_tests;
 #[cfg(test)]
 mod mask_join_tests;
 mod deltas;
+pub mod mesh_cv;
+pub mod mesh_merge;
 mod rect;
 pub use container::sign as sign_container;
 pub use deltas::{VERTEX_DELTA_TOP, VERTEX_DELTAS, needs_vertex_deltas, vertex_delta_gs};
-pub use rect::{rectangle_gs, right_angle};
+pub use mesh_cv::{CV_SLOT, CvShape, cv_vertex_shader, translate_cv, translate_cv_depth_only};
+pub use mesh_merge::{MERGE_SLOT, MERGE_VERSION, RECORD_NAME, translate_merged, translate_merged_pair};
+pub use rect::{rectangle_gs, right_angle, translate_rect_vs};
 #[cfg(all(test, windows))]
 mod memory_tests;
 #[cfg(test)]
@@ -587,6 +591,12 @@ pub mod host_slot {
 /// The loop limit without an override: 2^14.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 
+/// How many buffer writes `VICTORY_GUARD_STORES=1` (`clean::GUARD_STORES`)
+/// has guarded by their view's size in this process's translations.
+pub fn guarded_stores() -> u64 {
+    lower::guarded_stores()
+}
+
 /// The iteration count after which a translated loop is left, per lane and
 /// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
 ///
@@ -825,6 +835,10 @@ pub struct Options {
     /// writable view has one level, so it is the same query. The shader
     /// cache keys on it.
     pub uav_size_level0: bool,
+    /// Single-channel `image_sample_lz` of 2D views read as a gather of the 2x2 texels around the point and their
+    /// minimum: what a minimum-reduction bilinear sampler returns, made by hand where the host ignores reduction
+    /// (`lower::Mac::min_gather`). Set per program by the caller; the shader cache keys on it.
+    pub min_gather_samples: bool,
     /// With [`Options::halves_exchange`]: a program whose hand-overs sit
     /// in code only some lanes run (behind an early-out, inside `if`
     /// bodies) is translated with those skips left out, every lane walking
@@ -858,6 +872,17 @@ pub struct Options {
     /// on the midpoint of two f16s (one f16 ulp; `lower::host16` says when).
     /// The shader cache keys on it. Mac.
     pub f16_host: bool,
+    /// f16 additions, subtractions, multiplications and multiply-adds as native
+    /// binary16 arithmetic where the program rounds to nearest even
+    /// (`lower::native16`; `VICTORY_NATIVE_F16=1`): exact where the host's
+    /// binary16 ALU rounds once to nearest even and keeps denormals (an M1
+    /// Max does). The shader cache keys on it. Mac.
+    pub native_f16: bool,
+    /// Shorter exact f16 roundings (`lower::f16_lean`; `VICTORY_F16_LEAN=1`):
+    /// the nearest-even narrowing done by an f32 addition, and the fused
+    /// `v_fma_f16` through a round-to-odd sum. The same bits. The shader cache
+    /// keys on it. Mac.
+    pub f16_lean: bool,
     /// Quad permutations of pixel and mesh programs (DPP `quad_perm`,
     /// `ds_swizzle_b32` within the quad) as one `QuadOp` where the pattern
     /// swaps lanes across X, Y or the diagonal, one `QuadReadLaneAt` where
@@ -1054,6 +1079,42 @@ pub mod clean {
     pub const LOADS: u32 = super::bitcode::opt::LOADS;
     /// Every pass.
     pub const ALL: u32 = super::bitcode::opt::ALL;
+    /// Not a pass: float minimums and maximums lowered as the host's own
+    /// (`lower::Mac::loose_minmax`, `VICTORY_LOOSE_MINMAX=1`). It rides in
+    /// [`Options::shader_clean`](super::Options::shader_clean), which the
+    /// shader cache keys on, so a translation made with it is kept apart;
+    /// the passes leave the bit out.
+    pub const LOOSE_MINMAX: u32 = 1 << 16;
+    /// Not a pass: medians of three as the host's minimums and maximums too
+    /// (`lower::Mac::loose_med3`, `VICTORY_LOOSE_MINMAX=2`), keyed apart from
+    /// [`LOOSE_MINMAX`] alone.
+    pub const LOOSE_MED3: u32 = 1 << 17;
+    /// Not a pass: read boundaries in compute programs, one after every
+    /// `(shader_clean >> READ_BLOCKS_SHIFT) & READ_BLOCKS_MAX` reads
+    /// (`lower::Mac::read_blocks`, `VICTORY_READ_BLOCKS=N`), in the same
+    /// word so the shader cache keys on N.
+    pub const READ_BLOCKS_SHIFT: u32 = 18;
+    pub const READ_BLOCKS_MAX: u32 = 63;
+    pub const READ_BLOCKS: u32 = READ_BLOCKS_MAX << READ_BLOCKS_SHIFT;
+    /// Not a pass: the zero tests of legacy multiplies as the host's float
+    /// compares (`lower::Mac::legacy_fcmp`, `VICTORY_LEGACY_FCMP=1`).
+    pub const LEGACY_FCMP: u32 = 1 << 24;
+    /// Not a pass: thread-group barriers fence UAVs for the group where the
+    /// program needs no device-wide coherence (`lower::Mac::group_fence`,
+    /// `VICTORY_GROUP_FENCE=1`).
+    pub const GROUP_FENCE: u32 = 1 << 25;
+    /// Not a pass: raw and structured buffer writes through heap views only
+    /// inside the view's size (`lower::Mac::guard_stores`,
+    /// `VICTORY_GUARD_STORES=1`).
+    pub const GUARD_STORES: u32 = 1 << 26;
+    /// Not a pass: legacy float multiplies (`v_mul_legacy_f32`,
+    /// `v_mac_legacy_f32`, `v_mad_legacy_f32`) as plain IEEE multiplies, and
+    /// `v_mac_*`/`v_mad_*` fused via `FMad` (`lower::Mac::plain_legacy_mul`,
+    /// `VICTORY_PLAIN_LEGACY_MUL=1`).
+    pub const PLAIN_LEGACY_MUL: u32 = 1 << 27;
+    /// Not a pass: `v_rcp_f32` / `v_rcp_iflag_f32` as `fdiv fast 1.0, a`
+    /// (`lower::Mac::fast_rcp`, `VICTORY_FAST_RCP=1`).
+    pub const FAST_RCP: u32 = 1 << 28;
 }
 
 /// Metal's limit on a mesh shader's outputs per thread group, in bytes
@@ -1572,11 +1633,14 @@ fn emit_form_with(
             lds_order: options.lds_order,
             exchange: options.halves_exchange,
             uav_level0: options.uav_size_level0,
+            min_gather: options.min_gather_samples,
             typed_gap: options.typed_gap,
             walk: options.halves_walk,
             across: options.halves_across,
             wide_loads: options.wide_loads,
             f16_host: options.f16_host,
+            native_f16: options.native_f16,
+            f16_lean: options.f16_lean,
             quad_swap: options.quad_swap,
             bvh_miss: options.bvh_miss,
             descriptor_as_data: options.descriptor_as_data,
@@ -1595,6 +1659,16 @@ fn emit_form_with(
             no_write_marks: options.no_write_marks,
             host_read_marks: options.host_read_marks,
             read_marks_verify: options.host_read_marks && options.read_marks_verify,
+            loose_minmax: options.shader_clean & clean::LOOSE_MINMAX != 0,
+            loose_med3: options.shader_clean & clean::LOOSE_MED3 != 0,
+            read_blocks: ((options.shader_clean & clean::READ_BLOCKS) >> clean::READ_BLOCKS_SHIFT) as u8,
+            legacy_fcmp: options.shader_clean & clean::LEGACY_FCMP != 0,
+            group_fence: options.shader_clean & clean::GROUP_FENCE != 0,
+            guard_stores: options.shader_clean & clean::GUARD_STORES != 0,
+            mesh_cv: mesh_cv::active(),
+            plain_legacy_mul: options.shader_clean & clean::PLAIN_LEGACY_MUL != 0,
+            fast_rcp: options.shader_clean & clean::FAST_RCP != 0,
+            rect_vs: rect::active(),
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {

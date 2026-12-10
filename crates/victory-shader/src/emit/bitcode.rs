@@ -21,6 +21,8 @@ enum TypeDef {
     Void,
     Int(u32),
     Float,
+    /// IEEE binary16 (`half`): only with the native 16-bit flags.
+    Half,
     /// Pointee and address space.
     Ptr(Ty, u32),
     Struct(Option<String>, Vec<Ty>),
@@ -115,6 +117,8 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
+    FpExt = 8,
     Bitcast = 11,
 }
 
@@ -152,6 +156,8 @@ pub(crate) mod pred {
 #[derive(Debug, Clone)]
 enum Op {
     Bin(Bin, V, V),
+    /// Floating-point binary op with LLVM 3.7 FastMathFlags (bits 0..5).
+    BinFast(Bin, V, V, u8),
     Cast(Cast, V),
     Cmp(u8, V, V),
     Select(V, V, V),
@@ -259,6 +265,9 @@ impl Module {
     }
     pub fn float(&mut self) -> Ty {
         self.ty(TypeDef::Float)
+    }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
     }
     pub fn ptr(&mut self, to: Ty) -> Ty {
         self.ty(TypeDef::Ptr(to, 0))
@@ -429,10 +438,21 @@ impl Module {
         let ty = self.type_of(a);
         self.push(block, ty, Op::Bin(op, a, b))
     }
+    pub fn bin_fast(&mut self, block: usize, op: Bin, a: V, b: V, flags: u8) -> V {
+        let ty = self.type_of(a);
+        self.push(block, ty, Op::BinFast(op, a, b, flags))
+    }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
         self.push(block, to, Op::Cast(op, v))
     }
     pub fn cmp(&mut self, block: usize, pred: u8, a: V, b: V) -> V {
+        // An integer compare with a float predicate (`pred::ULT` for
+        // `pred::IULT`) is invalid IR that Apple's converter crashes or
+        // spins on (vbo-mmg1, 8 December): catch it in the tests.
+        debug_assert!(
+            matches!(self.types[self.type_of(a).0 as usize], TypeDef::Int(_) | TypeDef::Ptr(..)) == (pred >= pred::EQ),
+            "compare predicate {pred} does not fit its operands"
+        );
         let t = self.int(1);
         self.push(block, t, Op::Cmp(pred, a, b))
     }
@@ -666,6 +686,21 @@ impl Module {
         self.written_call_blocks(name).len()
     }
 
+    /// Positions of calls in the written instruction stream of a single-block program.
+    #[cfg(test)]
+    pub fn written_call_positions(&self, name: &str) -> Vec<usize> {
+        let plan = self.plan();
+        assert_eq!(plan.layout.len(), 1);
+        self.blocks[plan.layout[0]].body.iter().copied()
+            .filter(|&i| plan.live[i as usize])
+            .enumerate()
+            .filter_map(|(pos, i)| {
+                matches!(&self.insts[i as usize].op, Op::Call(f, _) if self.funcs[*f as usize].name == name)
+                    .then_some(pos)
+            })
+            .collect()
+    }
+
     /// Binary operations `which` that [`Module::write`] writes.
     #[cfg(test)]
     pub fn written_bins(&self, which: Bin) -> usize {
@@ -675,7 +710,7 @@ impl Module {
             .flat_map(|&b| &self.blocks[b].body)
             .filter(|&&i| {
                 plan.live[i as usize]
-                    && matches!(self.insts[i as usize].op, Op::Bin(op, ..) if op == which)
+                    && matches!(self.insts[i as usize].op, Op::Bin(op, ..) | Op::BinFast(op, ..) if op == which)
             })
             .count()
     }
@@ -749,7 +784,7 @@ impl Module {
         // A cycle (a loop's phi) comes back here as other.
         known.insert(v, MadeOf::Other);
         let x = match &self.insts[i as usize].op {
-            Op::Bin(_, a, b) | Op::Cmp(_, a, b) => {
+            Op::Bin(_, a, b) | Op::BinFast(_, a, b, _) | Op::Cmp(_, a, b) => {
                 self.made_of_in(*a, user, known).max(self.made_of_in(*b, user, known))
             }
             Op::Cast(_, a) => self.made_of_in(*a, user, known),
@@ -1046,6 +1081,7 @@ impl Module {
         let d = |x: V| self.describe(x, depth - 1);
         match &self.insts[i as usize].op {
             Op::Bin(b, x, y) => format!("{b:?}({}, {})", d(*x), d(*y)),
+            Op::BinFast(b, x, y, f) => format!("{b:?}[{f:#x}]({}, {})", d(*x), d(*y)),
             Op::Cmp(p, x, y) => format!("Cmp{p}({}, {})", d(*x), d(*y)),
             Op::Cast(c, x) => format!("{c:?}({})", d(*x)),
             Op::Select(c, t, f) => format!("Select({}, {}, {})", d(*c), d(*t), d(*f)),
@@ -1471,6 +1507,7 @@ impl Module {
             match t {
                 TypeDef::Void => w.record(2, &[]),
                 TypeDef::Float => w.record(3, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
                 TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
@@ -1717,6 +1754,7 @@ impl Module {
                 };
                 match &inst.op {
                     Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::BinFast(op, a, b, flags) => w.record(2, &[rel(*a), rel(*b), *op as u64, u64::from(*flags)]),
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
@@ -1874,7 +1912,7 @@ impl Plan {
 /// Calls `f` with every value `op` reads, in operand order.
 fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
     match op {
-        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+        Op::Bin(_, a, b) | Op::BinFast(_, a, b, _) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             f(*a);
             f(*b);
         }

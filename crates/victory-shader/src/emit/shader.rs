@@ -182,6 +182,11 @@ pub(crate) mod flags {
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const INT64: u64 = 1 << 20;
     pub const BARYCENTRICS: u64 = 1 << 22;
+    /// 16-bit types present; with [`NATIVE_LOW_PRECISION`] binary16 and 16-bit
+    /// integers, not minimum precision.
+    pub const LOW_PRECISION: u64 = 1 << 5;
+    /// `UseNativeLowPrecision` (DXC's `-enable-16bit-types`); SFI0 0x40000.
+    pub const NATIVE_LOW_PRECISION: u64 = 1 << 23;
     pub const ATOMIC64_TYPED: u64 = 1 << 27;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
@@ -1107,6 +1112,9 @@ impl Shader {
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
+        }
+        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;

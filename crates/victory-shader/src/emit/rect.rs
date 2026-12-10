@@ -11,8 +11,40 @@
 
 use super::bitcode::{Attr, Bin, Term, V, pred};
 use super::shader::Shader;
+use super::{HostShader, Options};
 use crate::ShaderError;
 use crate::dxbc::{Container, FourCC};
+use std::cell::Cell;
+
+thread_local! {
+    /// Whether this thread is translating a rectangle-list vertex program as a
+    /// plain triangle-list vertex program (`translate_rect_vs`).
+    static ACTIVE: Cell<bool> = const { Cell::new(false) };
+}
+
+struct ActiveRectVs(bool);
+
+impl Drop for ActiveRectVs {
+    fn drop(&mut self) {
+        ACTIVE.set(self.0);
+    }
+}
+
+/// Whether the translation running on this thread lowers a rectangle-list
+/// vertex program directly as a 6-vertex-per-rectangle triangle-list vertex
+/// shader (`lower::Mac::rect_vs`).
+pub(crate) fn active() -> bool {
+    ACTIVE.with(Cell::get)
+}
+
+/// Translates a rectangle-list vertex program (one with no vertex-buffer input
+/// attributes) as a plain triangle-list vertex shader that expands each
+/// 3-corner console rectangle into 2 triangles (6 vertices) directly in the
+/// vertex stage — avoiding MSC's Object+Mesh geometry shader emulation.
+pub fn translate_rect_vs(container: &[u8], options: Options) -> Result<HostShader, ShaderError> {
+    let _active = ActiveRectVs(ACTIVE.replace(true));
+    super::translate_with(container, options)
+}
 
 /// Which of a rectangle's three corners (x and y of each) holds the right
 /// angle: the one opposite the longest side, else (ties, NaN) `1`. The

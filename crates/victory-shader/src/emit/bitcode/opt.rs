@@ -70,6 +70,7 @@ pub const ALL: u32 = MODULE;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
     Bin(u8, V, V),
+    BinFast(u8, V, V, u8),
     Cast(u8, Ty, V),
     Cmp(u8, V, V),
     Select(V, V, V),
@@ -148,7 +149,7 @@ fn resolve(repl: &[Option<V>], mut v: V) -> V {
 /// Replaces every value `op` reads by `f` of it.
 fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     match op {
-        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+        Op::Bin(_, a, b) | Op::BinFast(_, a, b, _) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             *a = f(*a);
             *b = f(*b);
         }
@@ -599,6 +600,7 @@ impl Module {
     fn class(&self, effects: &[Effect], i: u32) -> Effect {
         match &self.insts[i as usize].op {
             Op::Bin(..)
+            | Op::BinFast(..)
             | Op::Cast(..)
             | Op::Cmp(..)
             | Op::Select(..)
@@ -640,6 +642,7 @@ impl Module {
                 };
                 Key::Bin(*op as u8, a, b)
             }
+            Op::BinFast(op, a, b, flags) => Key::BinFast(*op as u8, *a, *b, *flags),
             Op::Cast(op, v) => Key::Cast(*op as u8, inst.ty, *v),
             Op::Cmp(p, a, b) => Key::Cmp(*p, *a, *b),
             Op::Select(c, t, f) => Key::Select(*c, *t, *f),
@@ -1533,6 +1536,17 @@ mod tests {
                                 u64::from(r.to_bits())
                             }
                         }
+                    }
+                    Op::BinFast(op, x, y, _) => {
+                        let (x, y) = (float(eval(&vals, *x)), float(eval(&vals, *y)));
+                        let r = match op {
+                            Bin::Add => x + y,
+                            Bin::Sub => x - y,
+                            Bin::Mul => x * y,
+                            Bin::SDiv => x / y,
+                            _ => panic!("no fast op here"),
+                        };
+                        u64::from(r.to_bits())
                     }
                     Op::Cmp(p, x, y) => {
                         let wide = m.int_bits(m.type_of(*x));

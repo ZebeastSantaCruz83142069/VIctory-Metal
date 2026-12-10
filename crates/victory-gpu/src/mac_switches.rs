@@ -701,11 +701,108 @@ pub(crate) fn shader_clean() -> u32 {
         let on = std::env::var("VICTORY_SHADER_CLEAN").ok();
         let passes = std::env::var("VICTORY_SHADER_CLEAN_PASSES").ok();
         let passes = shader_clean_passes(on.as_deref(), passes.as_deref());
-        if passes != 0 {
+        // `VICTORY_LOOSE_MINMAX=1` rides in the same word (the shader cache
+        // keys on it): float minimums and maximums as the host's own; `=2`
+        // medians of three too (a bit of their own, so translations made
+        // with `=1` are kept apart: the build may pin the translator hash).
+        let loose = std::env::var("VICTORY_LOOSE_MINMAX").ok();
+        let passes = passes | loose_minmax_bits(loose.as_deref());
+        // `VICTORY_READ_BLOCKS=N`: in compute programs a read boundary after
+        // every N image, buffer or global reads (the cache keys on N).
+        let blocks = std::env::var("VICTORY_READ_BLOCKS").ok();
+        let passes = passes | read_blocks_bits(blocks.as_deref());
+        // `VICTORY_LEGACY_FCMP=1`: legacy multiplies' zero tests as the
+        // host's float compares (exact where those read denormals as zero).
+        let passes = passes
+            | if setting(std::env::var("VICTORY_LEGACY_FCMP").ok().as_deref(), false) {
+                victory_shader::emit::clean::LEGACY_FCMP
+            } else {
+                0
+            };
+        let passes = passes
+            | if setting(std::env::var("VICTORY_GROUP_FENCE").ok().as_deref(), false) {
+                victory_shader::emit::clean::GROUP_FENCE
+            } else {
+                0
+            };
+        // `VICTORY_GUARD_STORES=1`: raw and structured buffer writes through
+        // heap views only inside the view (for pipelines converted without
+        // bounds checks, `VICTORY_METAL_NOBOUNDS_AB`).
+        let passes = passes
+            | if setting(std::env::var("VICTORY_GUARD_STORES").ok().as_deref(), false) {
+                victory_shader::emit::clean::GUARD_STORES
+            } else {
+                0
+            };
+        // `VICTORY_PLAIN_LEGACY_MUL=1`: legacy float multiplies as plain IEEE
+        // multiplies and `v_mac_*`/`v_mad_*` fused via FMad.
+        let passes = passes
+            | if setting(std::env::var("VICTORY_PLAIN_LEGACY_MUL").ok().as_deref(), false) {
+                victory_shader::emit::clean::PLAIN_LEGACY_MUL
+            } else {
+                0
+            };
+        // `VICTORY_FAST_RCP=1`: `v_rcp_f32` / `v_rcp_iflag_f32` as `fdiv fast 1.0, a`
+        // so Apple's Metal compiler emits 1-cycle hardware `rcp`.
+        let passes = passes
+            | if setting(std::env::var("VICTORY_FAST_RCP").ok().as_deref(), false) {
+                victory_shader::emit::clean::FAST_RCP
+            } else {
+                0
+            };
+        if passes & victory_shader::emit::clean::FAST_RCP != 0 {
+            tracing::info!("VICTORY_FAST_RCP=1: v_rcp_f32 lowers as fdiv fast 1.0, a (hardware rcp)");
+        }
+        if passes & victory_shader::emit::clean::PLAIN_LEGACY_MUL != 0 {
+            tracing::info!("VICTORY_PLAIN_LEGACY_MUL=1: legacy float multiplies lower as plain multiplies and mac/mad fuse via FMad");
+        }
+        if passes & victory_shader::emit::clean::GUARD_STORES != 0 {
+            tracing::info!("VICTORY_GUARD_STORES=1: raw and structured buffer writes through heap views only inside the view's size");
+        }
+        if passes & victory_shader::emit::clean::GROUP_FENCE != 0 {
+            tracing::info!("VICTORY_GROUP_FENCE=1: thread-group barriers fence UAVs for the group where no device-wide coherence is needed");
+        }
+        if passes & victory_shader::emit::clean::LEGACY_FCMP != 0 {
+            tracing::info!("VICTORY_LEGACY_FCMP=1: legacy multiplies test their operands for zero with float compares");
+        }
+        if passes & victory_shader::emit::clean::READ_BLOCKS != 0 {
+            tracing::info!(
+                every = (passes & victory_shader::emit::clean::READ_BLOCKS) >> victory_shader::emit::clean::READ_BLOCKS_SHIFT,
+                "VICTORY_READ_BLOCKS: compute programs get a read boundary after every N reads (a never-taken store the GPU compiler cannot hoist reads past)"
+            );
+        }
+        if passes & victory_shader::emit::clean::LOOSE_MINMAX != 0 {
+            tracing::info!(
+                medians = passes & victory_shader::emit::clean::LOOSE_MED3 != 0,
+                "VICTORY_LOOSE_MINMAX: float minimums and maximums are the host's own (not exact: denormals kept, +0/-0 either)"
+            );
+        }
+        if passes & victory_shader::emit::clean::ALL != 0 {
             tracing::info!(passes, "VICTORY_SHADER_CLEAN=1: translated modules get the clean-up passes (notmytempo)");
         }
         passes
     })
+}
+
+/// [`shader_clean`]'s read-boundary bits from `VICTORY_READ_BLOCKS`: N in
+/// 1..=63 reads per boundary, else none.
+fn read_blocks_bits(v: Option<&str>) -> u32 {
+    use victory_shader::emit::clean::{READ_BLOCKS_MAX, READ_BLOCKS_SHIFT};
+    match v.map(str::trim).and_then(|v| v.parse::<u32>().ok()) {
+        Some(n) if (1..=READ_BLOCKS_MAX).contains(&n) => n << READ_BLOCKS_SHIFT,
+        _ => 0,
+    }
+}
+
+/// [`shader_clean`]'s loose bits from `VICTORY_LOOSE_MINMAX`: `1` minimums
+/// and maximums, `2` medians of three as well; else none.
+fn loose_minmax_bits(v: Option<&str>) -> u32 {
+    use victory_shader::emit::clean::{LOOSE_MED3, LOOSE_MINMAX};
+    match v.map(str::trim) {
+        Some("1") => LOOSE_MINMAX,
+        Some("2") => LOOSE_MINMAX | LOOSE_MED3,
+        _ => 0,
+    }
 }
 
 /// [`shader_clean`]'s passes from the two variables; 0 (off) unless the
@@ -720,6 +817,79 @@ fn shader_clean_passes(on: Option<&str>, passes: Option<&str>) -> u32 {
         None => v.parse().ok(),
     });
     mask.map_or(all, |m: u32| m & all)
+}
+
+/// Whether a compute pipeline made from shaders `hashes` keeps its bounds
+/// checks under `VICTORY_METAL_NOBOUNDS_AB`: `VICTORY_METAL_NOBOUNDS_SKIP`
+/// names one of them. The bridge also matches that list against each
+/// pipeline's DXIL FNV-1a, but a translation switch changes the DXIL
+/// (`VICTORY_GUARD_STORES` does for every program that writes through a heap
+/// view), so an FNV list goes stale with it; the title's own shader hashes
+/// (as `VICTORY_METAL_PIPE_NAMES=1` logs them) do not.
+pub(crate) fn nobounds_keeps<'a>(hashes: impl Iterator<Item = &'a str>) -> bool {
+    static SKIP: OnceLock<Vec<String>> = OnceLock::new();
+    let skip = SKIP.get_or_init(|| skip_names(std::env::var("VICTORY_METAL_NOBOUNDS_SKIP").ok().as_deref()));
+    let keep = skip_matches(skip, hashes);
+    if let Some(hash) = keep {
+        tracing::info!(shader = hash, "VICTORY_METAL_NOBOUNDS_SKIP: a compute pipeline keeps its bounds checks (its title shader is listed)");
+    }
+    keep.is_some()
+}
+
+/// Bits 33–35 of `GraphicsArgs.kind` for `VICTORY_METAL_NOBOUNDS_GFX_SKIP`:
+/// bit 33 keeps bounds checks on the first (vertex/mesh/object) stage, bit 34
+/// on geometry, and bit 35 on fragment.
+pub(crate) fn nobounds_gfx_keep_bits(first: Option<&str>, geom: Option<&str>, frag: Option<&str>) -> u64 {
+    static SKIP: OnceLock<Vec<String>> = OnceLock::new();
+    let skip = SKIP.get_or_init(|| skip_names(std::env::var("VICTORY_METAL_NOBOUNDS_GFX_SKIP").ok().as_deref()));
+    if skip.is_empty() {
+        return 0;
+    }
+    let mut bits = 0u64;
+    if let Some(h) = first.and_then(|h| skip_matches(skip, std::iter::once(h))) {
+        tracing::info!(shader = h, stage = "first", "VICTORY_METAL_NOBOUNDS_GFX_SKIP: stage keeps its bounds checks");
+        bits |= 1u64 << 33;
+    }
+    if let Some(h) = geom.and_then(|h| skip_matches(skip, std::iter::once(h))) {
+        tracing::info!(shader = h, stage = "geometry", "VICTORY_METAL_NOBOUNDS_GFX_SKIP: stage keeps its bounds checks");
+        bits |= 1u64 << 34;
+    }
+    if let Some(h) = frag.and_then(|h| skip_matches(skip, std::iter::once(h))) {
+        tracing::info!(shader = h, stage = "fragment", "VICTORY_METAL_NOBOUNDS_GFX_SKIP: stage keeps its bounds checks");
+        bits |= 1u64 << 35;
+    }
+    bits
+}
+
+/// The names a skip list holds, lower case.
+fn skip_names(text: Option<&str>) -> Vec<String> {
+    text.unwrap_or("")
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// The first of `hashes` that `skip` names.
+fn skip_matches<'a>(skip: &[String], mut hashes: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    if skip.is_empty() {
+        return None;
+    }
+    hashes.find(|h| skip.iter().any(|s| s.eq_ignore_ascii_case(h)))
+}
+
+#[cfg(test)]
+mod nobounds_skip_tests {
+    use super::{skip_matches, skip_names};
+
+    #[test]
+    fn title_hashes_in_the_skip_list_keep_their_checks() {
+        let skip = skip_names(Some("64872ad41b1e3eb4, 0C028454B58543F0,,"));
+        assert_eq!(skip, ["64872ad41b1e3eb4", "0c028454b58543f0"]);
+        assert_eq!(skip_matches(&skip, ["1111111111111111", "0c028454b58543f0"].into_iter()), Some("0c028454b58543f0"));
+        assert_eq!(skip_matches(&skip, ["17af15c4015cb4b6"].into_iter()), None);
+        assert_eq!(skip_matches(&skip_names(None), ["0c028454b58543f0"].into_iter()), None);
+    }
 }
 
 #[cfg(test)]
@@ -739,6 +909,38 @@ mod shader_clean_tests {
         assert_eq!(shader_clean_passes(Some("1"), Some("0xffff")), all);
         assert_eq!(shader_clean_passes(Some("1"), Some("0")), 0);
     }
+
+    #[test]
+    fn the_loose_switch_names_minimums_and_medians() {
+        use super::loose_minmax_bits;
+        use victory_shader::emit::clean::{ALL, LOOSE_MED3, LOOSE_MINMAX};
+        assert_eq!(loose_minmax_bits(None), 0);
+        assert_eq!(loose_minmax_bits(Some("0")), 0);
+        assert_eq!(loose_minmax_bits(Some(" 1 ")), LOOSE_MINMAX);
+        assert_eq!(loose_minmax_bits(Some("2")), LOOSE_MINMAX | LOOSE_MED3);
+        assert_eq!(loose_minmax_bits(Some("yes")), 0);
+        // Neither is a clean-up pass.
+        assert_eq!((LOOSE_MINMAX | LOOSE_MED3) & ALL, 0);
+    }
+
+    #[test]
+    fn the_read_blocks_switch_keeps_n_in_its_own_bits() {
+        use super::read_blocks_bits;
+        use victory_shader::emit::clean::{ALL, LOOSE_MED3, LOOSE_MINMAX, READ_BLOCKS, READ_BLOCKS_SHIFT};
+        assert_eq!(read_blocks_bits(None), 0);
+        assert_eq!(read_blocks_bits(Some("0")), 0);
+        assert_eq!(read_blocks_bits(Some("64")), 0);
+        assert_eq!(read_blocks_bits(Some("many")), 0);
+        assert_eq!(read_blocks_bits(Some(" 21 ")), 21 << READ_BLOCKS_SHIFT);
+        assert_eq!(read_blocks_bits(Some("63")), READ_BLOCKS);
+        assert_eq!(READ_BLOCKS & (ALL | LOOSE_MINMAX | LOOSE_MED3), 0);
+        use victory_shader::emit::clean::LEGACY_FCMP;
+        assert_eq!(LEGACY_FCMP & (ALL | LOOSE_MINMAX | LOOSE_MED3 | READ_BLOCKS), 0);
+        use victory_shader::emit::clean::{FAST_RCP, GROUP_FENCE, GUARD_STORES, PLAIN_LEGACY_MUL};
+        assert_eq!(GROUP_FENCE & (ALL | LOOSE_MINMAX | LOOSE_MED3 | READ_BLOCKS | LEGACY_FCMP), 0);
+        assert_eq!(PLAIN_LEGACY_MUL & (ALL | LOOSE_MINMAX | LOOSE_MED3 | READ_BLOCKS | LEGACY_FCMP | GROUP_FENCE | GUARD_STORES), 0);
+        assert_eq!(FAST_RCP & (ALL | LOOSE_MINMAX | LOOSE_MED3 | READ_BLOCKS | LEGACY_FCMP | GROUP_FENCE | GUARD_STORES | PLAIN_LEGACY_MUL), 0);
+    }
 }
 
 #[cfg(test)]
@@ -755,6 +957,38 @@ mod wide_load_tests {
         assert!(!shader_opt_wide(Some("31")), "the fork's other bits are not this one");
         assert!(!shader_opt_wide(Some("on")));
     }
+}
+
+/// Whether f16 results take the shorter exact roundings
+/// (`victory_shader::emit::Options::f16_lean`, `lower::f16_lean` there): only
+/// with `VICTORY_F16_LEAN=1`. The same bits as the default forms.
+pub(crate) fn f16_lean() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_F16_LEAN").ok().as_deref(), false);
+        if on {
+            tracing::info!("VICTORY_F16_LEAN=1: f16 narrowing by an f32 addition, fused f16 multiply-adds through a round-to-odd sum");
+        }
+        on
+    })
+}
+
+/// Whether f16 sums, differences, products and multiply-adds are the host's
+/// binary16 arithmetic (`victory_shader::emit::Options::native_f16`,
+/// `lower::native16` there): only with `VICTORY_NATIVE_F16=1`. Exact where the
+/// host's binary16 ALU rounds once to nearest even and keeps denormals:
+/// measured on an M1 Max (2 December 2026, 1M operand triples biased toward
+/// rounding midpoints: fused multiply-add, product and sum 0 wrong), unlike
+/// the conversion `VICTORY_F16_HOST` relies on, which truncates there too.
+pub(crate) fn native_f16() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_NATIVE_F16").ok().as_deref(), false);
+        if on {
+            tracing::info!("VICTORY_NATIVE_F16=1: f16 sums, products and multiply-adds are the host's binary16 arithmetic");
+        }
+        on
+    })
 }
 
 /// From notmytempo (credit ryriiiigh): whether 16-bit float results are the
@@ -1778,6 +2012,174 @@ pub(crate) fn key(
         h.update(b"halves walk");
     }
     *h.finalize().as_bytes()
+}
+
+/// Per-shader translation option overrides (`VICTORY_*_PROGRAMS`, off by default).
+/// Applied in `pipeline::translate` before `shader_cache::host_shader_with` so
+/// `shader_cache.rs` bytes stay unchanged and warm caches for all other shaders
+/// are preserved.
+#[cfg(windows)]
+pub(crate) fn program_options_override(container: &[u8]) -> Option<victory_shader::emit::Options> {
+    struct Lists {
+        halves_across: Vec<String>,
+        halves_exact: Vec<String>,
+        halves_order: Vec<String>,
+        read_blocks: Option<(u32, Vec<String>)>,
+        wide_loads: Vec<String>,
+        f16_host: Vec<String>,
+        native_f16: Vec<String>,
+        bvh_miss: Vec<String>,
+        plain_legacy_mul_only: Vec<String>,
+        plain_legacy_mul_skip: Vec<String>,
+        fast_rcp_only: Vec<String>,
+        fast_rcp_skip: Vec<String>,
+        any: bool,
+    }
+    fn parse_hashes(var: &str) -> Vec<String> {
+        std::env::var(var)
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect()
+    }
+    fn parse_read_blocks() -> Option<(u32, Vec<String>)> {
+        let raw = std::env::var("VICTORY_READ_BLOCKS_PROGRAMS").ok()?;
+        let (n_str, rest) = raw.trim().split_once(':')?;
+        let n = n_str.trim().parse::<u32>().ok()?;
+        if !(1..=victory_shader::emit::clean::READ_BLOCKS_MAX).contains(&n) {
+            return None;
+        }
+        let hashes: Vec<String> = rest
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect();
+        (!hashes.is_empty()).then_some((n, hashes))
+    }
+    static LISTS: OnceLock<Lists> = OnceLock::new();
+    let l = LISTS.get_or_init(|| {
+        let halves_across = parse_hashes("VICTORY_HALVES_ACROSS_PROGRAMS");
+        let halves_exact = parse_hashes("VICTORY_HALVES_EXACT_PROGRAMS");
+        let halves_order = parse_hashes("VICTORY_HALVES_ORDER_PROGRAMS");
+        let read_blocks = parse_read_blocks();
+        let wide_loads = parse_hashes("VICTORY_WIDE_LOADS_PROGRAMS");
+        let f16_host = parse_hashes("VICTORY_F16_HOST_PROGRAMS");
+        let native_f16 = parse_hashes("VICTORY_NATIVE_F16_PROGRAMS");
+        let bvh_miss = parse_hashes("VICTORY_BVH_MISS_PROGRAMS");
+        let plain_legacy_mul_only = parse_hashes("VICTORY_PLAIN_LEGACY_MUL_PROGRAMS");
+        let plain_legacy_mul_skip = parse_hashes("VICTORY_PLAIN_LEGACY_MUL_SKIP");
+        let fast_rcp_only = parse_hashes("VICTORY_FAST_RCP_PROGRAMS");
+        let fast_rcp_skip = parse_hashes("VICTORY_FAST_RCP_SKIP");
+        let any = !halves_across.is_empty()
+            || !halves_exact.is_empty()
+            || !halves_order.is_empty()
+            || read_blocks.is_some()
+            || !wide_loads.is_empty()
+            || !f16_host.is_empty()
+            || !native_f16.is_empty()
+            || !bvh_miss.is_empty()
+            || !plain_legacy_mul_only.is_empty()
+            || !plain_legacy_mul_skip.is_empty()
+            || !fast_rcp_only.is_empty()
+            || !fast_rcp_skip.is_empty();
+        if any {
+            tracing::info!(
+                across = halves_across.len(),
+                exact = halves_exact.len(),
+                order = halves_order.len(),
+                read_blocks = ?read_blocks.as_ref().map(|(n, v)| (*n, v.len())),
+                wide_loads = wide_loads.len(),
+                f16_host = f16_host.len(),
+                native_f16 = native_f16.len(),
+                bvh_miss = bvh_miss.len(),
+                plain_legacy_mul_only = plain_legacy_mul_only.len(),
+                plain_legacy_mul_skip = plain_legacy_mul_skip.len(),
+                fast_rcp_only = fast_rcp_only.len(),
+                fast_rcp_skip = fast_rcp_skip.len(),
+                "per-program shader option overrides active (warm cache preserved for other shaders)"
+            );
+        }
+        Lists {
+            halves_across,
+            halves_exact,
+            halves_order,
+            read_blocks,
+            wide_loads,
+            f16_host,
+            native_f16,
+            bvh_miss,
+            plain_legacy_mul_only,
+            plain_legacy_mul_skip,
+            fast_rcp_only,
+            fast_rcp_skip,
+            any,
+        }
+    });
+    if !l.any {
+        return None;
+    }
+    let hex = blake3::hash(container).to_hex();
+    let h = &hex[..16];
+    let has = |v: &[String]| v.iter().any(|x| x == h);
+    let mut changed = false;
+    let mut opts = crate::shader_cache::runtime_options();
+    if has(&l.halves_across) {
+        opts.halves_across = true;
+        changed = true;
+    }
+    if has(&l.halves_exact) {
+        opts.halves_local = false;
+        opts.halves_shared_lds = false;
+        opts.halves_fast_first = false;
+        opts.halves_across = true;
+        changed = true;
+    }
+    if has(&l.halves_order) {
+        opts.halves_order = true;
+        opts.lds_order = true;
+        changed = true;
+    }
+    if let Some((n, ref list)) = l.read_blocks
+        && has(list)
+    {
+        use victory_shader::emit::clean;
+        opts.shader_clean = (opts.shader_clean & !clean::READ_BLOCKS) | (n << clean::READ_BLOCKS_SHIFT);
+        changed = true;
+    }
+    if has(&l.wide_loads) {
+        opts.wide_loads = true;
+        changed = true;
+    }
+    if has(&l.f16_host) {
+        opts.f16_host = true;
+        changed = true;
+    }
+    if has(&l.native_f16) {
+        opts.native_f16 = true;
+        changed = true;
+    }
+    if has(&l.bvh_miss) {
+        opts.bvh_miss = true;
+        changed = true;
+    }
+    if has(&l.plain_legacy_mul_only) {
+        opts.shader_clean |= victory_shader::emit::clean::PLAIN_LEGACY_MUL;
+        changed = true;
+    }
+    if has(&l.plain_legacy_mul_skip) {
+        opts.shader_clean &= !victory_shader::emit::clean::PLAIN_LEGACY_MUL;
+        changed = true;
+    }
+    if has(&l.fast_rcp_only) {
+        opts.shader_clean |= victory_shader::emit::clean::FAST_RCP;
+        changed = true;
+    }
+    if has(&l.fast_rcp_skip) {
+        opts.shader_clean &= !victory_shader::emit::clean::FAST_RCP;
+        changed = true;
+    }
+    changed.then_some(opts)
 }
 
 #[cfg(test)]

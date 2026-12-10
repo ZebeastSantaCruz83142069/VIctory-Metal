@@ -18,6 +18,11 @@
 
 // mac: `VICTORY_AB`, one switch flipped while the game runs; plain std,
 // so its tests run everywhere.
+// Condition variable waits a lost wake cannot hold forever (VICTORY_CV_SLICES; from the
+// VIctory-macOS M1 Max work). Plain std, so its tests run everywhere.
+pub mod cv;
+#[cfg(windows)]
+mod cv_cache;
 mod ab;
 #[cfg(windows)]
 mod ambient;
@@ -116,6 +121,7 @@ mod native_format_reads;
 // over it; plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod native_write_dests;
+#[cfg(windows)]
 pub(crate) mod metal;
 pub mod object;
 pub mod pipeline;
@@ -136,6 +142,12 @@ mod ranges;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod ray_skip;
+// Its rules are plain std, so their tests run everywhere.
+#[cfg(any(windows, test))]
+mod uav_watch;
+// mac: `VICTORY_SHADER_NAMES=1`, log only; plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod shader_names;
 #[cfg(any(windows, test))]
 mod recent;
 // Its rules are plain std, so their tests run everywhere.
@@ -149,6 +161,8 @@ pub mod root;
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
+mod shader_ab;
+mod stream_times;
 #[cfg(windows)]
 mod shadow;
 #[cfg(any(windows, test))]

@@ -8,7 +8,9 @@
 //! stream directly into Metal command buffers and `CAMetalLayer`.
 
 mod bridge;
+pub(crate) mod fault_scan;
 pub(crate) mod format;
+pub(crate) mod gamemv;
 pub(crate) mod memory;
 pub(crate) mod pages;
 pub(crate) mod queue;
@@ -114,6 +116,7 @@ fn make() -> Result<Metal, String> {
     crate::alpha_light::announce();
     crate::exposure_rate::announce();
     crate::texback::announce();
+    fault_scan::start();
     Ok(Metal { bridge, presenting: Mutex::new(Presenting::default()) })
 }
 
@@ -213,8 +216,15 @@ impl Metal {
     /// A compute pipeline from a DXIL container that carries its root
     /// signature.
     pub(crate) fn compute_pipeline(&self, dxil: &[u8]) -> Result<ComputePipeline, String> {
+        self.title_compute_pipeline(dxil, false)
+    }
+
+    /// [`Self::compute_pipeline`] for a title pipeline: with `keep_checks`
+    /// (`VICTORY_METAL_NOBOUNDS_SKIP` names one of its title shaders) it gets
+    /// no twin without bounds checks.
+    pub(crate) fn title_compute_pipeline(&self, dxil: &[u8], keep_checks: bool) -> Result<ComputePipeline, String> {
         let mut a = PipelineArgs {
-            kind: 0,
+            kind: if keep_checks { bridge::KEEP_BOUNDS_CHECKS } else { 0 },
             dxil: dxil.as_ptr() as u64,
             len: dxil.len() as u64,
             ok: 0,
@@ -242,6 +252,7 @@ impl Metal {
         fragment: Option<&[u8]>,
         targets: &RenderTargets,
         inputs: &[VertexInput],
+        keep_bits: u64,
     ) -> Result<RenderPipeline, String> {
         let mut input = [VertexInput::default(); 16];
         for (to, from) in input.iter_mut().zip(inputs) {
@@ -254,7 +265,7 @@ impl Metal {
         };
         let mesh = kind == 2;
         let mut a = bridge::GraphicsArgs {
-            kind,
+            kind: kind | (keep_bits & (0xfu64 << 32)),
             first: first.as_ptr() as u64,
             first_len: first.len() as u64,
             geometry: geometry.map_or(0, |g| g.as_ptr() as u64),
@@ -399,6 +410,53 @@ struct Presenting {
     cpu_ns: u64,
     since: Option<Instant>,
     size: (u64, u64),
+    /// mac: the last present, the longest frame since the last report, and
+    /// each frame's time when `VICTORY_FRAME_TIMES` is set (for p95/p99 over
+    /// a benchmark's frames, which 5 s means hide).
+    last: Option<Instant>,
+    longest_ns: u64,
+    times_ms: Vec<f32>,
+    /// The counters at the last present (`VICTORY_METAL_SLOW_FRAME_MS`).
+    counters: Counters,
+}
+
+/// Running sums whose growth over one frame the slow-frame line reports.
+#[derive(Default, Clone, Copy)]
+struct Counters {
+    gpu_ns: u64,
+    upload_ns: u64,
+    wait_us: u64,
+    pipelines: u64,
+    wraps: u64,
+}
+
+impl Counters {
+    fn now() -> Counters {
+        Counters {
+            gpu_ns: GPU_NS.load(Ordering::Relaxed),
+            upload_ns: queue::upload_ns(),
+            wait_us: crate::stream_times::waited_total_us(),
+            pipelines: crate::pipeline::metal::made().iter().sum(),
+            wraps: memory::wrap_epoch(),
+        }
+    }
+}
+
+/// mac: `VICTORY_METAL_SLOW_FRAME_MS=<ms>` (off by default): a line for each
+/// frame that took at least that long, with what happened during it, in ns.
+fn slow_frame_ns() -> Option<u64> {
+    static SET: OnceLock<Option<u64>> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let ms: u64 = std::env::var("VICTORY_METAL_SLOW_FRAME_MS").ok()?.trim().parse().ok()?;
+        (ms > 0).then(|| ms.saturating_mul(1_000_000))
+    })
+}
+
+/// mac: `VICTORY_FRAME_TIMES=1` adds every frame's time (present to present,
+/// ms) to the frame line.
+fn frame_times_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_FRAME_TIMES").is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off")))
 }
 
 /// How often the frame line is written.
@@ -420,19 +478,50 @@ impl Metal {
 
     /// Shows title frame `frame`, whose shown plane is `size` (width,
     /// height) when known, in VIctory's window.
-    pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, overlay: Handle) {
+    pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, overlay: Handle, diagnostic: [Handle; 2]) {
         let mut p = self.presenting.lock().unwrap_or_else(|e| e.into_inner());
         if p.window.is_none() && !self.find_layer(&mut p, size) {
             return;
         }
         HAS_LAYER.store(true, Ordering::Release);
-        let mut args = PresentArgs { frame, refit: u64::from(frame % REFIT == 0), texture, overlay, ..Default::default() };
+        let mut args = PresentArgs { frame, refit: u64::from(frame % REFIT == 0), texture, overlay, velocity: diagnostic[0], depth: diagnostic[1], ..Default::default() };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Present, &mut args) };
         let now = Instant::now();
         let since = *p.since.get_or_insert(now);
+        if let Some(last) = p.last.replace(now) {
+            let ns = (now - last).as_nanos() as u64;
+            p.longest_ns = p.longest_ns.max(ns);
+            if frame_times_on() {
+                p.times_ms.push(ns as f32 / 1e6);
+            }
+            if let Some(slow) = slow_frame_ns() {
+                let (was, at) = (p.counters, Counters::now());
+                if ns >= slow {
+                    let took = ns as f64 / 1e6;
+                    // The GPU's time of the command buffers that finished during this frame.
+                    let gpu = at.gpu_ns.saturating_sub(was.gpu_ns) as f64 / 1e6;
+                    let upload = at.upload_ns.saturating_sub(was.upload_ns) as f64 / 1e6;
+                    let present = args.cpu_ns as f64 / 1e6;
+                    let wait = at.wait_us.saturating_sub(was.wait_us) as f64 / 1e3;
+                    tracing::info!(
+                        frame,
+                        took_ms = format_args!("{took:.1}"),
+                        gpu_ms = format_args!("{gpu:.1}"),
+                        upload_ms = format_args!("{upload:.1}"),
+                        present_ms = format_args!("{present:.1}"),
+                        pipeline_wait_ms = format_args!("{wait:.1}"),
+                        pipelines_made = at.pipelines.saturating_sub(was.pipelines),
+                        wraps_added = at.wraps.saturating_sub(was.wraps),
+                        "metal: slow frame"
+                    );
+                }
+                p.counters = at;
+            }
+        }
         p.frames += 1;
         p.cpu_ns += args.cpu_ns;
+        crate::pipeline::metal::cv_latch();
         if args.ok != 0 {
             p.size = (args.width, args.height);
         }
@@ -443,9 +532,23 @@ impl Metal {
             FRAME_NS.store((seconds * 1e9 / frames) as u64, Ordering::Relaxed);
             let gpu_ms = GPU_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             let upload_ms = queue::take_upload_ns() as f64 / 1e6 / frames;
-            let (bytes, wraps, ..) = memory::counts();
+            // Both sums start again from 0.
+            (p.counters.gpu_ns, p.counters.upload_ns) = (0, 0);
+            let (bytes, wraps, refused, crossings, misses) = memory::counts();
+            memory::sites::report();
+            crate::stream_times::report(frames);
+            crate::shader_ab::report();
+            // `VICTORY_GUARD_STORES=1`: that the translations guard writes.
+            let guarded = victory_shader::emit::guarded_stores();
+            if guarded > 0 {
+                tracing::info!(guarded, "VICTORY_GUARD_STORES: buffer writes guarded by their view's size in the translations so far");
+            }
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
+            crate::ray_skip::log(frames);
+            crate::uav_watch::log(frames);
+            let times = std::mem::take(&mut p.times_ms);
+            let times = times.iter().map(|t| format!("{t:.1}")).collect::<Vec<_>>().join(" ");
             tracing::info!(
                 frame,
                 fps = format_args!("{:.2}", frames / seconds),
@@ -453,15 +556,24 @@ impl Metal {
                 gpu_ms = format_args!("{gpu_ms:.1}"),
                 upload_ms = format_args!("{upload_ms:.1}"),
                 present_ms = format_args!("{:.2}", p.cpu_ns as f64 / 1e6 / frames),
+                longest_ms = format_args!("{:.1}", p.longest_ns as f64 / 1e6),
                 drawable = format_args!("{}x{}", p.size.0, p.size.1),
                 wrapped_mib = bytes >> 20,
                 wraps,
+                wraps_refused = refused,
+                crossings,
+                misses,
                 pipelines = ?crate::pipeline::metal::made(),
+                mesh_twins = ?crate::pipeline::metal::cv_made(),
+                mesh_twin_gate = ?crate::pipeline::metal::cv_gate_counts(),
+                mesh_twin_sync = ?crate::pipeline::metal::cv_sync_counts(),
+                mesh_twin_us = ?crate::pipeline::metal::cv_phase_us(),
                 gpu_errors = self.errors(),
                 completed = self.completed(),
+                times_ms = %times,
                 "metal frame summary"
             );
-            (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
+            (p.frames, p.cpu_ns, p.since, p.longest_ns) = (0, 0, Some(now), 0);
         }
     }
 

@@ -6,6 +6,68 @@
 use super::*;
 
 impl Lower<'_> {
+    /// Whether every descriptor `src` may be is one read from memory (a
+    /// heap or table descriptor, [`Source::Loaded`], [`Source::Fetched`]):
+    /// the host keeps such a view's size. Root descriptors have none.
+    fn heap_view(src: &Source) -> bool {
+        match src {
+            Source::Loaded { .. } | Source::Fetched { .. } => true,
+            Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } => {
+                !args.is_empty() && args.iter().all(Self::heap_view)
+            }
+            Source::LanePhi { args, .. } => {
+                args.iter().any(Option::is_some) && args.iter().flatten().all(Self::heap_view)
+            }
+            Source::Built { .. } | Source::Constant(_) => false,
+        }
+    }
+
+    /// Mac ([`Mac::guard_stores`], `VICTORY_GUARD_STORES=1`): `guard`
+    /// joined with `last` (the write's last element, or byte of a raw view)
+    /// below the size of the heap view `h` (`getDimensions`), so a write
+    /// past its view is dropped as the console drops one past its records.
+    /// The converter's bounds checks do that; a pipeline converted without
+    /// them (`VICTORY_METAL_NOBOUNDS_AB`, for the speed of its reads) would
+    /// otherwise write into the title memory beside the view. `first` (raw
+    /// views: the first byte) also has to be at most `last` (no wrap).
+    fn store_in_view(
+        &mut self,
+        src: &Source,
+        h: V,
+        first: Option<V>,
+        last: V,
+        guard: Option<V>,
+    ) -> Option<V> {
+        if !self.x.mac.guard_stores || !Self::heap_view(src) {
+            return guard;
+        }
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+        let mip = self.s.m.undef(i32t);
+        let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+        let size = self.s.m.extract(c, d, 0);
+        let mut inside = self.s.m.cmp(c, pred::IULT, last, size);
+        if let Some(first) = first {
+            let no_wrap = self.s.m.cmp(c, pred::IULE, first, last);
+            inside = self.s.m.bin(c, Bin::And, inside, no_wrap);
+        }
+        mac::note_guarded_store();
+        Some(match guard {
+            Some(g) => self.s.m.bin(c, Bin::And, g, inside),
+            None => inside,
+        })
+    }
+
+    /// [`Self::store_in_view`] for `bytes` bytes at byte `off` of a raw view.
+    fn raw_store_in_view(&mut self, src: &Source, h: V, off: V, bytes: u32, guard: Option<V>) -> Option<V> {
+        if !self.x.mac.guard_stores || !Self::heap_view(src) {
+            return guard;
+        }
+        let more = self.s.m.i32(bytes.saturating_sub(1));
+        let last = self.s.m.bin(self.cur, Bin::Add, off, more);
+        self.store_in_view(src, h, Some(off), last, guard)
+    }
     /// A 32-bit typed load through independently annotated float and integer
     /// handles. The view's format is dynamic, so the overloads must be in
     /// mutually exclusive branches: executing `bufferLoad.i32` on a float view
@@ -438,6 +500,11 @@ impl Lower<'_> {
                 Some(v) if returns => self.i32_of(v)?,
                 _ => self.s.m.i32(0),
             };
+            // Mac (`VICTORY_GUARD_STORES=1`): only inside the view.
+            let guard = match index {
+                Some(index) => self.store_in_view(src, h, None, index, guard),
+                None => self.raw_store_in_view(src, h, coords[0], 4, guard),
+            };
             let at = self.begin_guarded(guard);
             if self.device_sync && returns {
                 self.barrier_with(self.cur, 2);
@@ -493,6 +560,7 @@ impl Lower<'_> {
             let all = self.s.m.i32(u32::MAX);
             let keep = self.s.m.bin(c, Bin::Xor, mask, all);
             let (h, at) = self.raw_view(site, src, at, 4, (11 | u, 0), true, coherent, guard)?;
+            let guard = self.raw_store_in_view(src, h, at, 4, guard);
             let begin = self.begin_guarded(guard);
             for (op, v) in [(1, keep), (2, x)] {
                 let args = [h, self.s.m.i32(op), at, iu, iu, v];
@@ -692,6 +760,13 @@ impl Lower<'_> {
             if !typed {
                 args.push(self.s.m.i32(4));
             }
+            // Mac (`VICTORY_GUARD_STORES=1`): raw and structured writes only
+            // inside the view (typed views are native texture buffers).
+            let guard = match (typed, index) {
+                (true, _) => guard,
+                (false, Some(index)) => self.store_in_view(src, args[0], None, index, guard),
+                (false, None) => self.raw_store_in_view(src, args[0], byte, 4 * count, guard),
+            };
             let at = self.begin_guarded(guard);
             let void = self.s.t.void;
             self.s.op(self.cur, name, Attr::NoUnwind, void, op, &args);

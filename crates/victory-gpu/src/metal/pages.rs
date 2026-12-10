@@ -81,6 +81,7 @@ impl Ours {
         match m.wrap(at, bytes) {
             Some(w) => Some(Ours { at, handle: w.handle, gpu: w.gpu }),
             None => {
+                tracing::warn!(bytes, at = format_args!("{:#x}", at as usize), "metal: a table of ours could not be wrapped");
                 // SAFETY: ours, unused.
                 unsafe { VirtualFree(at.cast(), 0, MEM_RELEASE) };
                 None
@@ -472,6 +473,70 @@ pub(crate) fn add_pair(gpu: u64, len: u64) -> Option<u32> {
         t.pair(id, gpu, len);
     }
     Some(id)
+}
+
+/// `VICTORY_METAL_FAULT_SCAN`: the page-table pairs whose GPU range holds `addr`, else the nearest below it, and
+/// the page entries of the title address each would stand for.
+pub(crate) fn fault_lines(addr: u64, out: &mut Vec<String>) {
+    let o = owners();
+    let mut inside = Vec::new();
+    let mut below: Option<(u64, u32, Named)> = None;
+    let mut live = 0usize;
+    for (id, n) in o.ids.iter().enumerate() {
+        let Some(n) = *n else { continue };
+        live += 1;
+        if n.gpu == 0 {
+            continue;
+        }
+        if addr >= n.gpu && addr < n.gpu + n.len {
+            inside.push((id as u32, n));
+        } else if n.gpu + n.len <= addr {
+            let d = addr - (n.gpu + n.len);
+            if below.is_none_or(|(bd, ..)| d < bd) {
+                below = Some((d, id as u32, n));
+            }
+        }
+    }
+    let entry_of = |o: &Owners, va: u64| -> String {
+        if va == 0 {
+            return "a span pair (no title address)".into();
+        }
+        let page = va >> PAGE_SHIFT;
+        let region = (page >> 12) as usize;
+        let block = o.level1.get(region).copied().unwrap_or(0);
+        if block == 0 {
+            return format!("page {page:#x}: no block");
+        }
+        let entry = block as usize * BLOCK + (page as usize & (BLOCK - 1));
+        let word = o.owner(entry);
+        format!(
+            "page {page:#x}: owner {}, covered {}, named {:?}",
+            if word == 0 { "none".to_string() } else { format!("id {} ({} bytes)", (word & 0xffff_ffff) - 1, word >> 32) },
+            o.covered(entry),
+            o.named(entry)
+        )
+    };
+    out.push(format!("pairs: {live} live, {} hold the address", inside.len()));
+    for (id, n) in inside.into_iter().take(8) {
+        let meant = n.va.wrapping_add(addr - n.gpu);
+        out.push(format!(
+            "pair {id} HOLDS it: title {:#x}+{:#x} at GPU {:#x}; the address stands for title {meant:#x}: {}",
+            n.va,
+            n.len,
+            n.gpu,
+            entry_of(&*o, if n.va == 0 { 0 } else { meant })
+        ));
+    }
+    if let Some((d, id, n)) = below {
+        let meant = n.va.wrapping_add(addr - n.gpu);
+        out.push(format!(
+            "pair {id} nearest below ({d:#x} past its end): title {:#x}+{:#x} at GPU {:#x}; the address stands for title {meant:#x}: {}",
+            n.va,
+            n.len,
+            n.gpu,
+            entry_of(&*o, if n.va == 0 { 0 } else { meant })
+        ));
+    }
 }
 
 /// Clears a pair slot allocated by [`add_pair`]; returns `true` when the

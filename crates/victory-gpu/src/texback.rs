@@ -68,6 +68,10 @@
 //! With the frame line ([`log`]): textures landed per frame, their
 //! megabytes and milliseconds (part of the frame line's "copying back"
 //! time), the copies recorded and the landings skipped.
+//!
+//! `VICTORY_METAL_TEXBACK_LINEAR=1` lands tightly packed linear Metal
+//! downloads directly from their shared buffer. These downloads already
+//! cover the whole title layout, so the scratch copy and tiling can be skipped.
 
 // The host side is Windows-only; the rules are plain std, so that their
 // tests run everywhere.
@@ -289,7 +293,7 @@ pub(crate) fn remapped(at: usize, len: usize) {
 /// bytes and the microseconds landing took; landings left to a later copy
 /// of the same texture in the submission; skipped as the memory changed
 /// hands, as it was not all committed, as it could not be tiled.
-static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 const RECORDED: usize = 0;
 const LANDED: usize = 1;
 const BYTES: usize = 2;
@@ -298,6 +302,7 @@ const LATER: usize = 4;
 const STALE: usize = 5;
 const UNCOMMITTED: usize = 6;
 const UNTILED: usize = 7;
+const LINEAR: usize = 8;
 
 fn count(what: usize, n: u64) {
     COUNTS[what].fetch_add(n, Ordering::Relaxed);
@@ -305,13 +310,14 @@ fn count(what: usize, n: u64) {
 
 /// The line logged with the frame line, `n` the counts over `frames`
 /// frames.
-fn frame_line(n: [u64; 8], frames: f64) -> String {
+fn frame_line(n: [u64; 9], frames: f64) -> String {
     let per = |i: usize| n[i] as f64 / frames.max(1.0);
     format!(
         "texture copy-back (VICTORY_TEXTURE_BACK): {:.1} textures/frame landed in title memory, \
          {:.2} MB/frame in {:.1} ms/frame (part of the copying back); {:.1}/frame copied on the GPU; \
          per frame {:.1} left to a later copy in the same submission, {:.1} skipped as the title \
-         freed, replaced or remapped the memory, {:.1} as it was not all committed, {:.1} not tiled",
+         freed, replaced or remapped the memory, {:.1} as it was not all committed, {:.1} not tiled; \
+         {:.1} linear downloads landed directly per frame",
         per(LANDED),
         per(BYTES) / 1e6,
         per(MICROS) / 1e3,
@@ -320,6 +326,7 @@ fn frame_line(n: [u64; 8], frames: f64) -> String {
         per(STALE),
         per(UNCOMMITTED),
         per(UNTILED),
+        per(LINEAR),
     )
 }
 
@@ -341,6 +348,33 @@ pub(crate) struct Sub {
     pitch: u32,
     rows: u32,
     depth: u32,
+}
+
+/// The Metal download already contains the complete console layout for a
+/// single linear subresource with no row padding. The full title range must
+/// be covered so padding and other subresources keep their original bytes.
+fn tight_linear_data<'a>(
+    layout: &victory_formats::texture::Layout,
+    subs: &[Sub],
+    mapped: &'a [u8],
+    title_len: usize,
+) -> Option<&'a [u8]> {
+    let [mip] = layout.mips.as_slice() else { return None };
+    let [sub] = subs else { return None };
+    let row_bytes = u64::from(mip.width) * u64::from(layout.desc.element_bytes);
+    if layout.desc.swizzle != victory_formats::texture::Swizzle::LINEAR
+        || layout.slices != 1
+        || mip.depth != 1
+        || sub.depth != 1
+        || sub.rows != mip.height
+        || u64::from(sub.pitch) != row_bytes
+        || row_bytes * u64::from(mip.height) != title_len as u64
+        || layout.size != title_len as u64
+    {
+        return None;
+    }
+    let from = usize::try_from(sub.offset).ok()?;
+    mapped.get(from..from.checked_add(title_len)?)
 }
 
 /// Tiles the subresources `subs` (in subresource order, `mips` per array
@@ -645,7 +679,7 @@ pub(crate) fn land_all(backs: &[Arc<Back>]) {
 /// or its texels cannot be tiled.
 #[cfg(windows)]
 fn land(back: &Back) {
-    land_raw(&back.ticket, &back.layout, back.mips, &back.subs, back.data, back.bytes as usize);
+    land_raw(&back.ticket, &back.layout, back.mips, &back.subs, back.data, back.bytes as usize, false);
 }
 
 #[cfg(windows)]
@@ -656,30 +690,46 @@ fn land_raw(
     subs: &[Sub],
     data: usize,
     bytes: usize,
+    tight_linear: bool,
 ) {
     if !ticket.valid() {
         count(STALE, 1);
         return;
     }
-    let mut tiled = vec![0u8; ticket.end - ticket.at];
-    // The bytes no subresource covers keep the title's; a page not
-    // committed fails the read, and nothing lands.
-    if !crate::host::read_into(ticket.at as *const u8, &mut tiled) {
-        count(UNCOMMITTED, 1);
-        return;
-    }
     // SAFETY: the read-back buffer's persistent mapping, `bytes` long,
     // which the list that has run copied into; the buffer lives with its owner.
     let mapped = unsafe { std::slice::from_raw_parts(data as *const u8, bytes) };
-    if let Err((e, mip, slice)) = tile_all(layout, mips, subs, mapped, &mut tiled) {
-        count(UNTILED, 1);
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!(?e, mip, slice, desc = ?layout.desc, "a texture copied back could not be tiled (logged once)"));
-        return;
-    }
-    if TICKETS.while_valid(ticket, || write_title(ticket.at, &tiled)) {
+    let title_len = ticket.end - ticket.at;
+    let direct = if tight_linear { tight_linear_data(layout, subs, mapped, title_len) } else { None };
+    let mut tiled;
+    let pixels = if let Some(linear) = direct {
+        // Keep the full-range readability check before writing title memory.
+        if !crate::texture::committed(ticket.at as *const u8, title_len) {
+            count(UNCOMMITTED, 1);
+            return;
+        }
+        linear
+    } else {
+        // Preserve any bytes outside the copied subresources.
+        tiled = vec![0u8; title_len];
+        if !crate::host::read_into(ticket.at as *const u8, &mut tiled) {
+            count(UNCOMMITTED, 1);
+            return;
+        }
+        if let Err((e, mip, slice)) = tile_all(layout, mips, subs, mapped, &mut tiled) {
+            count(UNTILED, 1);
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(?e, mip, slice, desc = ?layout.desc, "a texture copied back could not be tiled (logged once)"));
+            return;
+        }
+        &tiled
+    };
+    if TICKETS.while_valid(ticket, || write_title(ticket.at, pixels)) {
         count(LANDED, 1);
-        count(BYTES, tiled.len() as u64);
+        count(BYTES, pixels.len() as u64);
+        if direct.is_some() {
+            count(LINEAR, 1);
+        }
     } else {
         count(STALE, 1);
     }
@@ -872,11 +922,13 @@ pub(crate) fn land_all_metal(backs: &[Arc<MetalBack>]) {
     if backs.is_empty() {
         return;
     }
+    static TIGHT_LINEAR: OnceLock<bool> = OnceLock::new();
+    let tight_linear = *TIGHT_LINEAR.get_or_init(|| crate::switch::on("VICTORY_METAL_TEXBACK_LINEAR"));
     let started = std::time::Instant::now();
     let keys: Vec<(usize, usize)> = backs.iter().map(|b| (b.ticket.owner, b.ticket.at)).collect();
     for (back, lands) in backs.iter().zip(last_of_each(&keys)) {
         if lands {
-            land_raw(&back.ticket, &back.layout, back.mips, &back.subs, back.data, back.bytes);
+            land_raw(&back.ticket, &back.layout, back.mips, &back.subs, back.data, back.bytes, tight_linear);
         } else {
             count(LATER, 1);
         }
@@ -1061,6 +1113,44 @@ mod tests {
         assert!(tiled.iter().all(|&b| b == 0xcd));
     }
 
+    #[test]
+    fn tight_linear_downloads_match_tiling_and_preserve_padding_by_falling_back() {
+        use victory_formats::texture::{Desc, Layout};
+
+        let desc = Desc {
+            dimension: Dimension::Tex2d,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mips: 1,
+            element_bytes: 8,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        };
+        let layout = Layout::new(&desc).unwrap();
+        let len = layout.size as usize;
+        let sub = Sub { offset: 256, pitch: 512, rows: 64, depth: 1 };
+        let mapped: Vec<_> = (0..len + 256).map(|i| (i % 251) as u8).collect();
+        let mut tiled = vec![0xcd; len];
+        tile_all(&layout, 1, &[sub], &mapped, &mut tiled).unwrap();
+        assert_eq!(tight_linear_data(&layout, &[sub], &mapped, len), Some(tiled.as_slice()));
+        assert!(tight_linear_data(&layout, &[sub], &mapped[..mapped.len() - 1], len).is_none());
+        assert!(tight_linear_data(&layout, &[sub], &mapped, len + 256).is_none());
+        assert!(tight_linear_data(&layout, &[Sub { pitch: 768, ..sub }], &mapped, len).is_none());
+        assert!(tight_linear_data(&layout, &[sub, sub], &mapped, len).is_none());
+
+        for desc in [
+            Desc { width: 63, ..desc },
+            Desc { swizzle: Swizzle::SW_4KB_S, ..desc },
+            Desc { depth: 2, ..desc },
+            Desc { mips: 2, ..desc },
+        ] {
+            let layout = Layout::new(&desc).unwrap();
+            assert!(tight_linear_data(&layout, &[sub], &mapped, layout.size as usize).is_none());
+        }
+    }
+
     /// Of a texture copied by several lists of a submission, the last
     /// list's copy lands (a list named twice too); others land in order.
     #[test]
@@ -1073,12 +1163,58 @@ mod tests {
 
     #[test]
     fn the_frame_line_counts_per_frame() {
-        let line = frame_line([8, 4, 2_000_000, 30_000, 2, 1, 0, 0], 2.0);
+        let line = frame_line([8, 4, 2_000_000, 30_000, 2, 1, 0, 0, 3], 2.0);
         assert!(line.contains("2.0 textures/frame landed"), "{line}");
         assert!(line.contains("1.00 MB/frame in 15.0 ms/frame"), "{line}");
         assert!(line.contains("4.0/frame copied on the GPU"), "{line}");
         assert!(line.contains("1.0 left to a later copy"), "{line}");
         assert!(line.contains("0.5 skipped as the title"), "{line}");
+        assert!(line.contains("1.5 linear downloads landed directly per frame"), "{line}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn linear_landing_checks_the_whole_destination_before_writing() {
+        use crate::watch::PAGE;
+        use crate::watch::tests::{free, pool};
+        use victory_formats::texture::{Desc, Layout};
+        use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, VirtualProtect};
+
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 256,
+            height: 128,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap();
+        assert_eq!(layout.size as usize, 2 * PAGE);
+        let at = pool(2);
+        let ticket = TICKETS.track(at, at, at + 2 * PAGE);
+        let subs = [Sub { offset: 0, pitch: 1024, rows: 128, depth: 1 }];
+        let bytes = vec![0x5a; 2 * PAGE];
+        let land = || land_raw(&ticket, &layout, 1, &subs, bytes.as_ptr() as usize, bytes.len(), true);
+        let second = (at + PAGE) as *mut _;
+        let mut old = 0;
+        // SAFETY: second is a page of this test's allocation.
+        assert_ne!(unsafe { VirtualProtect(second, PAGE, PAGE_NOACCESS, &mut old) }, 0);
+        land();
+        let mut first = vec![0xff; PAGE];
+        assert!(crate::host::read_into(at as *const u8, &mut first));
+        assert!(first.iter().all(|&b| b == 0));
+
+        // SAFETY: restore the protection on the same page.
+        assert_ne!(unsafe { VirtualProtect(second, PAGE, old, &mut old) }, 0);
+        land();
+        let mut copied = vec![0; 2 * PAGE];
+        assert!(crate::host::read_into(at as *const u8, &mut copied));
+        assert_eq!(copied, bytes);
+        drop(ticket);
+        free(at);
     }
 
     /// A landing writes through pages a copy of the memory guards (the

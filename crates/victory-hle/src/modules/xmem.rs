@@ -10,18 +10,19 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, RwLock};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
-    MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    CreateFileMappingW, HeapAlloc, HeapCreate, HeapFree, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT,
+    MEM_EXTENDED_PARAMETER, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
+    MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
+    MapViewOfFile3, MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE,
+    SEC_COMMIT, SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree,
+    VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -407,25 +408,86 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
-    // shortcut: the host heap's addresses lie above 2^40, unlike the
-    // console's; nothing seen builds ray-tracing structures in this memory
-    // (Grand Theft Auto VI uses its GPU heap). Sub-allocate from a
-    // reservation below 2^40 if one does.
-    // SAFETY: the layout has a non-zero size.
-    let block = unsafe { alloc(layout) };
+    // shortcut: the title heap's addresses are wherever the host puts them,
+    // above 2^40 or not, unlike the console's; nothing seen builds
+    // ray-tracing structures in this memory (Grand Theft Auto VI uses its
+    // GPU heap). Sub-allocate from a reservation below 2^40 if one does.
+    let heap = title_heap();
+    let block = if heap.is_null() {
+        // SAFETY: the layout has a non-zero size.
+        unsafe { alloc(layout) }
+    } else {
+        // SAFETY: our own heap; the size is the layout's, whose alignment
+        // the header and the offset below make up for.
+        unsafe { HeapAlloc(heap, 0, layout.size() + layout.align()) }.cast::<u8>()
+    };
     if block.is_null() {
         tracing::warn!(size, "XMemAllocDefault: the host heap is out of memory");
         return block.cast();
     }
-    // SAFETY: the block holds the alignment (at least the header) and then
-    // `size` bytes.
+    // What the title takes from it (GTA VI: a 64 MiB block, 64 KiB ones and
+    // a 30 MiB one while loading): logged at powers of two.
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static BYTES: AtomicU64 = AtomicU64::new(0);
+    let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    let bytes = BYTES.fetch_add(size as u64, Ordering::Relaxed) + size as u64;
+    if calls.is_power_of_two() {
+        tracing::info!(
+            calls,
+            bytes,
+            size,
+            own_heap = !heap.is_null(),
+            "XMemAllocDefault blocks"
+        );
+    }
+    // SAFETY: the block holds the header and the alignment, then `size`
+    // bytes: from the host allocator aligned already, from the title heap
+    // at its own (16) alignment with `align` bytes more.
     unsafe {
-        let user = block.add(layout.align());
+        let user = if heap.is_null() {
+            block.add(layout.align())
+        } else {
+            block.add((block as usize + HEADER).next_multiple_of(layout.align()) - block as usize)
+        };
+        // A block of the title heap is named by its start (the host
+        // allocator's by its size), with the top bit set to tell them apart.
+        let first = if heap.is_null() {
+            layout.size()
+        } else {
+            block as usize | OWN_HEAP
+        };
         user.sub(HEADER)
             .cast::<[usize; 2]>()
-            .write([layout.size(), layout.align()]);
+            .write([first, layout.align()]);
         user.cast()
     }
+}
+
+/// [`XMemAllocDefault`]'s header word for a block of [`title_heap`]: user
+/// addresses stay below 2^63, so the bit is free.
+const OWN_HEAP: usize = 1 << 63;
+
+/// The title's default allocations (`XMemAllocDefault`) come from a heap of
+/// their own, as on the console, where they come from the title's system
+/// heap: not the process heap, whose blocks VIctory's own allocations share
+/// pages and free lists with. A write the title or VIctory's handling of
+/// its memory (copies of title buffers, guards, copy-back) makes to such a
+/// block after `XMemFree` then lands in title memory, as it would on the
+/// console, not in a free block's list link, where the next allocation of
+/// its size faulted in `ntdll` on another thread (M1 Max, 30 November,
+/// two loading-screen crashes). Null if the host refuses a heap: the host
+/// allocator then, as before.
+fn title_heap() -> HANDLE {
+    static HEAP: OnceLock<usize> = OnceLock::new();
+    *HEAP.get_or_init(|| {
+        // SAFETY: a growable heap of our own, never destroyed.
+        let heap = unsafe { HeapCreate(0, 0, 0) };
+        tracing::info!(
+            heap = format_args!("{heap:p}"),
+            "title heap for XMemAllocDefault"
+        );
+        heap as usize
+    }) as HANDLE
 }
 
 /// Frees what [`XMemAllocDefault`] returned, given the same attributes.
@@ -446,10 +508,14 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
             return;
         }
         let user = address.cast::<u8>();
-        let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        let [first, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        if first & OWN_HEAP != 0 {
+            HeapFree(title_heap(), 0, (first & !OWN_HEAP) as *const c_void);
+            return;
+        }
         dealloc(
             user.sub(align),
-            Layout::from_size_align_unchecked(size, align),
+            Layout::from_size_align_unchecked(first, align),
         );
     }
 }

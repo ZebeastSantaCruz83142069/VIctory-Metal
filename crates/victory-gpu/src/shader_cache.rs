@@ -394,6 +394,15 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         options.uav_size_level0,
         options.halves_walk,
     );
+    // And the minimum gathers of one program (`conservative_hiz`); off, nothing.
+    let key = if options.min_gather_samples {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"min gather samples");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the Mac port's hand-over before half-local reads
     // (`VICTORY_HALVES_ACROSS=1`); off, it adds nothing.
     let key = if options.halves_across {
@@ -419,6 +428,24 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         let mut h = blake3::Hasher::new();
         h.update(&key);
         h.update(b"f16 host");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And the shorter exact f16 roundings (`VICTORY_F16_LEAN=1`); off, nothing.
+    let key = if options.f16_lean {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"f16 lean");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And native binary16 arithmetic (`VICTORY_NATIVE_F16=1`); off, nothing.
+    let key = if options.native_f16 {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"native f16");
         *h.finalize().as_bytes()
     } else {
         key
@@ -668,10 +695,14 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         lds_order: crate::mac_switches::lds_order(),
         halves_exchange: crate::mac_switches::exchange(),
         uav_size_level0: crate::mac_switches::uav_size_level0(),
+        // Per program (`host_shader_with`, `VICTORY_CONSERVATIVE_HIZ`).
+        min_gather_samples: false,
         halves_walk: crate::mac_switches::walk(),
         halves_across: crate::mac_switches::across(),
         wide_loads: crate::mac_switches::wide_loads(),
         f16_host: crate::mac_switches::f16_host(),
+        native_f16: crate::mac_switches::native_f16(),
+        f16_lean: crate::mac_switches::f16_lean(),
         typed_gap: crate::mac_switches::typed_gap(),
         quad_swap: crate::mac_switches::quad_swap(),
         bvh_miss: crate::mac_switches::bvh_miss(),
@@ -701,6 +732,21 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
     }
 }
 
+/// `VICTORY_CONSERVATIVE_HIZ=1` (off by default; game-specific, after WinMac's `WINMAC_CONSERVATIVE_HIZ`,
+/// GPL-3.0-or-later, github.com/sahib453/WinMac): the program that makes the first level of the occlusion depth
+/// pyramid (`2dc60219`) takes 3x3 point taps of the depth per texel, which covers a texel's footprint only when the
+/// depth is exactly 3 times the pyramid. At other sizes (1280x720 into 512x256) a texel misses up to a column and a
+/// row of the pixels it covers and can hold a nearer depth than they do, so objects behind thin gaps (distant trees)
+/// may be culled on some frames and not others as the camera jitter moves them. Each tap read as the minimum of the
+/// 2x2 texels around it (`Options::min_gather_samples`) covers every pixel of the footprint (and a few beyond, which
+/// only keeps more objects).
+fn conservative_hiz(container: &[u8]) -> bool {
+    const BUILD: &str = "2dc60219";
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_CONSERVATIVE_HIZ").is_ok_and(|v| v == "1"))
+        && blake3::hash(container).to_hex().starts_with(BUILD)
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one, and whether it came from there.
 pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
@@ -716,6 +762,11 @@ pub(crate) fn host_shader_with(
     let mut options = options;
     // One program at a time, if the switch lists hashes (mac).
     options.uav_size_level0 = crate::mac_switches::uav_size_level0_for(container);
+    // The depth pyramid build's taps as minimum gathers (`VICTORY_CONSERVATIVE_HIZ`).
+    options.min_gather_samples = conservative_hiz(container);
+    if options.min_gather_samples {
+        tracing::info!("VICTORY_CONSERVATIVE_HIZ: depth pyramid build, taps read as minimum gathers");
+    }
     // The whole-wave switch's LDS part, if a list leaves this program out.
     options.halves_whole_wave_no_lds =
         options.halves_whole_wave && !crate::mac_switches::whole_wave_lds_for(container);

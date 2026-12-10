@@ -33,8 +33,9 @@ pub(crate) enum Kind {
     Scissors = 10,
     BlendColor = 11,
     StencilRef = 12,
-    /// stage (0 vertex, 1 fragment, 2 mesh, 3 object), arguments
-    /// address, bytes, resource heap, sampler heap.
+    /// stage (0 vertex, 1 fragment, 2 mesh, 3 object, 4 the next mesh
+    /// twin's compute program: bound to no stage, [`Kind::MeshCv`]),
+    /// arguments address, bytes, resource heap, sampler heap.
     Args = 13,
     /// primitive, vertex start, vertex count, instances, base instance.
     Draw = 14,
@@ -63,6 +64,21 @@ pub(crate) enum Kind {
     ClearUav = 25,
     /// GPU-side rectangle-list vertex expansion for an indirect non-indexed draw.
     ExpandRectsIndirect = 26,
+    /// `VICTORY_METAL_QUEUE_CHAINS`: the commands after it are a title queue's (chain index, D3D12 list type,
+    /// flags); written by `metal::queue` between segments, never recorded into a list.
+    Chain = 27,
+    /// `VICTORY_METAL_MESH_CV`: the mesh ExecuteIndirect right after it may
+    /// run as its pipeline's twin ([`Stream::mesh_cv`]): compute pipeline,
+    /// vertex + pixel pipeline, threads per group, bytes per group, vertices
+    /// per group, byte of the output address in the compute arguments (the
+    /// stage 4 [`Kind::Args`] before it).
+    MeshCv = 28,
+    /// `VICTORY_METAL_MESH_MERGE=1`: the mesh ExecuteIndirect right after it
+    /// may be drawn with its neighbours as one draw of the pipeline's merged
+    /// twin ([`Stream::mesh_merge`]): twin pipeline, bytes of user data in the
+    /// mesh and pixel stages' arguments, and the byte in each stage's twin
+    /// arguments where the merge table's address goes (`u32::MAX`: none).
+    MeshMerge = 29,
 }
 
 /// What an indirect execution runs per record ([`Stream::indirect`]).
@@ -72,6 +88,10 @@ pub(crate) enum Indirect<'a> {
     Dispatch { pipeline: Handle, threads: [u64; 3], heaps: (Handle, Handle), arguments: &'a [u8] },
     Mesh { threads: [u64; 3] },
     Geometry { sizes: GeometrySizes, indices: Option<GeometryIndices> },
+    /// Non-indexed `RECTANGLE_LIST` drawn through a native 6-vertex-per-rect
+    /// vertex shader (`VICTORY_METAL_RECT_VS=1`): clamp converts `count` (3/rect)
+    /// to `(count / 3) * 6` and `start` to `(start / 3) * 6`, drawn as triangles.
+    RectDraw,
 }
 
 /// A render pass attachment: texture, mip level, array slice, load (0 load,
@@ -104,6 +124,9 @@ pub(crate) enum RenderStage {
     Mesh = 2,
     /// A geometry pipeline's vertex program (the converter's emulation).
     Object = 3,
+    /// `VICTORY_METAL_MESH_CV`: a mesh pipeline twin's compute program
+    /// ([`Kind::MeshCv`]); the bridge binds them in its own encoder.
+    CvCompute = 4,
 }
 
 /// A geometry pipeline's draw sizes (`Metal::render_pipeline`): vertices per
@@ -188,6 +211,8 @@ pub(crate) struct Stream {
 impl Stream {
     /// Encoded header word of a standalone `Kind::Barrier` command.
     pub(crate) const BARRIER_WORD: u64 = Kind::Barrier as u64 | (1u64 << 16);
+    /// Header word of a `Kind::Chain` command (three operands follow).
+    pub(crate) const CHAIN_WORD: u64 = Kind::Chain as u64 | (4u64 << 16);
 
     fn push(&mut self, kind: Kind, operands: &[u64]) {
         self.last_barrier = matches!(kind, Kind::Barrier);
@@ -279,6 +304,7 @@ impl Stream {
                 None => (4, [sizes[0], sizes[1], sizes[2], 0, 0, 0, 0, 0]),
                 Some(i) => (5, [sizes[0], sizes[1], sizes[2], if i.wide { 2 } else { 1 }, i.address, 0, 0, 0]),
             },
+            Indirect::RectDraw => (6, [3, 0, 0, 0, 0, 0, 0, 0]),
         };
         let (count, count_at) = count.unwrap_or((0, 0));
         let words = [
@@ -421,6 +447,49 @@ impl Stream {
         let at = self.keep(arguments);
         self.patches.push((self.words.len() + 2, at));
         self.push(Kind::Args, &[stage as u64, 0, arguments.len() as u64, heaps.0, heaps.1]);
+    }
+
+    /// `VICTORY_METAL_MESH_CV`: the next mesh ExecuteIndirect or direct mesh
+    /// draw may run as the twin `compute` + `render` ([`Kind::MeshCv`]); its
+    /// compute arguments are the stage 4 [`Kind::Args`] before this.
+    /// When `igroup_bytes != 0`, draws indexed (`drawIndexedPrimitives`) with
+    /// `vgroup_bytes` per group of vertices and `igroup_bytes` per group of
+    /// 32-bit indices; otherwise draws non-indexed using `block`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mesh_cv(
+        &mut self,
+        compute: Handle,
+        render: Handle,
+        threads: u32,
+        block: u32,
+        group_vertices: u32,
+        out_at: u32,
+        vgroup_bytes: u32,
+        igroup_bytes: u32,
+    ) {
+        let indexed_pack = u64::from(vgroup_bytes) | (u64::from(igroup_bytes) << 32);
+        self.push(
+            Kind::MeshCv,
+            &[compute, render, u64::from(threads), u64::from(block), u64::from(group_vertices), u64::from(out_at), indexed_pack],
+        );
+    }
+
+    /// `VICTORY_METAL_MESH_MERGE=1`: the next mesh ExecuteIndirect may be
+    /// merged with its neighbours ([`Kind::MeshMerge`];
+    /// `crate::pipeline::metal::MergeTwin`).
+    pub(crate) fn mesh_merge(&mut self, twin: Handle, user_bytes: [u32; 2], table_at: [u32; 2]) {
+        self.push(
+            Kind::MeshMerge,
+            &[twin, u64::from(user_bytes[0]), u64::from(user_bytes[1]), u64::from(table_at[0]), u64::from(table_at[1])],
+        );
+    }
+
+    /// `VICTORY_METAL_MESH_CV`: a [`Kind::MeshCv`] of compute pipeline 0: the
+    /// next mesh draw's pipeline has no twin made yet (or a refused one), so
+    /// the bridge draws no twins from the frame after this one's until a frame
+    /// without one has passed (`crate::pipeline::metal::CvDraw::Hold`).
+    pub(crate) fn mesh_cv_hold(&mut self) {
+        self.push(Kind::MeshCv, &[0; 7]);
     }
 
     /// Non-indexed draw: `MTLPrimitiveType`, first vertex, vertices,
@@ -623,6 +692,34 @@ impl Stream {
         self.push(
             Kind::Download,
             &[texture, u64::from(level), u64::from(slice), o[0], o[1], o[2], n[0], n[1], n[2], buffer, offset, row, image],
+        );
+    }
+
+    /// [`Stream::download`] of one plane of a depth-stencil texture: its
+    /// depth (`stencil` false, four bytes a texel for Depth32Float_Stencil8)
+    /// or its stencil (one byte), as Metal's blit options
+    /// `DepthFromDepthStencil` (1) and `StencilFromDepthStencil` (2) read
+    /// them. The option rides in a 14th operand.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn download_plane(
+        &mut self,
+        texture: Handle,
+        level: u32,
+        slice: u32,
+        origin: [u32; 3],
+        size: [u32; 3],
+        buffer: Handle,
+        offset: u64,
+        row: u64,
+        image: u64,
+        stencil: bool,
+    ) {
+        let o = origin.map(u64::from);
+        let n = size.map(u64::from);
+        let option = if stencil { 2 } else { 1 };
+        self.push(
+            Kind::Download,
+            &[texture, u64::from(level), u64::from(slice), o[0], o[1], o[2], n[0], n[1], n[2], buffer, offset, row, image, option],
         );
     }
 

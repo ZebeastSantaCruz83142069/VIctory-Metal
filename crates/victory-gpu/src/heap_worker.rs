@@ -487,7 +487,7 @@ fn worker() {
                 if let Some(next) = heaps.pop() {
                     break next;
                 }
-                heaps = job.wake.wait(heaps).unwrap_or_else(|e| e.into_inner());
+                heaps = crate::cv::wait_watched(&job.wake, heaps);
             }
         };
         if READY_BYTES.load(Relaxed) >= MAX_READY_BYTES {

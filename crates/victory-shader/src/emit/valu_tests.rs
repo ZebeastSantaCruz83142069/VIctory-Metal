@@ -79,6 +79,10 @@ fn build_valu_cs(body: &[u32]) -> HostShader {
 }
 
 fn try_build_valu_cs(body: &[u32]) -> Result<HostShader, crate::ShaderError> {
+    try_build_valu_cs_mac(body, Default::default())
+}
+
+fn try_build_valu_cs_mac(body: &[u32], mac: lower::Mac) -> Result<HostShader, crate::ShaderError> {
     let mut words = Vec::new();
     // s[4:5] = descriptor table address (heap index 0 -> byte offset 0).
     words.push(s_mov_b32(5, 0x80)); // inline constant 0
@@ -132,10 +136,14 @@ fn try_build_valu_cs(body: &[u32]) -> Result<HostShader, crate::ShaderError> {
         code,
     };
 
-    lower_valu_cs(&native)
+    lower_valu_cs_mac(&native, mac)
 }
 
 fn lower_valu_cs(native: &NativeProgram) -> Result<HostShader, crate::ShaderError> {
+    lower_valu_cs_mac(native, Default::default())
+}
+
+fn lower_valu_cs_mac(native: &NativeProgram, mac: lower::Mac) -> Result<HostShader, crate::ShaderError> {
     let (p, st) = range::build(&native.code, native.wave64, native.vgprs)?;
     let st = st?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
@@ -157,7 +165,7 @@ fn lower_valu_cs(native: &NativeProgram) -> Result<HostShader, crate::ShaderErro
         host_wave32: false,
         narrow_waves: false,
         halves_local: Default::default(),
-        mac: Default::default(),
+        mac,
         view_marks: false,
     })?;
 
@@ -2993,6 +3001,59 @@ fn v_mul_legacy_f32_treats_denormals_as_zero() {
             inp[0], inp[1],
         );
     });
+}
+
+/// Mac (`lower::Mac::legacy_fcmp`): the zero tests as the host's float
+/// compares give the same bits as the exponent tests on the GPU, denormal
+/// operands (read as zeros), signed zeros, infinities and NaNs included.
+#[test]
+fn v_mul_legacy_f32_with_float_compares_gives_the_same_bits() {
+    let f = f32::to_bits;
+    let body = vop3(0x107, 0, vgpr(1), vgpr(2), vgpr(0));
+    let plain = build_valu_cs(&body);
+    let fcmp = try_build_valu_cs_mac(&body, lower::Mac { legacy_fcmp: true, ..Default::default() }).expect("build");
+    assert_ne!(plain.dxil, fcmp.dxil, "the switch changes the translation");
+    let values = [
+        f(0.0), f(-0.0), 0x0000_0001, 0x8000_0001, 0x007F_FFFF, 0x8040_0000, 0x0080_0000, 0x8080_0000,
+        f(1.5), f(-4.0), f(2.0f32.powi(100)), f(f32::INFINITY), f(f32::NEG_INFINITY), f(f32::NAN), 0xFFC0_0001,
+    ];
+    let mut inputs = Vec::new();
+    for &a in &values {
+        for &b in &values {
+            inputs.push([a, b, 0, 0]);
+        }
+    }
+    let mut want = Vec::new();
+    run_cases(&plain, &inputs, |backend, _, _, got| want.push((backend.to_string(), got)));
+    let mut n = 0;
+    run_cases(&fcmp, &inputs, |backend, i, inp, got| {
+        let (b, w) = &want[n];
+        assert_eq!(b, backend);
+        assert_eq!(
+            got, *w,
+            "{backend}: legacy {:#010x} x {:#010x}: float compares {got:#010x}, exponent tests {w:#010x}",
+            inp[0], inp[1]
+        );
+        let _ = i;
+        n += 1;
+    });
+}
+
+/// Mac (`lower::Mac::group_fence`): in a program that writes a UAV and has
+/// no cross-group coherence, `s_barrier` fences UAVs for the group; the
+/// translation changes and still runs, with the same result.
+#[test]
+fn a_group_fenced_barrier_translates_apart_and_runs() {
+    // s_barrier; v_mov_b32 v0, v1
+    let body = [0xBF8A_0000, vop1(0x001, 0, vgpr(1))];
+    let plain = build_valu_cs(&body);
+    let group = try_build_valu_cs_mac(&body, lower::Mac { group_fence: true, ..Default::default() }).expect("build");
+    assert_ne!(plain.dxil, group.dxil, "the switch changes the barrier");
+    for shader in [&plain, &group] {
+        run_cases(shader, &[[0x1234_5678, 0, 0, 0], [7, 0, 0, 0]], |backend, _, inp, got| {
+            assert_eq!(got, inp[0], "{backend}");
+        });
+    }
 }
 
 #[test]

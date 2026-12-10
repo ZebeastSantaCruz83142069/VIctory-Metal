@@ -114,6 +114,7 @@ fn find(map: &BTreeMap<usize, Wrap>, va: usize) -> Option<Place> {
 /// command submitted again (`stream::Stream::resolved`): its buffer, the
 /// offset in it, the GPU address, and its page-table id; memory no wrap
 /// holds, our scratch. Pins the wrap if called inside [`collecting`].
+#[track_caller]
 pub(crate) fn resolve(va: u64, len: u64) -> (super::Handle, u64, u64, u64, Option<u32>) {
     match translate(va, len) {
         Some(p) => (p.handle, p.offset, p.wrap_offset, p.gpu, p.id),
@@ -124,6 +125,7 @@ pub(crate) fn resolve(va: u64, len: u64) -> (super::Handle, u64, u64, u64, Optio
 /// Resolves a root SRV/UAV read through a heap pair slot (`ROOT_SRV_VIEW` /
 /// `ROOT_UAV_VIEW` / `ROOT_VIEW_OFFSET`), spanning contiguous mapped wraps so
 /// shaders reading past a single 64 KiB physical-page view stay in bounds.
+#[track_caller]
 pub(crate) fn resolve_root_view(va: u64) -> (super::Handle, u64, u64, u64, Option<u32>) {
     match translate_root_view(va) {
         Some(p) => (p.handle, p.offset, p.wrap_offset, p.gpu, p.id),
@@ -137,6 +139,7 @@ pub(crate) fn resolve_root_view(va: u64) -> (super::Handle, u64, u64, u64, Optio
 /// contiguous mapped run (up to the enclosing title buffer or a 16–32 MiB
 /// aligned window, stopping at any unmapped gap) and ensures the span has a
 /// heap pair slot (`Place::id`).
+#[track_caller]
 pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
     const CHUNK: u64 = 16 << 20;
     const MAX_BUF: u64 = 32 << 20;
@@ -211,8 +214,78 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
     };
     if let Some(p) = found {
         collect(p.handle);
+        if super::fault_scan::on() {
+            super::fault_scan::note(std::panic::Location::caller(), va, 0, &p, super::fault_scan::Kind::RootPair);
+        }
     }
     found
+}
+
+/// `VICTORY_METAL_FAULT_SCAN`: the wrap holding title address `va` (start, length, the GPU address of `va`), with no
+/// side effects.
+pub(crate) fn peek(va: u64) -> Option<(u64, u64, u64)> {
+    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let (&start, w) = map.range(..=va as usize).next_back()?;
+    let offset = va as usize - start;
+    (offset < w.len).then(|| (start as u64, w.len as u64, w.gpu + offset as u64))
+}
+
+/// `VICTORY_METAL_FAULT_SCAN`: the wraps and spans whose GPU range holds `addr`, else the nearest below and above
+/// it, each with the title address `addr` would stand for in it and what holds that address now.
+pub(crate) fn fault_lines(addr: u64, out: &mut Vec<String>) {
+    /// (title address, length, GPU address, handle, base offset, owned, pair id)
+    type Item = (usize, usize, u64, Handle, usize, bool, Option<u32>);
+    fn scan(what: &str, items: impl Iterator<Item = Item>, addr: u64, out: &mut Vec<String>) {
+        let (mut inside, mut below, mut above): (Vec<Item>, Option<(u64, Item)>, Option<(u64, Item)>) = (Vec::new(), None, None);
+        let mut n = 0usize;
+        for it in items {
+            n += 1;
+            let (_, len, gpu, ..) = it;
+            let end = gpu + len as u64;
+            if addr >= gpu && addr < end {
+                inside.push(it);
+            } else if end <= addr {
+                let d = addr - end;
+                if below.is_none_or(|(bd, _)| d < bd) {
+                    below = Some((d, it));
+                }
+            } else {
+                let d = gpu - addr;
+                if above.is_none_or(|(ad, _)| d < ad) {
+                    above = Some((d, it));
+                }
+            }
+        }
+        let describe = |how: String, (va, len, gpu, handle, base, owned, id): Item| {
+            let meant = (va as u64).wrapping_add(addr.wrapping_sub(gpu));
+            let now = peek(meant)
+                .map_or_else(|| "no wrap holds it now".to_string(), |(s, l, g)| format!("wrap {s:#x}+{l:#x} holds it now at GPU {g:#x}"));
+            format!(
+                "{what} {how}: title {va:#x}+{len:#x} at GPU {gpu:#x} (handle {handle:#x}, base {base:#x}, owned {owned}, pair {id:?}); the address stands for title {meant:#x}: {now}"
+            )
+        };
+        out.push(format!("{what}s: {n}, {} hold the address", inside.len()));
+        for it in inside.into_iter().take(8) {
+            out.push(describe("HOLDS it".into(), it));
+        }
+        if let Some((d, it)) = below {
+            out.push(describe(format!("nearest below ({d:#x} past its end)"), it));
+        }
+        if let Some((d, it)) = above {
+            out.push(describe(format!("nearest above ({d:#x} before its start)"), it));
+        }
+    }
+    // Copied out first: `scan` takes `WRAPS` again (`peek`), and `remove_in` takes `SPANS` under `WRAPS`.
+    let wraps: Vec<Item> = {
+        let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+        map.iter().map(|(&s, w)| (s, w.len, w.gpu, w.handle, w.base_offset, w.owned, w.id)).collect()
+    };
+    scan("wrap", wraps.into_iter(), addr, out);
+    let spans: Vec<Item> = {
+        let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
+        spans.iter().map(|(&(s, _), w)| (s, w.len, w.gpu, w.handle, w.base_offset, w.owned, w.id)).collect()
+    };
+    scan("span", spans.into_iter(), addr, out);
 }
 
 /// Finds or builds a span covering `[va, run_end)` with an allocated heap pair
@@ -443,6 +516,7 @@ impl Drop for WrapCacheGuard {
 /// (else counted in [`crossings`], and the place in the first wrap given).
 /// When called inside [`collecting`], pins the returned wrap while holding
 /// `WRAPS`' read lock so a concurrent `unwrap` cannot bury it first.
+#[track_caller]
 pub(crate) fn translate(va: u64, len: u64) -> Option<Place> {
     translate_checked(va, len).map(|(p, _)| p)
 }
@@ -450,10 +524,14 @@ pub(crate) fn translate(va: u64, len: u64) -> Option<Place> {
 /// Like [`translate`], also reporting whether the returned `Place` is a single
 /// contiguous wrap (safe to range-cache for smaller sub-ranges while
 /// `move_epoch` is unchanged) rather than a multi-wrap span.
+#[track_caller]
 pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
     if va == 0 {
         MISSES.fetch_add(1, Ordering::Relaxed);
         note_miss();
+        if sites::on() {
+            sites::note(sites::NULL, std::panic::Location::caller(), va, len, 0, None);
+        }
         return None;
     }
     if let Some(hit) = WRAP_CACHE.with(|c| {
@@ -493,18 +571,28 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
             None => {
                 CROSSINGS.fetch_add(1, Ordering::Relaxed);
                 note_miss();
+                if sites::on() {
+                    sites::note(sites::CROSSING, std::panic::Location::caller(), va, len, p.left as u64, Some(&*map));
+                }
                 place
             }
         },
         None => {
             MISSES.fetch_add(1, Ordering::Relaxed);
             note_miss();
+            if sites::on() {
+                sites::note(sites::MISS, std::panic::Location::caller(), va, len, 0, Some(&*map));
+            }
             None
         }
         other => other,
     };
     if let Some(p) = found {
         collect(p.handle);
+        if super::fault_scan::on() {
+            let kind = if is_single { super::fault_scan::Kind::Wrap } else { super::fault_scan::Kind::Span };
+            super::fault_scan::note(std::panic::Location::caller(), va, len, &p, kind);
+        }
         if is_single && (p.left as u64) >= len && p.wrap_offset <= va && p.wrap_offset <= p.offset && p.wrap_offset <= p.gpu {
             WRAP_CACHE.with(|c| {
                 let mut c = c.borrow_mut();
@@ -1489,6 +1577,126 @@ mod tests {
         unsafe {
             VirtualFree(base as *mut _, 0, MEM_RELEASE);
             VirtualFree(dst as *mut _, 0, MEM_RELEASE);
+        }
+    }
+}
+
+/// `VICTORY_METAL_WRAP_SITES=1` (diagnostics, off by default): which call sites ask for title memory no wrap holds
+/// (misses, address 0) or ranges that run past their wrap with no span over them (crossings: the place handed out
+/// is the first wrap's, `left` bytes long, so a consumer using `len` bytes reads past its buffer). Each crossing and
+/// each site's first miss is described (where the run of adjacent wraps stops: a gap, and the memory there as
+/// `VirtualQuery` sees it, or a run Metal would not wrap); [`sites::report`] logs the tally per site every 5 s.
+pub(crate) mod sites {
+    use std::collections::BTreeMap;
+    use std::panic::Location;
+    use std::sync::{Mutex, OnceLock};
+
+    use super::Wrap;
+
+    pub(crate) const MISS: usize = 0;
+    pub(crate) const CROSSING: usize = 1;
+    pub(crate) const NULL: usize = 2;
+    const KINDS: [&str; 3] = ["miss", "crossing", "null"];
+
+    pub(crate) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_WRAP_SITES"))
+    }
+
+    /// Per (kind, file, line): count since the last report, and in all.
+    static SITES: Mutex<BTreeMap<(usize, &'static str, u32), (u64, u64)>> = Mutex::new(BTreeMap::new());
+    static DESCRIBED: Mutex<u64> = Mutex::new(0);
+
+    pub(crate) fn note(kind: usize, at: &'static Location<'static>, va: u64, len: u64, left: u64, map: Option<&BTreeMap<usize, Wrap>>) {
+        let first = {
+            let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
+            let e = sites.entry((kind, at.file(), at.line())).or_default();
+            e.0 += 1;
+            e.1 += 1;
+            e.1 == 1
+        };
+        let describe = {
+            let mut n = DESCRIBED.lock().unwrap_or_else(|e| e.into_inner());
+            let go = kind == CROSSING && (*n < 60 || (*n).is_multiple_of(500)) || first;
+            if kind == CROSSING {
+                *n += 1;
+            }
+            go
+        };
+        if describe {
+            let why = map.map_or_else(String::new, |m| why(m, va as usize, len as usize));
+            tracing::warn!(
+                kind = KINDS[kind],
+                site = format_args!("{}:{}", at.file(), at.line()),
+                va = format_args!("{va:#x}"),
+                len,
+                left,
+                why = why.as_str(),
+                "metal: title memory past its wrap"
+            );
+        }
+    }
+
+    /// Where the run of adjacent wraps from `va` stops before `va + len`.
+    fn why(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> String {
+        let end = va.saturating_add(len);
+        let Some((&first, w)) = map.range(..=va).next_back().filter(|(s, w)| **s + w.len > va) else {
+            let next = map.range(va..).next().map_or(0, |(s, _)| s - va);
+            return format!("no wrap holds it (next wrap +{next:#x}); {}", query(va));
+        };
+        let mut run_end = first + w.len;
+        let mut pieces = 1;
+        let mut sections = std::collections::BTreeSet::new();
+        sections.insert(w.handle);
+        while run_end < end {
+            match map.get(&run_end) {
+                Some(n) => {
+                    sections.insert(n.handle);
+                    run_end += n.len;
+                    pieces += 1;
+                }
+                None => {
+                    let next = map.range(run_end..).next().map_or(0, |(s, _)| s - run_end);
+                    return format!(
+                        "gap at +{:#x} after {pieces} wraps ({} buffers), next wrap +{next:#x} past it; there: {}",
+                        run_end - va,
+                        sections.len(),
+                        query(run_end)
+                    );
+                }
+            }
+        }
+        format!("run of {pieces} wraps over {} buffers reaches the end: span refused", sections.len())
+    }
+
+    fn query(at: usize) -> String {
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a query of our own address space.
+        if unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            return "VirtualQuery failed".into();
+        }
+        format!(
+            "state {:#x} type {:#x} protect {:#x}, region {:#x} + {:#x} (alloc base {:#x})",
+            info.State, info.Type, info.Protect, info.BaseAddress as usize, info.RegionSize, info.AllocationBase as usize
+        )
+    }
+
+    /// The tally per site since the last call (every 5 s from the frame summary).
+    pub(crate) fn report() {
+        if !on() {
+            return;
+        }
+        let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut line = String::new();
+        for ((kind, file, l), (now, all)) in sites.iter_mut() {
+            if *now != 0 {
+                line.push_str(&format!(" {} {file}:{l} {now} ({all});", KINDS[*kind]));
+                *now = 0;
+            }
+        }
+        if !line.is_empty() {
+            tracing::info!("metal: title memory past its wrap by site (5 s, in all):{line}");
         }
     }
 }

@@ -98,15 +98,31 @@ fn start() -> &'static std::time::Instant {
     START.get_or_init(std::time::Instant::now)
 }
 
-/// A frame was presented: the step is the time since the one before.
-pub(crate) fn presented() {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PresentEvent {
+    Title,
+    MetalForward,
+}
+
+/// The clock belongs to the title's PresentX. Its Metal forwarding call is
+/// a second observation of the same present, including the synchronous refit path.
+pub(crate) fn presented(event: PresentEvent) {
     if rule() != Rule::Clock {
         return;
     }
-    let now = start().elapsed().as_nanos() as u64 + 1;
-    let last = LAST.swap(now, Ordering::Relaxed);
-    if let Some(step) = step_between((last != 0).then_some(last), now) {
-        STEP.store(step.to_bits(), Ordering::Relaxed);
+    static ONCE: OnceLock<bool> = OnceLock::new();
+    let once = *ONCE.get_or_init(|| std::env::var("VICTORY_METAL_EXPOSURE_ONCE").as_deref() == Ok("1"));
+    sample_present(event, once, || start().elapsed().as_nanos() as u64 + 1, &LAST, &STEP);
+}
+
+fn sample_present(event: PresentEvent, once: bool, now: impl FnOnce() -> u64, last: &AtomicU64, step: &AtomicU32) {
+    if once && event == PresentEvent::MetalForward {
+        return;
+    }
+    let now = now();
+    let last = last.swap(now, Ordering::Relaxed);
+    if let Some(delta) = step_between((last != 0).then_some(last), now) {
+        step.store(delta.to_bits(), Ordering::Relaxed);
     }
 }
 
@@ -155,6 +171,35 @@ mod tests {
         assert_eq!(step_byte_for(Rule::Off, "00fae01469d3945d"), None);
         // PS_ResetExposure snaps and has no step.
         assert_eq!(step_byte_for(Rule::Clock, "42ac930cbc57650f"), None);
+    }
+
+    #[test]
+    fn only_a_distinct_title_present_advances_the_corrected_metal_clock() {
+        use PresentEvent::{MetalForward, Title};
+        // The control and candidate follow the same PresentX -> Metal forward call sequence.
+        for once in [false, true] {
+            let last = AtomicU64::new(0);
+            let step = AtomicU32::new(TITLE_STEP.to_bits());
+            let send = |event, ns| sample_present(event, once, || ns, &last, &step);
+            let delta = || f32::from_bits(step.load(Ordering::Relaxed));
+            send(Title, 1);
+            assert_eq!(delta(), TITLE_STEP);
+            send(MetalForward, 1_000_001);
+            assert_eq!(delta(), if once { TITLE_STEP } else { STEP_MIN });
+            send(Title, 600_000_001);
+            assert_eq!(delta(), if once { 0.6 } else { 0.599 });
+            send(MetalForward, 601_000_001);
+            assert_eq!(delta(), if once { 0.6 } else { STEP_MIN });
+            // A pause retains the existing one-second upper limit.
+            send(Title, 10_000_000_001);
+            assert_eq!(delta(), STEP_MAX);
+            send(MetalForward, 10_001_000_001);
+            // A legitimate short frame immediately following the pause still counts.
+            send(Title, 10_025_000_001);
+            assert_eq!(delta(), if once { 0.025 } else { 0.024 });
+            send(Title, 10_026_000_001);
+            assert_eq!(delta(), STEP_MIN);
+        }
     }
 
     #[test]

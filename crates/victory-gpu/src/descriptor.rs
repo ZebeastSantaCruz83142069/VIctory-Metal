@@ -164,6 +164,20 @@ impl Heap {
         self.metal.get()?.as_deref()
     }
 
+    /// Interior words do not identify descriptor-table texture bindings.
+    #[cfg(windows)]
+    pub(crate) fn framegen_index(&self, handle: u64) -> Option<u32> {
+        let index = self.index(handle)?;
+        let step = u64::from(increment(self.desc.kind)?);
+        (handle - self.start == u64::from(index) * step).then_some(index)
+    }
+
+    /// Keep the bound Metal heap alive for a recorded diagnostic tap.
+    #[cfg(windows)]
+    pub(crate) fn framegen_heap(&self) -> Option<std::sync::Arc<metal::MetalHeap>> {
+        self.metal.get()?.clone()
+    }
+
     /// `(start, end, step, twin)` cached on a command list when bound via `SetDescriptorHeaps`.
     #[cfg(windows)]
     pub(crate) fn metal_span(&'static self) -> Option<(u64, u64, u64, &'static metal::MetalHeap)> {

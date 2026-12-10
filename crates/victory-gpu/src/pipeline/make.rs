@@ -17,6 +17,9 @@
 //! Passes over the screen have workers and a longer wait of their own (see
 //! [`screen`], from Belobug 18e57db): the title fills its lighting tables
 //! with such draws once, at the world's first frame.
+//! With the title watchdog disabled, Metal compute dispatches have a separate
+//! per-pipeline deadline because a lost initialization dispatch can affect
+//! every later frame.
 //!
 //! shortcut: the budget (half a second of waiting per title frame) is a
 //! guess; a pass the title runs only once and whose pipeline takes longer
@@ -43,6 +46,7 @@ pub(crate) struct Pending {
     made: OnceLock<Option<HostPipeline>>,
     /// The Metal pipeline (`VICTORY_GPU=metal`), made where `made` is.
     metal: OnceLock<Option<super::metal::MetalPipeline>>,
+    compute_wait_expired: AtomicBool,
     /// A pass over the screen (see [`screen`]).
     screen: bool,
     /// Its shader named by `VICTORY_SKIP_PIPELINES`, if one is: it has no
@@ -53,6 +57,9 @@ pub(crate) struct Pending {
     /// whether a draw has used it yet.
     pub(crate) key: String,
     used: AtomicBool,
+    /// mac (`VICTORY_SHADER_AB`): a twin's pipeline, whose graphics state is
+    /// this one's (the state owns pointers into itself, so it is not copied).
+    graphics_of: Option<Arc<Pending>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -89,8 +96,48 @@ impl Pending {
             taken: AtomicBool::new(false),
             made,
             metal: OnceLock::new(),
+            compute_wait_expired: AtomicBool::new(false),
             skipped_shader,
             used: AtomicBool::new(false),
+            graphics_of: None,
+        }
+    }
+
+    /// mac (`VICTORY_SHADER_AB`, `crate::shader_ab`): `a`'s twin, made from
+    /// `shaders` (each `a` shader's side-B twin) with `a`'s graphics state.
+    pub(crate) fn twin(shaders: Vec<Arc<Shader>>, a: &Arc<Pending>) -> Pending {
+        let made = OnceLock::new();
+        if a.skipped_shader.is_some() {
+            let _ = made.set(None);
+        }
+        Pending {
+            screen: a.screen,
+            key: format!("{}#b", a.key),
+            shaders,
+            graphics: None,
+            queued: AtomicBool::new(false),
+            now: AtomicBool::new(false),
+            taken: AtomicBool::new(false),
+            made,
+            metal: OnceLock::new(),
+            compute_wait_expired: AtomicBool::new(false),
+            skipped_shader: a.skipped_shader.clone(),
+            used: AtomicBool::new(false),
+            graphics_of: Some(a.clone()),
+        }
+    }
+
+    /// Its graphics state, or its original's (a twin's).
+    fn graphics(&self) -> Option<&GraphicsState> {
+        self.graphics.as_deref().or_else(|| self.graphics_of.as_ref().and_then(|a| a.graphics.as_deref()))
+    }
+
+    fn note_use(&self) {
+        // A first use schedules an early start next time even if the pipeline isn't made this time.
+        if !self.used.swap(true, Ordering::Relaxed) {
+            super::library::note_used(&self.key);
+            #[cfg(feature = "diagnostics")]
+            log("used", &self.key, String::new);
         }
     }
 
@@ -99,7 +146,7 @@ impl Pending {
             let (started, cpu) = (Instant::now(), super::thread_cpu());
             if crate::metal::on() {
                 let made = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    super::metal::MetalPipeline::new(&self.shaders, self.graphics.as_deref())
+                    super::metal::MetalPipeline::new(&self.shaders, self.graphics())
                 })) {
                     Ok(m) => m,
                     Err(e) => {
@@ -118,10 +165,13 @@ impl Pending {
                     made = made.is_some(),
                     "metal pipeline made"
                 );
+                if crate::stream_times::on() {
+                    crate::stream_times::made(started.elapsed().as_micros() as u64);
+                }
                 let _ = self.metal.set(made);
                 return None;
             }
-            let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+            let made = HostPipeline::new(&self.shaders, self.graphics());
             #[cfg(feature = "diagnostics")]
             log_built(&self.key);
             let (user, kernel) = super::thread_cpu_since(cpu);
@@ -218,8 +268,26 @@ fn log(what: &str, key: &str, rest: impl FnOnce() -> String) {
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
-/// Waiting allowed per title frame, over all threads.
+/// Waiting allowed per title frame, over all threads, unless
+/// `VICTORY_PIPELINE_WAIT_MS` shortens it.
 const BUDGET: Duration = Duration::from_millis(500);
+
+/// mac: [`BUDGET`], or `VICTORY_PIPELINE_WAIT_MS=<ms>` below it. A pipeline
+/// first used in play then drops its draws for a few frames instead of
+/// holding the frame for up to half a second (screen passes and the compute
+/// pipelines of watchdog-off runs keep their own, longer waits).
+fn budget() -> Duration {
+    static SET: OnceLock<Duration> = OnceLock::new();
+    *SET.get_or_init(|| budget_from(std::env::var("VICTORY_PIPELINE_WAIT_MS").ok().as_deref()))
+}
+
+/// The wait a value of the variable stands for (whole milliseconds, at most
+/// [`BUDGET`]; anything else is [`BUDGET`]).
+fn budget_from(value: Option<&str>) -> Duration {
+    value
+        .and_then(|v| v.trim().parse().ok())
+        .map_or(BUDGET, |ms| Duration::from_millis(ms).min(BUDGET))
+}
 
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
@@ -232,13 +300,7 @@ pub(crate) fn waiting() -> u64 {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
-    // Listed for an early start in later runs from its first use, made or
-    // not: one a run never got made is the one it should start early.
-    if !p.used.swap(true, Ordering::Relaxed) {
-        super::library::note_used(&p.key);
-        #[cfg(feature = "diagnostics")]
-        log("used", &p.key, String::new);
-    }
+    p.note_use();
     if p.made.get().is_none() {
         start(p, true);
         wait(p, crate::frame::current());
@@ -246,10 +308,21 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 
-/// The Metal pipeline (`VICTORY_GPU=metal`), queued on first use and waited for
-/// within the per-frame budget just like [`ready`].
+/// The Metal pipeline (`VICTORY_GPU=metal`), queued on first use.
 pub(crate) fn ready_metal(p: &Arc<Pending>) -> Option<&super::metal::MetalPipeline> {
-    let _ = ready(p);
+    p.note_use();
+    if p.made.get().is_none() {
+        start(p, true);
+        static WATCHDOG_DISABLED: OnceLock<bool> = OnceLock::new();
+        let is_compute = p.graphics().is_none() && p.shaders.first().is_some_and(|shader| shader.stage == "compute");
+        if is_compute && *WATCHDOG_DISABLED.get_or_init(|| {
+            std::env::var_os("VICTORY_NO_HANG_WATCHDOG").is_some_and(|v| v != "0")
+        }) {
+            wait_compute(p);
+        } else {
+            wait(p, crate::frame::current());
+        }
+    }
     p.metal.get()?.as_ref()
 }
 
@@ -300,6 +373,15 @@ pub(crate) fn early(p: &Arc<Pending>) {
     }
 }
 
+/// mac (`VICTORY_SHADER_AB`): starts twin `b` along with its original `a`
+/// if [`early`] started `a` (the twin of a pipeline first used later starts
+/// at that use, `super::metal_pipeline_side`).
+pub(crate) fn early_twin(b: &Arc<Pending>, a: &Pending) {
+    if a.queued.load(Ordering::Relaxed) && b.made.get().is_none() && !b.shaders.is_empty() {
+        start(b, false);
+    }
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     if p.screen && wait_long(p) {
@@ -310,21 +392,41 @@ fn wait(p: &Pending, frame: u64) {
     if FRAME.swap(frame, Ordering::Relaxed) != frame {
         WAITED_US.store(0, Ordering::Relaxed);
     }
-    let left = BUDGET.saturating_sub(Duration::from_micros(WAITED_US.load(Ordering::Relaxed)));
+    let left = budget().saturating_sub(Duration::from_micros(WAITED_US.load(Ordering::Relaxed)));
+    let (elapsed, made) = wait_until_made(p, left);
+    let waited = elapsed.as_micros() as u64;
+    WAITED_US.fetch_add(waited, Ordering::Relaxed);
+    if crate::stream_times::on() {
+        crate::stream_times::waited(waited, !made);
+    }
+}
+
+fn wait_compute(p: &Pending) {
+    if p.compute_wait_expired.load(Ordering::Relaxed) {
+        return;
+    }
+    let (elapsed, made) = wait_until_made(p, Duration::from_secs(10));
+    let waited_ms = elapsed.as_millis() as u64;
+    if crate::stream_times::on() {
+        crate::stream_times::waited(elapsed.as_micros() as u64, !made);
+    }
+    if !made && !p.compute_wait_expired.swap(true, Ordering::Relaxed) {
+        tracing::warn!(shaders = ?p.shaders, waited_ms, "Metal compute dispatch dropped while pipeline was still compiling");
+    } else if made && elapsed >= BUDGET {
+        tracing::info!(shaders = ?p.shaders, waited_ms, "waited for a cold Metal compute pipeline");
+    }
+}
+
+fn wait_until_made(p: &Pending, budget: Duration) -> (Duration, bool) {
     let started = Instant::now();
     let (lock, done) = &DONE;
-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
-        let rest = left.saturating_sub(started.elapsed());
-        if rest.is_zero() {
-            break;
-        }
-        held = done
-            .wait_timeout(held, rest)
-            .unwrap_or_else(|e| e.into_inner())
-            .0;
-    }
-    WAITED_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _held = done
+        .wait_timeout_while(held, budget, |_| p.made.get().is_none())
+        .unwrap_or_else(|e| e.into_inner());
+    let elapsed = started.elapsed();
+    crate::stream_times::add_waited_total(elapsed.as_micros() as u64);
+    (elapsed, p.made.get().is_some())
 }
 
 /// A screen pass's own wait (see [`screen`]): for `p`, to the end of the
@@ -334,25 +436,11 @@ fn wait_long(p: &Pending) -> bool {
     let Some(left) = screen::left(crate::queue::presented()) else {
         return false;
     };
-    let started = Instant::now();
-    let (lock, done) = &DONE;
-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
-        let rest = left.saturating_sub(started.elapsed());
-        if rest.is_zero() {
-            break;
-        }
-        held = done
-            .wait_timeout(held, rest)
-            .unwrap_or_else(|e| e.into_inner())
-            .0;
-    }
-    drop(held);
-    let made = p.made.get().is_some();
+    let (elapsed, made) = wait_until_made(p, left);
     if !made {
         screen::ran_out();
     }
-    let ms = started.elapsed().as_millis() as u64;
+    let ms = elapsed.as_millis() as u64;
     if ms >= 100 {
         tracing::info!(shaders = ?p.shaders, ms, made, "waited for a screen-pass pipeline");
     }
@@ -483,6 +571,16 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compute_wait_does_not_treat_a_refused_pipeline_as_pending() {
+        let pending = Pending::new(Vec::new(), None, &[]);
+        assert!(!wait_until_made(&pending, Duration::ZERO).1);
+        assert!(pending.made.set(None).is_ok());
+        assert!(wait_until_made(&pending, Duration::ZERO).1);
+        wait_compute(&pending);
+        assert!(!pending.compute_wait_expired.load(Ordering::Relaxed));
+    }
 
     /// An early start is queued once; a draw waiting for it puts it ahead,
     /// once, unless a worker has taken it.

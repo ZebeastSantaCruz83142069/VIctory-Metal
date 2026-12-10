@@ -209,6 +209,7 @@ pub struct Layout {
     /// Byte offsets inside a block for each coordinate, per axis.
     /// Empty for linear and unsupported modes.
     pattern: &'static SwizzlePattern,
+    ordered_columns: bool,
 }
 
 type SwizzlePattern = [Vec<u32>; 3];
@@ -285,13 +286,22 @@ fn spread(bits: &[u32]) -> Vec<u32> {
 /// Tables depend only on the micro-tile kind, block size and element size.
 /// Texture extents, mip placement and array slices only affect the base
 /// address, so layouts with the same key can share these immutable tables.
-fn shared_pattern(kind: usize, element_log2: u32, block_log2: u32) -> &'static SwizzlePattern {
+fn shared_pattern(kind: usize, element_log2: u32, block_log2: u32) -> &'static (SwizzlePattern, bool) {
     // Indexed by MICRO kind, block size (256 B, 4 KiB, 64 KiB), then element size.
-    static PATTERNS: [[[OnceLock<SwizzlePattern>; 5]; 3]; 3] =
+    static PATTERNS: [[[OnceLock<(SwizzlePattern, bool)>; 5]; 3]; 3] =
         [const { [const { [const { OnceLock::new() }; 5] }; 3] }; 3];
     let block_index = ((block_log2 - 8) / 4) as usize;
     PATTERNS[kind][block_index][element_log2 as usize]
-        .get_or_init(|| pattern(kind, element_log2, block_log2).map(|bits| spread(&bits)))
+        .get_or_init(|| {
+            let axes = pattern(kind, element_log2, block_log2).map(|bits| spread(&bits));
+            let ordered = axes[0].windows(2).all(|pair| pair[0] <= pair[1]);
+            (axes, ordered)
+        })
+}
+
+fn row_bounds_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("VICTORY_METAL_ROW_BOUNDS").as_deref() == Some(std::ffi::OsStr::new("1")))
 }
 
 const MAX_MIPS: u32 = 16;
@@ -371,6 +381,7 @@ impl Layout {
             first_tail_mip: d.mips,
             mips,
             pattern: &EMPTY_PATTERN,
+            ordered_columns: false,
         }
     }
 
@@ -540,15 +551,16 @@ impl Layout {
         let slice_size = slice_size * slab;
         let slices = slices / block[2];
         let addressable = !d.swizzle.xor() && d.samples == 1;
-        let pattern = if addressable {
+        let (pattern, ordered_columns) = if addressable {
             let kind = if thick {
                 2
             } else {
                 usize::from(d.swizzle.display())
             };
-            shared_pattern(kind, element_log2, block_log2)
+            let (pattern, ordered) = shared_pattern(kind, element_log2, block_log2);
+            (pattern, *ordered)
         } else {
-            &EMPTY_PATTERN
+            (&EMPTY_PATTERN, false)
         };
         Layout {
             desc: d,
@@ -561,6 +573,7 @@ impl Layout {
             first_tail_mip,
             mips,
             pattern,
+            ordered_columns,
         }
     }
 
@@ -630,6 +643,26 @@ impl Layout {
         let x = x + m.tail.map_or(0, |t| t.x);
         (u64::from(x / bw) << self.alignment.trailing_zeros())
             + u64::from(self.pattern[0][(x % bw) as usize])
+    }
+
+    fn tiled_row_bounds(&self, mip: &Mip, n: usize, fast: bool) -> Option<(usize, usize)> {
+        // The shared table certifies order within a block. Its last offset
+        // must also precede the next block. Tail mips use a shifted interval.
+        if fast && self.ordered_columns && mip.width != 0
+            && self.block[0] as usize == self.pattern[0].len()
+            && self.pattern[0].last().is_some_and(|&last| u64::from(last) < (1u64 << self.alignment.trailing_zeros()))
+            && let Ok(last) = usize::try_from(self.column(mip, mip.width - 1))
+            && let Some(end) = last.checked_add(n)
+        {
+            return Some((self.column(mip, 0) as usize, end));
+        }
+        let (mut lo, mut hi) = (usize::MAX, 0usize);
+        for x in 0..mip.width {
+            let c = self.column(mip, x) as usize;
+            lo = lo.min(c);
+            hi = hi.max(c + n);
+        }
+        (lo < hi).then_some((lo, hi))
     }
 
     /// Depth slices a subresource of mip `mip` covers: the mip's depth for
@@ -764,16 +797,7 @@ impl Layout {
         let (lo, hi) = if linear {
             (0, m.width as usize * n)
         } else {
-            let (mut lo, mut hi) = (usize::MAX, 0usize);
-            for x in 0..m.width {
-                let c = self.column(m, x) as usize;
-                lo = lo.min(c);
-                hi = hi.max(c + n);
-            }
-            if lo >= hi {
-                return None;
-            }
-            (lo, hi)
+            self.tiled_row_bounds(m, n, row_bounds_enabled())?
         };
         let start = |z: u32, y: u32| {
             let (s, inner) = self.split(first + z);
@@ -834,16 +858,7 @@ impl Layout {
         let (lo, hi) = if linear {
             (0, m.width as usize * n)
         } else {
-            let (mut lo, mut hi) = (usize::MAX, 0usize);
-            for x in 0..m.width {
-                let c = self.column(m, x) as usize;
-                lo = lo.min(c);
-                hi = hi.max(c + n);
-            }
-            if lo >= hi {
-                return None;
-            }
-            (lo, hi)
+            self.tiled_row_bounds(m, n, row_bounds_enabled())?
         };
         let (s, inner) = self.split(slice);
         let base = u64::from(s) * self.slice_size + m.offset;
@@ -1845,6 +1860,29 @@ mod tests {
         let l = Layout::new(&desc(64, 64, 1, 16, Swizzle::SW_64KB_D)).unwrap();
         assert_eq!(l.block, [64, 64, 1]);
         assert_eq!((l.size, l.alignment), (65536, 65536));
+    }
+
+    #[test]
+    fn row_bounds_certifies_or_scans() {
+        let mut l = Layout::new(&desc(259, 91, 8, 4, Swizzle::SW_4KB_S)).unwrap();
+        assert!(l.ordered_columns);
+        for mip in &l.mips {
+            assert_eq!(l.tiled_row_bounds(mip, 4, true), l.tiled_row_bounds(mip, 4, false));
+        }
+        let mut empty = l.mips[0];
+        empty.width = 0;
+        assert_eq!(l.tiled_row_bounds(&empty, 4, true), None);
+
+        // A later swizzle may genuinely permute x. Its interior column can be
+        // the maximum even though neither endpoint reaches it.
+        static UNORDERED: OnceLock<SwizzlePattern> = OnceLock::new();
+        l.pattern = UNORDERED.get_or_init(|| [vec![0, 12, 4, 8], vec![], vec![]]);
+        l.ordered_columns = l.pattern[0].windows(2).all(|pair| pair[0] <= pair[1]);
+        assert!(!l.ordered_columns);
+        l.block[0] = 4;
+        let mut mip = l.mips[0];
+        mip.width = 3;
+        assert_eq!(l.tiled_row_bounds(&mip, 4, true), Some((0, 16)));
     }
 
     #[test]

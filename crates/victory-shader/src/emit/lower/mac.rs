@@ -169,6 +169,8 @@ pub(crate) struct Mac {
     /// it (`notes/uav-size.md`; first seen in its shadow min/max program,
     /// `07f451a14b13fecb`).
     pub uav_level0: bool,
+    /// `emit::Options::min_gather_samples`.
+    pub min_gather: bool,
     /// Typed accesses add the view's gap to their element index
     /// (`emit::Options::typed_gap`).
     pub typed_gap: bool,
@@ -199,6 +201,12 @@ pub(crate) struct Mac {
     /// where the host rounds to nearest even and keeps f16 denormals, but
     /// for a fused multiply-add whose f32 sum lands on an f16 midpoint.
     pub f16_host: bool,
+    /// Native binary16 arithmetic ([`super::native16`],
+    /// `emit::Options::native_f16`).
+    pub native_f16: bool,
+    /// Shorter exact f16 roundings ([`super::f16_lean`],
+    /// `emit::Options::f16_lean`).
+    pub f16_lean: bool,
     /// Quad permutations that are a swap, a broadcast or the identity as
     /// one quad operation or none ([`super::quad_swap`],
     /// `emit::Options::quad_swap`; from notmytempo). Exact.
@@ -269,6 +277,89 @@ pub(crate) struct Mac {
     /// With [`Mac::host_read_marks`]: those are set in the shader too, from
     /// `VIEW_READS_VERIFY` (`emit::Options::read_marks_verify`).
     pub read_marks_verify: bool,
+    /// A float minimum or maximum is the host's own (`FMin`/`FMax` of the
+    /// operands as they are): no flush of denormal operands and no fix-up
+    /// of +0 against -0, unlike the console's (`emit::clean::LOOSE_MINMAX`,
+    /// `VICTORY_LOOSE_MINMAX=1`). Not exact: on the M1 Max the host's
+    /// minimum keeps a denormal operand and gives its second operand for
+    /// +0 against -0. Through the converter the exact form's flush and
+    /// fix-up keep the GPU compiler from overlapping a chain's texture
+    /// reads (harness `mtl/msclab`: a 441-read dilate 4.8 ms, 0.14 ms
+    /// without them).
+    pub loose_minmax: bool,
+    /// A median of three (`v_med3_f32`, `v_med3_f16`, the title's clamps) of
+    /// the host's minimums and maximums too, NaN still as the console's
+    /// (the least of the three), but no flush and no signed-zero fix-up
+    /// (`emit::clean::LOOSE_MED3`, `VICTORY_LOOSE_MINMAX=2`).
+    pub loose_med3: bool,
+    /// In compute programs, a read boundary before the first image, buffer
+    /// or global read after every `read_blocks` of them (0: none; at a new
+    /// batch, past arithmetic since the last read): a branch on a host group
+    /// id no dispatch reaches (`0xFFFFFFFF`) to a store, to the host's null
+    /// raw buffer view, of what the instructions since the last boundary
+    /// wrote (`emit::clean::READ_BLOCKS`, `VICTORY_READ_BLOCKS=N`). The
+    /// store the GPU compiler cannot rule out keeps it from hoisting every
+    /// read above all the arithmetic and spilling what it read (harness
+    /// `mtl/msclab`: the 441-read dilate 4.8 ms, 0.17-0.49 ms with one per
+    /// row of 21 reads). Only where the program already uses the heap.
+    pub read_blocks: u8,
+    /// The zero tests of a legacy multiply (`v_mul_legacy_f32` and the
+    /// legacy multiply-adds: `0 × anything = +0`, a denormal operand counting
+    /// as zero) as the host's float compares with 0.0 instead of tests of the
+    /// exponent bits (`emit::clean::LEGACY_FCMP`, `VICTORY_LEGACY_FCMP=1`).
+    /// The same results where the host's compares read a denormal as zero,
+    /// as the M1 Max's do (harness `mtl/den`); a multiply, two compares and
+    /// a select instead of a multiply, two masks, two integer compares, an
+    /// or and a select.
+    pub legacy_fcmp: bool,
+    /// A thread-group barrier (`s_barrier`) in a program that writes UAVs
+    /// fences them for the group (`dx.op.barrier` mode 1 | 4 | 8) instead of
+    /// for the device (1 | 2 | 8), and a lone `s_waitcnt_vscnt` likewise (4
+    /// instead of 2), where the program has none of the
+    /// cross-group coherence the lowering keeps device-wide (`device_sync`:
+    /// glc memory, cache invalidations, store waits with atomics)
+    /// (`emit::clean::GROUP_FENCE`, `VICTORY_GROUP_FENCE=1`). An `s_barrier`
+    /// orders only its own group; through the converter each device fence
+    /// is a run of eleven AGX memory barriers.
+    pub group_fence: bool,
+    /// Raw and structured buffer writes and atomics through a heap view
+    /// run only where they fall inside the view's size (`getDimensions`),
+    /// as the console drops a write past a view's records
+    /// (`emit::clean::GUARD_STORES`, `VICTORY_GUARD_STORES=1`). Redundant
+    /// with the converter's bounds checks; for pipelines converted without
+    /// them (`VICTORY_METAL_NOBOUNDS_AB`), whose writes past a view would
+    /// otherwise land in the title memory beside it. Root views have no
+    /// size on the host and typed views are native texture buffers: left as
+    /// they are.
+    pub guard_stores: bool,
+    /// A mesh program as a compute program writing its outputs to memory
+    /// (`emit::Options::mesh_cv`, `emit::mesh_cv`).
+    pub mesh_cv: bool,
+    /// Legacy float multiplies (`v_mul_legacy_f32`, `v_mac_legacy_f32`,
+    /// `v_mad_legacy_f32`) as plain IEEE multiplies, and `v_mac_*`/`v_mad_*`
+    /// fused via `dx.op.tertiary.f32(FMad)` (`emit::clean::PLAIN_LEGACY_MUL`,
+    /// `VICTORY_PLAIN_LEGACY_MUL=1`).
+    pub plain_legacy_mul: bool,
+    /// `v_rcp_f32` / `v_rcp_iflag_f32` as `fdiv fast 1.0, a` (LLVM fast-math
+    /// flags `0x1F`) so Metal emits 1-cycle hardware `rcp` instead of a 12-op
+    /// software Newton-Raphson reciprocal (`emit::clean::FAST_RCP`,
+    /// `VICTORY_FAST_RCP=1`).
+    pub fast_rcp: bool,
+    /// A rectangle-list vertex program lowered as a plain triangle-list vertex
+    /// shader expanding 3 corners to 6 vertices (`emit::rect::translate_rect_vs`).
+    pub rect_vs: bool,
+}
+
+/// Writes [`Mac::guard_stores`] guarded, in every translation so far.
+static GUARDED_STORES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn note_guarded_store() {
+    GUARDED_STORES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How many writes [`Mac::guard_stores`] has guarded in this process.
+pub fn guarded_stores() -> u64 {
+    GUARDED_STORES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 thread_local! {
@@ -542,5 +633,22 @@ impl Lower<'_> {
         });
         self.write(inst, Reg::S(code + k as u8), seconds, None);
         Ok(())
+    }
+}
+
+impl Lower<'_> {
+    /// The minimum of the 2x2 texels a bilinear sample at `point` weighs, in channel `channel`
+    /// (`Mac::min_gather`): one gather and three minimums. `args` holds the gather's view and sampler.
+    /// After WinMac (GPL-3.0-or-later, github.com/sahib453/WinMac).
+    pub(super) fn min_gather(&mut self, c: usize, mut args: Vec<V>, point: &[V], channel: u32) -> V {
+        args.extend(point);
+        args.push(self.s.m.i32(channel));
+        let g = self.s.op(c, "textureGather.f32", Attr::ReadOnly, self.s.t.res_ret, 73, &args);
+        let mut m = self.s.m.extract(c, g, 0);
+        for k in 1..4 {
+            let x = self.s.m.extract(c, g, k);
+            m = self.binary(36, m, x);
+        }
+        m
     }
 }

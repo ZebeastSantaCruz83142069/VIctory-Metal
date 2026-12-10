@@ -111,6 +111,28 @@ fn the_completion_word_moves_with_no_wait() {
     m.release(w.handle);
 }
 
+#[test]
+fn wait_keeps_every_write_visible_across_completion_ring_wrap() {
+    let Some(m) = bridge("wait_keeps_every_write_visible_across_completion_ring_wrap") else { return };
+    const COMMANDS: usize = 280;
+    let memory = Memory::new(1 << 16);
+    memory.bytes().fill(0);
+    let wrapped = m.wrap(memory.at, memory.len).expect("wrap");
+    let errors = m.errors();
+    let mut last = 0;
+    for i in 0..COMMANDS {
+        let mut stream = Stream::default();
+        stream.fill(wrapped.handle, (i * 4) as u64, 4, (i % 251 + 1) as u8);
+        last = m.submit(&mut stream).expect("submit after reusing a completion slot");
+    }
+    assert!(m.wait(last, Duration::from_secs(5)) >= last);
+    assert_eq!(m.errors(), errors);
+    for (i, bytes) in memory.bytes()[..COMMANDS * 4].chunks_exact(4).enumerate() {
+        assert_eq!(bytes, [(i % 251 + 1) as u8; 4], "missing fill {i}");
+    }
+    m.release(wrapped.handle);
+}
+
 /// binding-test.hlsl: VIctory's host binding contract (user data at b0,
 /// root views in space 1, the space-2 tables, a static sampler, both heaps
 /// directly indexed), compiled by the build script's DXC.
@@ -135,17 +157,10 @@ fn the_binding_contract_runs_on_metal_through_the_converter() {
     run_binding(m, BINDING, name);
 }
 
-/// The same shader built with no root signature, given one by
-/// `victory_shader::emit::root` (the Metal backend's way): the converter
-/// must read it as DXC's.
 #[cfg(victory_dxc_metal)]
-#[test]
-fn a_root_signature_of_ours_binds_as_dxcs_does() {
-    use victory_shader::emit::root::{Param, ParamKind, RootLayout, RootSampler, Visibility, with_root_signature};
-    let name = "a_root_signature_of_ours_binds_as_dxcs_does";
-    let Some(m) = bridge(name) else { return };
-    let view = |kind, register, space| Param { kind, register, space, visibility: Visibility::All };
-    let linear = victory_shader::emit::StaticSampler {
+fn binding_static_sampler() -> victory_shader::emit::root::RootSampler {
+    use victory_shader::emit::root::{RootSampler, Visibility};
+    let sampler = victory_shader::emit::StaticSampler {
         filter: 0x15,
         address: [1, 1, 1],
         mip_lod_bias: 0.0,
@@ -155,6 +170,25 @@ fn a_root_signature_of_ours_binds_as_dxcs_does() {
         min_lod: 0.0,
         max_lod: f32::MAX,
     };
+    RootSampler {
+        sampler,
+        filter: sampler.filter,
+        register: 0,
+        space: 0,
+        visibility: Visibility::All,
+    }
+}
+
+/// The same shader built with no root signature, given one by
+/// `victory_shader::emit::root` (the Metal backend's way): the converter
+/// must read it as DXC's.
+#[cfg(victory_dxc_metal)]
+#[test]
+fn a_root_signature_of_ours_binds_as_dxcs_does() {
+    use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "a_root_signature_of_ours_binds_as_dxcs_does";
+    let Some(m) = bridge(name) else { return };
+    let view = |kind, register, space| Param { kind, register, space, visibility: Visibility::All };
     let layout = RootLayout {
         params: vec![
             view(ParamKind::Constants { dwords: 16 }, 0, 0),
@@ -165,7 +199,7 @@ fn a_root_signature_of_ours_binds_as_dxcs_does() {
             view(ParamKind::Uav, 0, 2),
             view(ParamKind::Srv, 1, 2),
         ],
-        samplers: vec![RootSampler { sampler: linear, filter: 0x15, register: 0, space: 0, visibility: Visibility::All }],
+        samplers: vec![binding_static_sampler()],
         flags: RootLayout::flags_for(true),
     };
     let container = with_root_signature(BARE, &layout.serialize()).expect("container");
@@ -188,15 +222,23 @@ fn run_binding(m: &Metal, container: &[u8], name: &str) {
         Err(e) => panic!("pipeline: {e}"),
     };
     assert_eq!(pipeline.threads, [64, 1, 1]);
-    // A 4x4 texture of 1.5 everywhere: any filter gives 1.5.
+    // At the fixture's UV, nearest samples the first column (1.0), while
+    // linear interpolates a quarter of the way toward the second (2.0).
     const RGBA32_FLOAT: u64 = 125;
     let texture = m
         .texture(TextureArgs { kind: 2, format: RGBA32_FLOAT, width: 4, height: 4, usage: 1, storage: 0, ..Default::default() })
         .expect("texture");
-    let mut texels = [1.5f32; 64];
+    let mut texels = [0.0f32; 64];
+    for (i, texel) in texels.chunks_exact_mut(4).enumerate() {
+        texel.fill((1 + 4 * (i % 4)) as f32);
+    }
     m.texture_region(texture.handle, true, (4, 4), texels.as_mut_ptr().cast(), 64);
     let sampler = m
-        .sampler(SamplerArgs { min: 1, mag: 1, lod_max: u64::from(f32::MAX.to_bits()), normalized: 1, ..Default::default() })
+        .sampler(SamplerArgs {
+            lod_max: u64::from(f32::MAX.to_bits()),
+            normalized: 1,
+            ..Default::default()
+        })
         .expect("sampler");
     // Heaps and data, each its own wrap (a heap is bound from its start).
     let (heap, samplers, data) = (Memory::new(1 << 16), Memory::new(1 << 16), Memory::new(1 << 20));
@@ -210,7 +252,7 @@ fn run_binding(m: &Metal, container: &[u8], name: &str) {
     unsafe {
         let views = heap.at.cast::<Entry>();
         views.add(5).write(Entry { gpu: 0, view: texture.resource_id, metadata: 0 });
-        views.add(7).write(Entry { gpu: at(0x2000), view: 0, metadata: 256 });
+        views.add(7).write(Entry { gpu: at(0x2000), view: 0, metadata: 512 });
         samplers.at.cast::<Entry>().add(3).write(Entry { gpu: sampler.resource_id, view: 0, metadata: 0 });
     }
     let words = data.words();
@@ -221,7 +263,8 @@ fn run_binding(m: &Metal, container: &[u8], name: &str) {
         words[0x8000 / 4 + i] = 7 * i as u32;
     }
     // The top-level argument buffer, as the converter's reflection lays it
-    // out: 16 user-data dwords, then each root view's GPU address.
+    // out: 16 user-data dwords, the root view GPU addresses, then the
+    // converter's extra table for static samplers.
     let mut arguments = [0u8; 128];
     for (i, v) in [5u32, 3, 7].iter().enumerate() {
         arguments[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
@@ -229,14 +272,20 @@ fn run_binding(m: &Metal, container: &[u8], name: &str) {
     for (i, offset) in [0x5000u64, 0x6000, 0x3000, 0x8000, 0x4000, 0x7000].iter().enumerate() {
         arguments[64 + i * 8..72 + i * 8].copy_from_slice(&at(*offset).to_le_bytes());
     }
+    let static_samplers = crate::descriptor::metal::static_sampler_table(&[binding_static_sampler()])
+        .expect("static sampler table");
+    arguments[112..120].copy_from_slice(&static_samplers.to_le_bytes());
     let mut s = Stream::default();
     s.dispatch(pipeline.handle, pipeline.threads, (wh.handle, ws.handle), &arguments, [1, 1, 1]);
     let serial = m.submit(&mut s).expect("submit");
     assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
     assert_eq!(m.errors(), 0);
-    let base = 3.0f32.to_bits();
     for i in 0..64u32 {
-        assert_eq!(words[0x2000 / 4 + i as usize], base + 7 * i + 10 + 100 + 1000, "output {i}");
+        let expected = 1.0f32.to_bits() + 7 * i + 10 + 100 + 1000;
+        let output = 0x2000 / 4 + 2 * i as usize;
+        assert_eq!(words[output], expected, "heap sampler and buffer inputs, thread {i}");
+        assert_eq!(words[output + 1], 2.0f32.to_bits(), "static sampler, thread {i}");
+        assert_eq!(words[0x3000 / 4 + i as usize], expected, "root UAV, thread {i}");
     }
     assert_eq!(words[0x4000 / 4], 1, "the written-pages bitmap");
     for h in [wh.handle, ws.handle, wd.handle, texture.handle, sampler.handle, pipeline.handle] {
@@ -274,7 +323,7 @@ fn draw_triangle(name: &str, mesh: bool) {
     targets.colors[0] = RGBA8_UNORM;
     targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
     let program = if mesh { crate::metal::Program::Mesh(&first) } else { crate::metal::Program::Vertex(&first) };
-    let pipeline = match m.render_pipeline(program, Some(&pixel), &targets, &[]) {
+    let pipeline = match m.render_pipeline(program, Some(&pixel), &targets, &[], 0) {
         Ok(p) => p,
         Err(e) if e.contains("VICTORY_MSC_LIB") => {
             println!("SKIPPED {name}: {e}");
@@ -289,21 +338,23 @@ fn draw_triangle(name: &str, mesh: bool) {
     let target = m
         .texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: 64, height: 64, usage: 1 | 4, storage: 0, ..Default::default() })
         .expect("target");
-    let colour = [0.25f32, 0.5, 0.75, 1.0];
-    let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
+    let colours = [[0.25f32, 0.5, 0.75, 1.0], [0.75, 0.25, 0.5, 1.0]];
+    let arguments = colours.map(|colour| colour.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>());
     let mut s = Stream::default();
     let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
     s.pass(&[(attachment, [0.0; 4])], None, None, (64, 64), 1, 1);
     s.render_pipeline(pipeline.handle, 0);
     s.raster(0, 0, 0, [0.0; 3], 0);
     s.viewports(&[[0.0, 0.0, 64.0, 64.0, 0.0, 1.0]]);
-    s.scissors(&[[0, 0, 64, 64]]);
-    s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
     const TRIANGLE: u64 = 3;
-    if mesh {
-        s.draw_mesh([1, 1, 1], pipeline.threads);
-    } else {
-        s.draw(TRIANGLE, 0, 3, 1, 0);
+    for (x, bytes) in [(0, &arguments[0]), (0, &arguments[0]), (32, &arguments[1])] {
+        s.scissors(&[[x, 0, 32, 64]]);
+        s.args(stream::RenderStage::Fragment, (0, 0), bytes);
+        if mesh {
+            s.draw_mesh([1, 1, 1], pipeline.threads);
+        } else {
+            s.draw(TRIANGLE, 0, 3, 1, 0);
+        }
     }
     s.end_pass();
     let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
@@ -311,9 +362,11 @@ fn draw_triangle(name: &str, mesh: bool) {
     assert_eq!(m.errors(), 0, "a command buffer ended in an error");
     let mut pixels = vec![0u8; 64 * 64 * 4];
     m.texture_region(target.handle, false, (64, 64), pixels.as_mut_ptr(), 256);
-    let want = [64u8, 128, 191, 255];
-    let wrong = pixels.chunks(4).filter(|p| p.iter().zip(want).any(|(&a, b)| a.abs_diff(b) > 1)).count();
-    assert_eq!(wrong, 0, "{wrong} of 4096 pixels are not {want:?}; the first is {:?}", &pixels[..4]);
+    let expected = [[64u8, 128, 191, 255], [191, 64, 128, 255]];
+    for (i, actual) in pixels.chunks_exact(4).enumerate() {
+        let want = expected[usize::from(i % 64 >= 32)];
+        assert!(actual.iter().zip(want).all(|(&a, b)| a.abs_diff(b) <= 1), "pixel {i}: expected {want:?}, got {actual:?}");
+    }
     for h in [target.handle, pipeline.handle] {
         m.release(h);
     }
@@ -356,7 +409,7 @@ fn a_dual_source_blend_reads_the_pixel_programs_second_target() {
     let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
     targets.colors[0] = RGBA8_UNORM;
     targets.blend[0] = blend_word(true, [15, 0, 0], [17, 0, 0], 15);
-    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
+    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[], 0) {
         Ok(p) => p,
         Err(e) if e.contains("VICTORY_MSC_LIB") => {
             println!("SKIPPED {name}: {e}");
@@ -418,7 +471,7 @@ fn an_input_layout_reads_vertex_buffers_through_metals_vertex_fetch() {
     targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
     let mut position = VertexInput { format: 29, ..Default::default() };
     position.name[..9].copy_from_slice(b"position0");
-    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[position]) {
+    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[position], 0) {
         Ok(p) => p,
         Err(e) if e.contains("VICTORY_MSC_LIB") => {
             println!("SKIPPED {name}: {e}");
@@ -499,7 +552,7 @@ fn rectangle_lists_draw_through_the_geometry_emulation() {
     targets.colors[0] = RGBA8_UNORM;
     targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
     let program = crate::metal::Program::Geometry { vertex: &vertex, geometry: &geometry };
-    let pipeline = match m.render_pipeline(program, Some(&pixel), &targets, &[]) {
+    let pipeline = match m.render_pipeline(program, Some(&pixel), &targets, &[], 0) {
         Ok(p) => p,
         Err(e) if e.contains("VICTORY_MSC_LIB") => {
             println!("SKIPPED {name}: {e}");
@@ -727,7 +780,7 @@ fn indirect_draws_run_their_records_up_to_the_count() {
     targets.colors[0] = RGBA8_UNORM;
     // One, one, add: each draw adds the colour.
     targets.blend[0] = blend_word(true, [1, 1, 0], [1, 1, 0], 15);
-    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
+    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[], 0) {
         Ok(p) => p,
         Err(e) if e.contains("VICTORY_MSC_LIB") => {
             println!("SKIPPED {name}: {e}");
@@ -1008,4 +1061,51 @@ fn wrap_opens_write_watch_pages_for_gpu_writes() {
     m.release(w.handle);
     // SAFETY: ours, no longer used.
     unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
+}
+
+/// GTA VI copies its scene depth (Depth32Float_Stencil8) into a Depth32Float
+/// texture every frame. Metal copies neither between those formats nor one
+/// plane texture to texture, so the list copies through a buffer, the depth
+/// read out with `DepthFromDepthStencil` (`Stream::download_plane`): each
+/// plane reads out, and the depth goes into a depth texture and back.
+#[test]
+fn a_depth_stencil_textures_planes_read_out_and_its_depth_copies_to_a_depth_texture() {
+    let name = "a_depth_stencil_textures_planes_read_out_and_its_depth_copies_to_a_depth_texture";
+    let Some(m) = bridge(name) else { return };
+    use format::mtl::{DEPTH32_FLOAT, DEPTH32_FLOAT_STENCIL8};
+    let (w, h) = (64u32, 32u32);
+    let ds = m
+        .texture(TextureArgs { kind: 2, format: DEPTH32_FLOAT_STENCIL8, width: 64, height: 32, usage: 1 | 4, storage: 2, ..Default::default() })
+        .expect("depth-stencil texture");
+    let d = m
+        .texture(TextureArgs { kind: 2, format: DEPTH32_FLOAT, width: 64, height: 32, usage: 1 | 4, storage: 2, ..Default::default() })
+        .expect("depth texture");
+    let out = Memory::new(1 << 16);
+    out.bytes().fill(0x55);
+    let wrap = m.wrap(out.at, out.len).expect("wrap");
+    let (row, image) = (u64::from(w) * 4, u64::from(w) * 4 * u64::from(h));
+    let mut s = Stream::default();
+    // The bridge's actions: load 1 clears, store 0 stores.
+    let a = stream::Attachment { texture: ds.handle, level: 0, slice: 0, load: 1, store: 0 };
+    s.pass(&[], Some((a, 0.25)), Some((a, 7)), (w, h), 1, 1);
+    s.end_pass();
+    s.barrier();
+    s.download_plane(ds.handle, 0, 0, [0; 3], [w, h, 1], wrap.handle, 0, row, image, false);
+    s.download_plane(ds.handle, 0, 0, [0; 3], [w, h, 1], wrap.handle, 0x8000, u64::from(w), u64::from(w * h), true);
+    s.barrier();
+    s.upload(wrap.handle, 0, row, image, d.handle, 0, 0, [0; 3], [w, h, 1]);
+    s.barrier();
+    s.download(d.handle, 0, 0, [0; 3], [w, h, 1], wrap.handle, 0x4000, row, image);
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    assert_eq!(m.errors(), 0);
+    let words = out.words();
+    let quarter = 0.25f32.to_bits();
+    let n = (w * h) as usize;
+    assert!(words[..n].iter().all(|&x| x == quarter), "depth plane: {:#x}", words[0]);
+    assert!(out.bytes()[0x8000..0x8000 + n].iter().all(|&x| x == 7), "stencil plane: {}", out.bytes()[0x8000]);
+    assert!(words[0x1000..0x1000 + n].iter().all(|&x| x == quarter), "depth texture: {:#x}", words[0x1000]);
+    for handle in [wrap.handle, d.handle, ds.handle] {
+        m.release(handle);
+    }
 }

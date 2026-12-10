@@ -42,6 +42,11 @@ fn queue<'a>(this: This) -> &'a Queue {
     unsafe { &*this.cast::<Queue>() }
 }
 
+/// The D3D12 list type of a queue of ours (0 direct, 2 compute, 3 copy).
+pub(crate) fn kind_of(this: This) -> u32 {
+    queue(this).kind
+}
+
 pub(crate) extern "system" fn create(
     _: This,
     desc: *const QueueDesc,
@@ -829,13 +834,18 @@ extern "system" fn present(
         if crate::metal::on() { crate::list::title_draws() } else { crate::draw::drawn() },
     );
     // mac: the auto-exposure's step (`VICTORY_EXPOSURE_REALTIME`).
-    crate::exposure_rate::presented();
+    crate::exposure_rate::presented(crate::exposure_rate::PresentEvent::Title);
     // mac: `VICTORY_RENDER_SIZE_LOG=1` (`crate::render_size`): its 5 s line.
     crate::render_size::presented(frame);
     // mac: `VICTORY_AB` (`crate::ab`): the frame's lines name the side its
     // work ran on, and the side may flip here for the frames after.
+    // On the Metal route the host draws nothing: the title's draws arm it.
     #[cfg(windows)]
-    crate::ab::present(frame, crate::draw::drawn, crate::mac_switches::ab_blocked);
+    crate::ab::present(
+        frame,
+        || if crate::metal::on() { crate::list::title_draws() } else { crate::draw::drawn() },
+        crate::mac_switches::ab_blocked,
+    );
     #[cfg(windows)]
     account_frame(frame);
     #[cfg(windows)]

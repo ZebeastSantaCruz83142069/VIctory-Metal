@@ -90,6 +90,9 @@ impl std::fmt::Debug for Shader {
 
 /// Every container seen, by full content hash.
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+/// mac (`VICTORY_SHADER_AB`, [`crate::shader_ab`]): each shader's twin, translated with side B's options.
+#[cfg(windows)]
+static SHADERS_B: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
@@ -110,6 +113,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 // (`crate::ray_skip`; nothing while it is off).
                 #[cfg(windows)]
                 crate::ray_skip::note_program(stage, &full.to_hex()[..16], bytes);
+                // mac: the programs `VICTORY_METAL_UAV_WATCH_ONLY` names
+                // (`crate::uav_watch`; nothing while it is unset).
+                #[cfg(windows)]
+                crate::uav_watch::note_program(&full.to_hex()[..16], bytes);
                 // mac: the program `VICTORY_ALPHA_LIGHT` works after
                 // (`crate::alpha_light`; nothing while it is off).
                 #[cfg(windows)]
@@ -118,10 +125,25 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 // while `VICTORY_RENDER_SIZE_LOG` is off).
                 #[cfg(windows)]
                 crate::render_size::note_program(stage, &full.to_hex()[..16], bytes);
+                // mac: every program's name (`crate::shader_names`; nothing
+                // while `VICTORY_SHADER_NAMES` is off).
+                #[cfg(windows)]
+                crate::shader_names::note_program(stage, &full.to_hex()[..16], bytes);
                 Arc::new(Shader::with_hash(stage, bytes, full))
             })
             .clone()
     };
+    // mac: its twin for side B, while the bytes are at hand (`VICTORY_SHADER_AB`; only the programs
+    // `VICTORY_SHADER_AB_PROGRAMS` names, when set).
+    #[cfg(windows)]
+    if crate::shader_ab::on() && crate::shader_ab::listed(&full.to_hex()[..16]) {
+        SHADERS_B
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .entry(*full.as_bytes())
+            .or_insert_with(|| Shader::own(stage, bytes, crate::shader_ab::options()));
+    }
     // Written outside the lock every pipeline creation takes.
     #[cfg(windows)]
     if created {
@@ -262,7 +284,9 @@ impl Shader {
                             || (self.stage == "mesh"
                                 && victory_shader::emit::mesh_outputs(&t.host.dxil)
                                     .is_some_and(|o| o.bytes() > link_mesh_over()))
-                    });
+                    }) || (self.stage == "mesh" && mesh_cv_pipeline(false))
+                        || (self.stage == "vertex" && rect_vs_on())
+                        || (matches!(self.stage, "mesh" | "pixel") && mesh_merge_on());
                     if !keep {
                         *container = Vec::new();
                     }
@@ -284,7 +308,10 @@ impl Shader {
                             "shader translated"
                         );
                         // D3DMetal makes such a pipeline and marks it a no-op:
-                        // its draws are dropped without an error (#132).
+                        // its draws are dropped without an error (#132). Linking
+                        // with each pixel shader (on under Wine) usually brings it
+                        // under: "mesh and pixel linked under 32 KiB" says so per
+                        // pair, and a pair still over is refused and logged.
                         use victory_shader::emit::{METAL_MESH_OUTPUT_BYTES, mesh_outputs};
                         if let Some(o) = mesh_outputs(&t.host.dxil)
                             .filter(|o| o.bytes() > METAL_MESH_OUTPUT_BYTES)
@@ -298,7 +325,7 @@ impl Shader {
                                 primitives = o.primitives,
                                 vertex_components = o.vertex_components,
                                 primitive_components = o.primitive_components,
-                                "mesh shader outputs exceed Metal's limit; its draws are likely dropped"
+                                "mesh shader outputs exceed Metal's limit before linking with its pixel shaders"
                             );
                         }
                     }
@@ -390,6 +417,7 @@ fn translate(
     container: &[u8],
     options: Option<victory_shader::emit::Options>,
 ) -> (Result<Translated, String>, bool) {
+    let options = options.or_else(|| crate::mac_switches::program_options_override(container));
     let (host, cached) = match options {
         Some(options) => crate::shader_cache::host_shader_with(container, options),
         None => crate::shader_cache::host_shader(container),
@@ -514,7 +542,7 @@ struct LinkedPair {
 }
 
 #[cfg(windows)]
-type LinkedKey = ([u8; 32], Option<[u8; 32]>);
+type LinkedKey = ([u8; 32], Option<[u8; 32]>, bool);
 
 #[cfg(windows)]
 impl Shader {
@@ -534,6 +562,293 @@ impl Shader {
     }
 }
 
+/// Which passes may replace mesh draws with their compute and vertex twins.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MeshCvMode {
+    Off,
+    ShadowAtlases,
+    All,
+}
+
+#[cfg(windows)]
+fn mesh_cv_mode(value: &str) -> MeshCvMode {
+    match value.trim() {
+        "" | "0" | "off" | "false" => MeshCvMode::Off,
+        "all" => MeshCvMode::All,
+        _ => MeshCvMode::ShadowAtlases,
+    }
+}
+
+#[cfg(windows)]
+fn mesh_cv_mode_at(b: bool) -> MeshCvMode {
+    static BASE: OnceLock<MeshCvMode> = OnceLock::new();
+    let base = *BASE.get_or_init(|| {
+        let mode = mesh_cv_mode(&std::env::var("VICTORY_METAL_MESH_CV").unwrap_or_default());
+        if mode != MeshCvMode::Off {
+            tracing::info!(?mode, "VICTORY_METAL_MESH_CV: mesh pipelines get compute and vertex twins");
+        }
+        mode
+    });
+    crate::ab::value_at(
+        "VICTORY_METAL_MESH_CV",
+        b,
+        base,
+        |a| if *a == MeshCvMode::Off { MeshCvMode::ShadowAtlases } else { MeshCvMode::Off },
+        mesh_cv_mode,
+    )
+}
+
+/// Build twins for either side of an A/B. Pipelines with color targets can
+/// use a twin only in the unrestricted diagnostic mode.
+#[cfg(windows)]
+pub(crate) fn mesh_cv_pipeline(has_color: bool) -> bool {
+    [false, true].into_iter().any(|side| match mesh_cv_mode_at(side) {
+        MeshCvMode::Off => false,
+        MeshCvMode::ShadowAtlases => !has_color,
+        MeshCvMode::All => true,
+    })
+}
+
+/// With `VICTORY_METAL_MESH_CV=1`, keep the scene depth and color passes
+/// native. A late fallback on either pass otherwise pairs different depth
+/// values, even with the bridge's frame gate. `all` is for diagnostics.
+/// A disabled pass returns `None`. An enabled pass returns whether a missing
+/// twin should hold the whole frame.
+#[cfg(windows)]
+pub(crate) fn mesh_cv_frame_hold(b: bool, shadow_atlas: bool) -> Option<bool> {
+    static LOCAL_FALLBACK: OnceLock<bool> = OnceLock::new();
+    let local = *LOCAL_FALLBACK.get_or_init(|| crate::switch::on("VICTORY_METAL_MESH_CV_LOCAL_FALLBACK"));
+    mesh_cv_draw_policy(mesh_cv_mode_at(b), shadow_atlas, local)
+}
+
+/// The frame needs a hold only when a fallback can split an equal-depth
+/// pair. A standalone shadow atlas has no matching color pass.
+#[cfg(windows)]
+fn mesh_cv_draw_policy(mode: MeshCvMode, shadow_atlas: bool, local_fallback: bool) -> Option<bool> {
+    match mode {
+        MeshCvMode::All => Some(true),
+        MeshCvMode::ShadowAtlases if shadow_atlas => Some(!local_fallback),
+        _ => None,
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn mesh_cv_local_fallback_leaves_scene_depth_and_color_together() {
+    assert_eq!(mesh_cv_draw_policy(MeshCvMode::Off, true, true), None);
+    assert_eq!(mesh_cv_draw_policy(MeshCvMode::ShadowAtlases, false, true), None);
+    assert_eq!(mesh_cv_draw_policy(MeshCvMode::ShadowAtlases, true, true), Some(false));
+    assert_eq!(mesh_cv_draw_policy(MeshCvMode::ShadowAtlases, true, false), Some(true));
+    assert_eq!(mesh_cv_draw_policy(MeshCvMode::All, true, true), Some(true));
+    assert_eq!(mesh_cv_draw_policy(MeshCvMode::All, false, true), Some(true));
+}
+
+/// A mesh program translated as compute ([`mesh_cv_pipeline`]): the shader as
+/// its twin's only stage, and what the program writes.
+#[cfg(windows)]
+pub(crate) struct CvTranslation {
+    pub(crate) shader: Arc<Shader>,
+    pub(crate) shape: victory_shader::emit::CvShape,
+}
+
+/// The mesh shader `ms` translated as compute, made once per shader (`None`
+/// where it does not translate so, said once). Cached on disk under
+/// `<VICTORY_CACHE_DIR>/cv-v2/` without touching `shader_cache.rs`.
+#[cfg(windows)]
+pub(crate) fn translate_cv(
+    ms: &Shader,
+    key: [u8; 32],
+    options: victory_shader::emit::Options,
+    depth_only: bool,
+) -> Option<Arc<CvTranslation>> {
+    type Cell = Arc<OnceLock<Option<Arc<CvTranslation>>>>;
+    static MADE: Mutex<Option<HashMap<[u8; 32], Cell>>> = Mutex::new(None);
+    let cell = MADE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .entry(key)
+        .or_default()
+        .clone();
+    cell.get_or_init(|| {
+        let orig = ms.translated()?;
+        if let Some((host, shape)) = crate::cv_cache::load(&key) {
+            let t = Translated { host, used: orig.used.clone(), format: orig.format };
+            return Some(Arc::new(CvTranslation { shader: ms.with_translation(t), shape }));
+        }
+        let mut bytes = ms.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if bytes.is_empty()
+            && let (Some(full), Some(dir)) = (ms.spilled.get(), SPILL_DIR.get())
+        {
+            bytes = crate::read_file(&spill_path(dir, full)).unwrap_or_default();
+        }
+        if bytes.is_empty() {
+            tracing::info!(mesh = %ms.hash, "mesh as compute: the program's bytes are gone");
+            return None;
+        }
+        let res = if depth_only {
+            victory_shader::emit::translate_cv_depth_only(&bytes, options)
+        } else {
+            victory_shader::emit::translate_cv(&bytes, options)
+        };
+        match res {
+            Ok((host, shape)) => {
+                crate::cv_cache::store(&key, &host, &shape);
+                let t = Translated { host, used: orig.used.clone(), format: orig.format };
+                Some(Arc::new(CvTranslation { shader: ms.with_translation(t), shape }))
+            }
+            Err(e) => {
+                tracing::info!(mesh = %ms.hash, depth_only, error = %e, "mesh as compute: not translated");
+                None
+            }
+        }
+    })
+    .clone()
+}
+
+/// `VICTORY_METAL_MESH_MERGE=1` (off by default; `report` is the bridge's
+/// diagnostics only): mesh pipelines get a merged-draw twin
+/// (`pipeline::metal::MergeTwin`), and each one-record mesh ExecuteIndirect
+/// of one tells the bridge so (`metal::stream::Kind::MeshMerge`), which draws
+/// runs of neighbours that differ only in their user data as one draw.
+#[cfg(windows)]
+pub(crate) fn mesh_merge_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_METAL_MESH_MERGE").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+        if on {
+            tracing::info!("VICTORY_METAL_MESH_MERGE=1: mesh pipelines get merged-draw twins");
+        }
+        on
+    })
+}
+
+/// A shader's console container, from memory or its spill file (empty when gone).
+#[cfg(windows)]
+fn shader_bytes(s: &Shader) -> Vec<u8> {
+    let mut bytes = s.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if bytes.is_empty()
+        && let (Some(full), Some(dir)) = (s.spilled.get(), SPILL_DIR.get())
+    {
+        bytes = crate::read_file(&spill_path(dir, full)).unwrap_or_default();
+    }
+    bytes
+}
+
+/// A mesh program and its pixel program translated as merged-draw twins
+/// ([`mesh_merge_on`]).
+#[cfg(windows)]
+pub(crate) struct MergedPair {
+    pub(crate) mesh: Arc<Shader>,
+    pub(crate) pixel: Option<Arc<Shader>>,
+}
+
+/// The merged twins of `ms` and `ps` (translated together as
+/// `translate_linked` does with `link`, else apart), made once per pair and
+/// kept on disk (`cv_cache::load_pair`); `None` where they do not translate.
+#[cfg(windows)]
+pub(crate) fn translate_merged(ms: &Shader, ps: Option<&Shader>, link: Option<u8>) -> Option<Arc<MergedPair>> {
+    type Cell = Arc<OnceLock<Option<Arc<MergedPair>>>>;
+    static MADE: Mutex<Option<HashMap<[u8; 32], Cell>>> = Mutex::new(None);
+    let options = ms.options.unwrap_or_else(crate::shader_cache::runtime_options);
+    let key = crate::cv_cache::pair_key(&ms.full_hash, ps.map(|p| &p.full_hash), options, link);
+    let cell = MADE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).entry(key).or_default().clone();
+    cell.get_or_init(|| {
+        let wrap = |s: &Shader, host| -> Option<Arc<Shader>> {
+            let t = s.translated()?;
+            Some(s.with_translation(Translated { host, used: t.used.clone(), format: t.format }))
+        };
+        let pair = match crate::cv_cache::load_pair(&key) {
+            Some(pair) => pair,
+            None => {
+                let mesh_bytes = shader_bytes(ms);
+                let pixel_bytes = ps.map(shader_bytes);
+                if mesh_bytes.is_empty() || pixel_bytes.as_ref().is_some_and(Vec::is_empty) {
+                    tracing::info!(mesh = %ms.hash, "mesh merge: the programs' bytes are gone");
+                    return None;
+                }
+                match victory_shader::emit::translate_merged_pair(&mesh_bytes, pixel_bytes.as_deref(), options, link) {
+                    Ok(pair) => {
+                        crate::cv_cache::store_pair(&key, &pair.0, pair.1.as_ref());
+                        pair
+                    }
+                    Err(e) => {
+                        tracing::info!(mesh = %ms.hash, pixel = ps.map_or("none", |p| p.hash.as_str()), error = %e, "mesh merge: no twin");
+                        return None;
+                    }
+                }
+            }
+        };
+        let mesh = wrap(ms, pair.0)?;
+        let pixel = match (ps, pair.1) {
+            (Some(p), Some(host)) => Some(wrap(p, host)?),
+            (None, None) => None,
+            _ => return None,
+        };
+        Some(Arc::new(MergedPair { mesh, pixel }))
+    })
+    .clone()
+}
+
+/// Whether `VICTORY_METAL_RECT_VS=1` is enabled (keep vertex shader containers
+/// so vertex-bufferless `RECTANGLE_LIST` pipelines translate natively).
+#[cfg(windows)]
+pub(crate) fn rect_vs_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_METAL_RECT_VS")
+            .ok()
+            .is_some_and(|v| !matches!(v.trim(), "" | "0" | "off" | "false"));
+        if on {
+            tracing::info!("VICTORY_METAL_RECT_VS=1: vertex-bufferless RECTANGLE_LIST pipelines use native 6-vertex triangle vertex shaders");
+        }
+        on
+    })
+}
+
+/// The rectangle-list vertex shader `vs` translated directly as a 6-vertex-per-rect
+/// triangle-list vertex shader (`VICTORY_METAL_RECT_VS=1`), made once per shader.
+#[cfg(windows)]
+pub(crate) fn translate_rect_vs(vs: &Shader) -> Option<Arc<Shader>> {
+    type Cell = Arc<OnceLock<Option<Arc<Shader>>>>;
+    static MADE: Mutex<Option<HashMap<([u8; 32], u32), Cell>>> = Mutex::new(None);
+    let options = vs.options.unwrap_or_else(crate::shader_cache::runtime_options);
+    let key = (vs.full_hash, options.shader_clean);
+    let cell = MADE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .entry(key)
+        .or_default()
+        .clone();
+    cell.get_or_init(|| {
+        let orig = vs.translated()?;
+        let mut bytes = vs.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if bytes.is_empty()
+            && let (Some(full), Some(dir)) = (vs.spilled.get(), SPILL_DIR.get())
+        {
+            bytes = crate::read_file(&spill_path(dir, full)).unwrap_or_default();
+        }
+        if bytes.is_empty() {
+            tracing::info!(vertex = %vs.hash, "rect_vs: the program's bytes are gone");
+            return None;
+        }
+        match victory_shader::emit::translate_rect_vs(&bytes, options) {
+            Ok(host) => {
+                tracing::info!(vertex = %vs.hash, dxil_bytes = host.dxil.len(), "rect_vs: translated native rectangle vertex shader");
+                let t = Translated { host, used: orig.used.clone(), format: orig.format };
+                Some(vs.with_translation(t))
+            }
+            Err(e) => {
+                tracing::info!(vertex = %vs.hash, error = %e, "rect_vs: falling back to geometry shader");
+                None
+            }
+        }
+    })
+    .clone()
+}
+
 /// Re-translates a mesh shader together with its paired pixel shader (if any)
 /// so arbitrary mesh outputs unread by the pixel shader are pruned under
 /// Metal's 32 KiB mesh output limit (`victory_shader::emit::METAL_MESH_OUTPUT_BYTES`).
@@ -543,7 +858,9 @@ pub(crate) fn translate_linked(
     ps: Option<&Shader>,
 ) -> Option<(Arc<Shader>, Option<Arc<Shader>>)> {
     static LINKED: Mutex<Option<HashMap<LinkedKey, Option<LinkedPair>>>> = Mutex::new(None);
-    let key = (ms.full_hash, ps.map(|p| p.full_hash));
+    // A shader with options of its own (a `VICTORY_SHADER_AB` twin) links
+    // under them, apart from the shared ones.
+    let key = (ms.full_hash, ps.map(|p| p.full_hash), ms.options.is_some());
     if let Some(hit) = LINKED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -554,7 +871,7 @@ pub(crate) fn translate_linked(
             .as_ref()
             .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
     }
-    let options = crate::shader_cache::runtime_options();
+    let options = ms.options.unwrap_or_else(crate::shader_cache::runtime_options);
     let (translated, from_cache) = crate::shader_cache::host_linked(
         &ms.full_hash,
         ps.map(|p| &p.full_hash),
@@ -654,13 +971,23 @@ struct Pipeline {
     /// Which ray passes `VICTORY_RAY_SKIP` leaves out it is, by bits
     /// ([`ray_pass_left_out`]): 0 for none (always while it is off, unless
     /// `VICTORY_AB` flips it: then what either side leaves out; and for the
-    /// programs the ambient stand-in works after).
+    /// programs the ambient stand-in works after, except `probe_resolve` on
+    /// Metal when `ambient_raise` overwrites `LIGHT` completely).
     #[cfg(windows)]
-    ray_pass: u8,
+    ray_pass: u32,
     /// mac: whether its program is the one `VICTORY_ALPHA_LIGHT` works
     /// after ([`alpha_light`]; always false while it is off).
     #[cfg(windows)]
     alpha_light: bool,
+    /// mac: whether `VICTORY_METAL_UAV_WATCH` tells the write watch of its
+    /// buffer UAV writes ([`crate::uav_watch`]: every pipeline unless
+    /// `VICTORY_METAL_UAV_WATCH_ONLY` names programs).
+    #[cfg(windows)]
+    uav_watch: bool,
+    /// mac (`VICTORY_SHADER_AB`): its twin made from side B's translations
+    /// ([`metal_pipeline_side`]); none while the switch is off.
+    #[cfg(windows)]
+    host_b: Option<Arc<make::Pending>>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -717,6 +1044,31 @@ pub(crate) fn metal_pipeline<'a>(this: This) -> Option<&'a metal::MetalPipeline>
         return None;
     }
     make::ready_metal(&pipeline(this).host)
+}
+
+/// [`metal_pipeline`] for a list recording on `VICTORY_AB` side `b`: with
+/// `VICTORY_SHADER_AB` set, side B's is the twin ([`crate::shader_ab`]).
+#[cfg(windows)]
+pub(crate) fn metal_pipeline_side<'a>(this: This, b: bool) -> Option<&'a metal::MetalPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    match (&p.host_b, b) {
+        (Some(twin), true) => {
+            let made = make::ready_metal(twin);
+            crate::shader_ab::used(true, made.is_some());
+            made
+        }
+        (Some(twin), false) => {
+            // The twin starts with its original's first use, so that it is
+            // made by the time the side flips.
+            make::begin(twin);
+            crate::shader_ab::used(false, true);
+            make::ready_metal(&p.host)
+        }
+        (None, _) => make::ready_metal(&p.host),
+    }
 }
 
 /// How a dispatch counted in threads (`DispatchX` with flag 0x20) runs
@@ -841,6 +1193,13 @@ pub(crate) fn ambient_role(this: This) -> u8 {
 #[cfg(windows)]
 pub(crate) fn alpha_light(this: This) -> bool {
     !this.is_null() && pipeline(this).alpha_light
+}
+
+/// mac: whether `VICTORY_METAL_UAV_WATCH` watches the title pipeline's
+/// buffer UAV writes ([`crate::uav_watch`]).
+#[cfg(windows)]
+pub(crate) fn uav_watched(this: This) -> bool {
+    !this.is_null() && pipeline(this).uav_watch
 }
 
 /// mac: the title pipeline's shader hashes, as logged
@@ -1045,6 +1404,21 @@ fn hand_out(
     };
     #[cfg(windows)]
     make::early(&host);
+    // mac (`VICTORY_SHADER_AB`): the twin, from each shader's side-B twin
+    // (not for the builder's own forms), made beside it from the start.
+    #[cfg(windows)]
+    let host_b = (crate::shader_ab::on() && threads.is_none())
+        .then(|| {
+            let twins = SHADERS_B.lock().unwrap_or_else(|e| e.into_inner());
+            let twins = twins.as_ref()?;
+            shaders.iter().map(|s| twins.get(&s.full_hash).cloned()).collect::<Option<Vec<_>>>()
+        })
+        .flatten()
+        .map(|b| Arc::new(make::Pending::twin(b, &host)));
+    #[cfg(windows)]
+    if let Some(b) = &host_b {
+        make::early_twin(b, &host);
+    }
     #[cfg(windows)]
     if builder {
         builder::note(&host, threads.is_some());
@@ -1054,15 +1428,29 @@ fn hand_out(
     }
     #[cfg(windows)]
     let ambient = crate::ambient::role(shaders.iter().map(|s| s.hash.as_str()));
-    // Never a program the stand-in works after (it would not run).
+    // Never a program the stand-in works after (it would not run), except
+    // `VICTORY_RAY_SKIP=probe_resolve` on Metal with `VICTORY_AMBIENT=estimate`
+    // and `VICTORY_AMBIENT_LEFT == 0`, where `list::metal` skips the title
+    // dispatch and still runs `ambient_raise` to overwrite `LIGHT`.
     #[cfg(windows)]
-    let ray_pass = if ambient == 0 {
-        crate::ray_skip::kind(shaders.iter().map(|s| s.hash.as_str()))
-    } else {
-        0
+    let ray_pass = {
+        let kind = crate::ray_skip::kind(shaders.iter().map(|s| s.hash.as_str()));
+        if ambient == 0 {
+            kind
+        } else if ambient == crate::ambient::RESOLVES
+            && crate::metal::on()
+            && crate::ambient_estimate::on()
+            && !crate::ray_skip::ambient_reads_title_light()
+        {
+            kind & crate::ray_skip::PROBE_RESOLVE
+        } else {
+            0
+        }
     };
     #[cfg(windows)]
     let alpha_light = crate::alpha_light::follows(shaders.iter().map(|s| s.hash.as_str()));
+    #[cfg(windows)]
+    let uav_watch = crate::uav_watch::follows(shaders.iter().map(|s| s.hash.as_str()));
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -1078,6 +1466,10 @@ fn hand_out(
         ray_pass,
         #[cfg(windows)]
         alpha_light,
+        #[cfg(windows)]
+        uav_watch,
+        #[cfg(windows)]
+        host_b,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

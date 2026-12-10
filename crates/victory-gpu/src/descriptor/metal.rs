@@ -28,7 +28,8 @@
 //! descriptors) and found no buffer view at computed indices.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
@@ -61,6 +62,274 @@ pub(crate) unsafe fn write_entry(dst: *mut Entry, entry: Entry) {
     words[1].store(entry.view, Ordering::Release);
     words[0].store(entry.gpu, Ordering::Release);
     words[2].store(entry.metadata, Ordering::Release);
+}
+
+/// `VICTORY_METAL_VIEW_HOLD=1` (off by default; `count`: only counts; 9 Dec): a slot's new entry that views a
+/// texture whose upload is not encoded yet (made at this submission, or a finer level than any uploaded that a view
+/// now asks for) is not written into the heap at once while the GPU still has work queued: that work reads the slot
+/// too, and sampled the new texture before its data reached it (black, or a level never uploaded, for a frame;
+/// walking, a wall panel or a body went black for one frame, then sharp). The slot keeps its old entry, and the new
+/// one is copied in on the GPU right after the submission's uploads ([`take_held`], `metal::queue::upload_viewed`).
+/// A later write to a slot whose copy has not run yet goes the same way, so the slot's writes keep their order.
+/// Every mode counts, every 300 frames: entries naming a texture still to upload while GPU work was queued (new
+/// textures, finer levels), entries held, held behind an earlier hold, and copies made.
+fn view_hold_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_METAL_VIEW_HOLD") {
+            Ok(v) if v.trim() == "count" => 2,
+            Ok(v) if crate::switch::value_is_on(Some(std::ffi::OsStr::new(v.trim()))) => 1,
+            _ => 0,
+        };
+        if mode != 0 {
+            tracing::info!(
+                count_only = mode == 2,
+                "VICTORY_METAL_VIEW_HOLD: entries naming a texture still to upload are written on the GPU after its upload"
+            );
+        }
+        mode
+    })
+}
+
+/// A held entry: the heap (its address, entries buffer and entries), the slot and the entry; the texture it views,
+/// if any, and the frame it was first held in (`VICTORY_METAL_VIEW_HOLD_ORDER`).
+struct Held {
+    handle: Handle,
+    entries: usize,
+    entry: Entry,
+    texture: Option<Arc<crate::metal::texture::MetalTexture>>,
+    since: u64,
+}
+
+/// An entry is copied after this many frames even if its texture's upload has not been taken.
+const HELD_MAX_FRAMES: u64 = 2;
+
+impl Held {
+    /// Whether the texture's upload is in this stream or an earlier one: nothing is left to take.
+    fn uploaded(&self) -> bool {
+        self.texture.as_ref().is_none_or(|t| !crate::metal::texture::awaits_upload(t).0)
+    }
+}
+
+/// `VICTORY_METAL_VIEW_HOLD_ORDER`, since the last line: slots written while an upload was taken and not queued, held
+/// entries whose upload was not in the stream at hand, and of those the ones copied anyway.
+static ORDER_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Held entries not yet in a submission, by (heap address, slot).
+static HELD: Mutex<Option<HashMap<(usize, u32), Held>>> = Mutex::new(None);
+static HAS_HELD: AtomicBool = AtomicBool::new(false);
+/// Slots whose held entry's copy is in a submission, with the token that covers it.
+static HELD_SLOTS: Mutex<Option<HashMap<(usize, u32), u64>>> = Mutex::new(None);
+/// The sizes of [`HELD`] and [`HELD_SLOTS`], each stored under its lock: both 0 skips the locks.
+static HELD_N: AtomicUsize = AtomicUsize::new(0);
+static SLOTS_N: AtomicUsize = AtomicUsize::new(0);
+/// The token of a copy recorded but not yet in the submit queue: never finished.
+const UNSUBMITTED: u64 = u64::MAX;
+/// New textures and finer levels still to upload with GPU work queued, held, rewritten while held, held behind a
+/// copy, copies.
+static HOLD_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static HOLD_LOGGED: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_METAL_VIEW_HOLD`: whether `entry` for slot `index` of heap `me` waits for the GPU (true: not written).
+fn hold_entry(me: usize, handle: Handle, entries: *mut Entry, index: u32, entry: Entry, tex: Option<&Arc<crate::metal::texture::MetalTexture>>) -> bool {
+    let mode = view_hold_mode();
+    if mode == 0 {
+        return false;
+    }
+    let (mut awaits, first) = tex.map_or((false, false), |t| crate::metal::texture::awaits_upload(t));
+    let order = crate::metal::texture::hold_order_mode();
+    let unqueued = !awaits && order != 0 && tex.is_some_and(|t| crate::metal::texture::upload_unqueued(t));
+    let any = HELD_N.load(Ordering::Acquire) != 0 || SLOTS_N.load(Ordering::Acquire) != 0;
+    if !awaits && !any && !unqueued {
+        return false;
+    }
+    if any {
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = held.as_mut().and_then(|m| m.get_mut(&(me, index))) {
+            h.entry = entry;
+            h.texture = tex.cloned();
+            HOLD_COUNTS[3].fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+    }
+    let in_flight = any && {
+        let slots = HELD_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        slots.as_ref().and_then(|m| m.get(&(me, index))).is_some_and(|&token| !crate::metal::queue::token_finished(token))
+    };
+    if unqueued && !crate::metal::queue::token_finished(crate::metal::queue::pending_token()) {
+        ORDER_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        awaits = order == 1;
+    }
+    if !awaits && !in_flight {
+        return false;
+    }
+    let busy = !crate::metal::queue::token_finished(crate::metal::queue::pending_token());
+    if awaits && busy {
+        HOLD_COUNTS[if first { 0 } else { 1 }].fetch_add(1, Ordering::Relaxed);
+    }
+    if mode == 2 || !(busy || in_flight) {
+        return false;
+    }
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    let m = held.get_or_insert_with(HashMap::new);
+    let held_entry = Held { handle, entries: entries as usize, entry, texture: tex.cloned(), since: crate::frame::current() };
+    m.insert((me, index), held_entry);
+    HELD_N.store(m.len(), Ordering::Release);
+    HAS_HELD.store(true, Ordering::Release);
+    HOLD_COUNTS[if in_flight { 4 } else { 2 }].fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Whether held entries wait for a submission ([`take_held`]).
+pub(crate) fn has_held() -> bool {
+    HAS_HELD.load(Ordering::Acquire)
+}
+
+/// The held entries' copies, recorded into `stream` after its uploads: their staging memory (released frames on
+/// when dropped) and slots, for [`held_enqueued`].
+pub(crate) struct HeldCopies {
+    _staging: Ours,
+    slots: Vec<(usize, u32)>,
+}
+
+/// `VICTORY_METAL_VIEW_HOLD`: records the held entries' copies into their heaps at the end of `stream` (the
+/// submission's uploads), then a barrier. If no staging memory can be had, writes them now instead.
+pub(crate) fn take_held(stream: &mut crate::metal::Stream) -> Option<HeldCopies> {
+    if view_hold_mode() != 0 {
+        let frame = crate::frame::current();
+        let last = HOLD_LOGGED.load(Ordering::Relaxed);
+        if frame >= last + 300 && HOLD_LOGGED.compare_exchange(last, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            let c: Vec<u64> = HOLD_COUNTS.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
+            tracing::info!(
+                "VICTORY_METAL_VIEW_HOLD frame {frame}: entries naming a texture still to upload with GPU work queued: {} new textures, {} finer levels; held {}, rewritten while held {}, held behind a copy {}, copies {}",
+                c[0], c[1], c[2], c[3], c[4], c[5]
+            );
+            if crate::metal::texture::hold_order_mode() != 0 {
+                let o: Vec<u64> = ORDER_COUNTS.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
+                tracing::info!(
+                    "VICTORY_METAL_VIEW_HOLD_ORDER frame {frame}: slots written while an upload was taken and not queued {}, held entries ahead of their upload {}, copied anyway {}",
+                    o[0], o[1], o[2]
+                );
+            }
+        }
+    }
+    if SLOTS_N.load(Ordering::Acquire) != 0 {
+        let mut slots = HELD_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = slots.as_mut() {
+            m.retain(|_, t| !crate::metal::queue::token_finished(*t));
+            SLOTS_N.store(m.len(), Ordering::Release);
+        }
+    }
+    if !has_held() {
+        return None;
+    }
+    // Drained and marked in flight under HELD's lock, so a write to one of these slots on another thread between
+    // here and `held_enqueued` follows its copy instead of being overwritten by it.
+    let held: Vec<((usize, u32), Held)> = {
+        let mut h = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        HAS_HELD.store(false, Ordering::Release);
+        let order = crate::metal::texture::hold_order_mode();
+        let now = crate::frame::current();
+        let held: Vec<((usize, u32), Held)> = h
+            .as_mut()
+            .map(|m| -> Vec<((usize, u32), Held)> {
+                if order == 0 {
+                    return m.drain().collect();
+                }
+                let mut take = Vec::with_capacity(m.len());
+                let mut ahead = Vec::new();
+                for (k, v) in m.iter() {
+                    if v.uploaded() {
+                        take.push(*k);
+                    } else {
+                        ahead.push((*k, now >= v.since + HELD_MAX_FRAMES));
+                    }
+                }
+                ORDER_COUNTS[1].fetch_add(ahead.len() as u64, Ordering::Relaxed);
+                for (k, old) in ahead {
+                    // `count` copies them all, as without the switch.
+                    if old || order == 2 {
+                        if old {
+                            ORDER_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+                        }
+                        take.push(k);
+                    }
+                }
+                take.into_iter().filter_map(|k| m.remove(&k).map(|v| (k, v))).collect()
+            })
+            .unwrap_or_default();
+        let left = h.as_ref().map_or(0, HashMap::len);
+        HELD_N.store(left, Ordering::Release);
+        if left != 0 {
+            HAS_HELD.store(true, Ordering::Release);
+        }
+        if !held.is_empty() {
+            let mut slots = HELD_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+            let m = slots.get_or_insert_with(HashMap::new);
+            for (k, _) in &held {
+                m.insert(*k, UNSUBMITTED);
+            }
+            SLOTS_N.store(m.len(), Ordering::Release);
+        }
+        held
+    };
+    if held.is_empty() {
+        return None;
+    }
+    let size = std::mem::size_of::<Entry>();
+    let Some(staging) = Ours::new((held.len() * size).next_multiple_of(1 << 16)) else {
+        let _h = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slots = HELD_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        for ((heap, index), h) in &held {
+            // SAFETY: the heap's entries (a dropped heap's held entries are forgotten first, `forget_held`).
+            unsafe { write_entry((h.entries as *mut Entry).add(*index as usize), h.entry) };
+            if let Some(m) = slots.as_mut() {
+                m.remove(&(*heap, *index));
+            }
+        }
+        SLOTS_N.store(slots.as_ref().map_or(0, HashMap::len), Ordering::Release);
+        return None;
+    };
+    let mut slots = Vec::with_capacity(held.len());
+    for (i, ((heap, index), h)) in held.iter().enumerate() {
+        // SAFETY: inside the staging memory of ours sized above.
+        unsafe { staging.at.add(i * size).cast::<Entry>().write_unaligned(h.entry) };
+        stream.copy((staging.handle(), (i * size) as u64), (h.handle, u64::from(*index) * size as u64), size as u64);
+        slots.push((*heap, *index));
+    }
+    stream.barrier();
+    HOLD_COUNTS[5].fetch_add(held.len() as u64, Ordering::Relaxed);
+    Some(HeldCopies { _staging: staging, slots })
+}
+
+/// The held copies are in the submission `token` covers: later writes to their slots wait for it to run.
+pub(crate) fn held_enqueued(copies: HeldCopies, token: u64) {
+    let mut slots = HELD_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let m = slots.get_or_insert_with(HashMap::new);
+    for k in copies.slots {
+        // A later take_held may have marked the slot again (UNSUBMITTED): that copy comes after this one.
+        if let Some(t) = m.get_mut(&k)
+            && *t == UNSUBMITTED
+        {
+            *t = token;
+        }
+    }
+    SLOTS_N.store(m.len(), Ordering::Release);
+}
+
+/// A heap going away: its held entries are dropped (their copies already in submissions write a buried buffer).
+fn forget_held(me: usize) {
+    if HELD_N.load(Ordering::Acquire) == 0 && SLOTS_N.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    if let Some(m) = HELD.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        m.retain(|(h, _), _| *h != me);
+        HELD_N.store(m.len(), Ordering::Release);
+    }
+    if let Some(m) = HELD_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        m.retain(|(h, _), _| *h != me);
+        SLOTS_N.store(m.len(), Ordering::Release);
+    }
 }
 
 /// Sentinel stored in `MetalHeap::keys` by [`forget_uses`] so `mirror` still
@@ -136,6 +405,30 @@ unsafe impl Send for MetalHeap {}
 unsafe impl Sync for MetalHeap {}
 
 impl MetalHeap {
+    /// Snapshot of the descriptor currently mirrored at `index`. Used in
+    /// selected pipeline diagnostics after its table has been synchronized.
+    pub(crate) fn diagnostic_entry(&self, index: u32) -> Option<(u64, u64, Entry)> {
+        if index >= self.count {
+            return None;
+        }
+        let index = index as usize;
+        let _stripe = self.slot_locks[(index >> 8) & (SLOT_LOCKS - 1)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: The index is in the live entries array. Read atomically
+        // because a slot can also be maintained by the wrap retirement path.
+        let words = unsafe { &*self.entries.add(index).cast::<[AtomicU64; 3]>() };
+        Some((
+            self.keys[index].load(Ordering::Acquire),
+            self.slot_wraps[index].load(Ordering::Acquire),
+            Entry {
+                gpu: words[0].load(Ordering::Acquire),
+                view: words[1].load(Ordering::Acquire),
+                metadata: words[2].load(Ordering::Acquire),
+            },
+        ))
+    }
+
     /// A twin of `count` slots, all null. Returned in `Arc` so its address is
     /// fixed in memory before any slot registers itself in [`USES`].
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Arc<MetalHeap>> {
@@ -159,6 +452,8 @@ impl MetalHeap {
             return None;
         }
         let Some(w) = m.wrap(entries.cast(), bytes) else {
+            // Metal refused the wrap (the bridge logs where): this heap gets no twin.
+            tracing::warn!(count, sampler, bytes, at = format_args!("{:#x}", entries as usize), "metal: a view heap's entries could not be wrapped: no Metal twin");
             // SAFETY: ours, unused.
             unsafe { VirtualFree(entries.cast(), 0, MEM_RELEASE) };
             return None;
@@ -259,6 +554,23 @@ impl MetalHeap {
     /// Where a view heap's pairs start among its entries.
     pub(crate) fn pair_first(&self) -> Option<u32> {
         self.memory.as_ref().map(|(t, _, _)| t.first())
+    }
+
+    /// Snapshot the descriptor key together with the actual resource ID
+    /// published to the converter. The striped lock is shared with writers;
+    /// the pin and ID are verified again against the texture's view cache.
+    pub(crate) fn framegen_slot(&self, index: u32) -> Option<(super::ViewPin, u64)> {
+        if self.sampler || index >= self.count { return None; }
+        let idx = index as usize;
+        let (key, id) = {
+            let _slot = self.slot_locks[(idx >> 8) & (SLOT_LOCKS - 1)].lock().unwrap_or_else(|e| e.into_inner());
+            let key = self.keys[idx].load(Ordering::Acquire);
+            // SAFETY: idx is in bounds; write_entry publishes these three aligned atomic words.
+            let words = unsafe { &*self.entries.add(idx).cast::<[AtomicU64; 3]>() };
+            (key, words[1].load(Ordering::Acquire))
+        };
+        if key == 0 || key == FORGOTTEN_KEY { return None; }
+        Some((view_at(key as u32, (key >> 32) as u32)?, id))
     }
 
     /// The Metal buffer of its entries, to bind at buffer 0 or 1.
@@ -559,6 +871,14 @@ impl MetalHeap {
         }
         self.slot_wraps[idx_u].store(0, Ordering::Relaxed);
         self.slot_nulls[idx_u].store(0, Ordering::Relaxed);
+        // VICTORY_METAL_VIEW_HOLD_ORDER keeps entries held longer: a cleared slot drops its own.
+        if HELD_N.load(Ordering::Acquire) != 0 && crate::metal::texture::hold_order_mode() == 1 {
+            let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(m) = held.as_mut() {
+                m.remove(&(self as *const MetalHeap as usize, index));
+                HELD_N.store(m.len(), Ordering::Release);
+            }
+        }
         // SAFETY: inside our entries.
         unsafe { write_entry(self.entries.add(idx_u), unwritten(self.sampler)) };
         if let Some((_, addresses, _)) = &self.memory {
@@ -602,6 +922,7 @@ impl MetalHeap {
             None => unwritten(self.sampler),
         };
         let new_tex = meta.texture;
+        let hold_tex = if view_hold_mode() != 0 { new_tex.clone() } else { None };
         let new_depth = meta.depth;
         let new_texback = meta.texback;
         let wrap_id = meta.wrap_id;
@@ -659,8 +980,11 @@ impl MetalHeap {
             self.texback_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
             self.texback_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
         }
-        // SAFETY: inside our entries.
-        unsafe { write_entry(self.entries.add(idx_u), entry) };
+        let me = self as *const MetalHeap as usize;
+        if !hold_entry(me, self.handle, self.entries, index, entry, hold_tex.as_ref()) {
+            // SAFETY: inside our entries.
+            unsafe { write_entry(self.entries.add(idx_u), entry) };
+        }
         if let Some((_, addresses, _)) = &self.memory {
             // SAFETY: the view addresses hold 16 bytes per slot.
             unsafe { addresses.at.cast::<[u32; 4]>().add(idx_u).write(words) };
@@ -950,6 +1274,7 @@ impl Drop for MetalHeap {
         if let Some(live) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             live.remove(&self_addr);
         }
+        forget_held(self as *const MetalHeap as usize);
         // The page table writes pairs into the entries: no longer.
         if let Some((table, _, _)) = &self.memory {
             pages::forget(table);
@@ -985,7 +1310,7 @@ pub(crate) fn buffer_range(desc: &[u32; 10], unordered: bool, len: u64) -> (u64,
     } else {
         crate::resource::element(format).map_or(4, |(bytes, _)| bytes)
     };
-    let offset = (first * size).min(len);
+    let offset = first.saturating_mul(size).min(len);
     (offset, (elements * size).min(len - offset))
 }
 
@@ -1160,16 +1485,23 @@ fn note_placed_miss(resource: &[u32; 14], desc: &[u32; 16]) {
     }
 }
 
+fn x8_alpha_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_X8_ALPHA"))
+}
+
 /// D3D12 `Shader4ComponentMapping` plus format channel-order differences as
 /// Metal's packed `ViewArgs.swizzle` (0 for identity; bit 32 marks a non-identity
 /// swizzle so an all-zero channel map is not mistaken for identity).
-fn srv_swizzle(format: u64, mapping: u32) -> u64 {
+fn srv_swizzle(format: u64, mapping: u32, opaque_x8: bool) -> u64 {
     use crate::metal::format::mtl;
     // MTLTextureSwizzle: Zero=0, One=1, Red=2, Green=3, Blue=4, Alpha=5.
     let base: [u8; 4] = match format {
         // D3D12 X32_TYPELESS_G8X24_UINT / X24_TYPELESS_G8_UINT places stencil in G;
         // Metal X32_Stencil8 places stencil in R.
         mtl::X32_STENCIL8 => [0, 2, 0, 1],
+        // The DXGI X channel always reads as one, before the SRV mapping.
+        mtl::BGRA8_UNORM | mtl::BGRA8_UNORM_SRGB if opaque_x8 => [2, 3, 4, 1],
         // D3D12 B4G4R4A4_UNORM [B,G,R,A] vs Metal ABGR4Unorm [A,B,G,R].
         mtl::ABGR4_UNORM => [3, 4, 5, 2],
         _ => [2, 3, 4, 5],
@@ -1199,6 +1531,17 @@ fn srv_swizzle(format: u64, mapping: u32) -> u64 {
 /// texture `resource` with D3D12 view description `desc` (none: all of it
 /// in its own format): its Metal view's id. The texture is listed for the
 /// uploads before submissions (`crate::metal::texture::refresh_viewed`).
+/// `VICTORY_METAL_VIEW_TOP_MIP=<n>` ([`texture_entry`]): `None` unless set
+/// to a whole number from 1.
+fn view_top_mip() -> Option<u32> {
+    static N: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("VICTORY_METAL_VIEW_TOP_MIP").ok()?.trim().parse::<u32>().ok().filter(|&n| n >= 1)?;
+        tracing::info!(n, "VICTORY_METAL_VIEW_TOP_MIP: shader views hold at most this many levels (diagnostics)");
+        Some(n)
+    })
+}
+
 fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta: &mut SlotMeta) -> Option<Entry> {
     use crate::metal::format;
     // In the view's format where Metal views the texture's so, else the
@@ -1274,10 +1617,25 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
             && t.format == format::mtl::R32_UINT
             && crate::resource::texture_memory(res).is_some_and(|(_, rd)| crate::resource::pc_format(rd.format) == 67)
     };
+    let swizzle_for_view = |format, mapping, view_dxgi| {
+        // The same native BGRA storage can back a BGRX or BGRA view. For a
+        // default view, consult this resource rather than an aliased texture.
+        let opaque_x8 = matches!(format, format::mtl::BGRA8_UNORM | format::mtl::BGRA8_UNORM_SRGB)
+            && x8_alpha_enabled()
+            && matches!(
+                if view_dxgi == 0 {
+                    crate::resource::texture_memory(resource).map_or(0, |(_, rd)| rd.format)
+                } else {
+                    view_dxgi
+                },
+                88 | 92 | 93
+            );
+        srv_swizzle(format, mapping, opaque_x8)
+    };
     let Some(d) = desc else {
         crate::metal::texture::note_viewed_mip(&t, 0);
         let format = if rgb9e5_default(resource) { format::mtl::RGB9E5_FLOAT } else { t.format };
-        let swizzle = if unordered { 0 } else { srv_swizzle(format, 0x1688) };
+        let swizzle = if unordered { 0 } else { swizzle_for_view(format, 0x1688, 0) };
         if format != t.format || swizzle != 0 {
             let slices = if t.kind == 7 { 1 } else { t.depth_or_layers.max(1) };
             let view = t.view((format, t.kind, 0, t.mips, 0, slices, swizzle))?;
@@ -1329,7 +1687,15 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
     // console/D3D12 descriptors frequently pass 15 / 4095 for "all remaining".
     let level = level.min(t.mips.saturating_sub(1));
     let levels = levels.min(t.mips.saturating_sub(level)).max(1);
-    crate::metal::texture::note_viewed_mip(&t, level);
+    // `VICTORY_METAL_VIEW_TOP_MIP=<n>` (diagnostics, off by default): shader
+    // views hold at most `n` levels from their most detailed one, so a far or
+    // grazing look samples the finest levels (aliasing) instead of the
+    // coarse ones: tells whether texture garbage seen only at a distance
+    // lives in a texture's coarse levels.
+    let levels = match view_top_mip() {
+        Some(n) if !unordered => levels.min(n),
+        _ => levels,
+    };
     let max_slices = if t.kind == 7 { 1 } else { t.depth_or_layers.max(1) };
     let slice = if t.kind == 7 { 0 } else { slice.min(max_slices.saturating_sub(1)) };
     let avail = max_slices.saturating_sub(slice).max(1);
@@ -1355,7 +1721,7 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
     } else {
         requested
     };
-    let swizzle = if unordered { 0 } else { srv_swizzle(format, d[2]) };
+    let swizzle = if unordered { 0 } else { swizzle_for_view(format, d[2], dxgi) };
     let Some(view) = t.view((format, kind, level, levels, slice, slices, swizzle)) else {
         static VIEW_FAILS: AtomicU64 = AtomicU64::new(0);
         if VIEW_FAILS.fetch_add(1, Ordering::Relaxed) < 12 {
@@ -1367,6 +1733,7 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
         }
         return None;
     };
+    crate::metal::texture::note_viewed_mip(&t, level);
     let min_lod_bits = if unordered {
         0u32
     } else {
@@ -1393,6 +1760,13 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
 /// view says. Typed views are counted: made as raw ones for now.
 fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, meta: &mut SlotMeta) -> Entry {
     let (offset, size) = desc.map_or((0, len), |d| buffer_range(d, unordered, len));
+    if size == 0 {
+        // An empty view must not resolve the byte immediately after its
+        // resource, which may already belong to another wrapped allocation.
+        let view = stand_in(desc.map_or(0, |d| d[0])).unwrap_or(0);
+        meta.null_view = view;
+        return Entry { view, ..Entry::default() };
+    }
     // Shaders may reach it at computed addresses too (`crate::metal::pages`).
     pages::name_holding(at + offset, size);
     // A typed view (a format, neither raw nor structured): a texture buffer
@@ -1857,6 +2231,96 @@ mod tests {
 
     #[cfg(victory_dxc_metal)]
     const TYPED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-typed.dxil"));
+
+    #[cfg(victory_dxc_metal)]
+    #[test]
+    fn x8_shader_reads_supply_one_before_component_mapping() {
+        use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+        use windows::core::{Interface, IUnknown};
+
+        let name = "x8_shader_reads_supply_one_before_component_mapping";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        let layout = RootLayout {
+            params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::All }],
+            samplers: Vec::new(),
+            flags: RootLayout::flags_for(true),
+        };
+        let shader = include_bytes!(concat!(env!("OUT_DIR"), "/metal-x8-view.dxil"));
+        let container = with_root_signature(shader, &layout.serialize()).unwrap();
+        let pipeline = match m.compute_pipeline(&container) {
+            Ok(p) => p,
+            Err(e) if e.contains("VICTORY_MSC_LIB") => {
+                println!("SKIPPED {name}: {e}");
+                return;
+            }
+            Err(e) => panic!("pipeline: {e}"),
+        };
+        let upload = m.new_buffer(256).expect("source pixels");
+        let output = m.new_buffer(32).expect("shader readback");
+        let heap = m.new_buffer(256).expect("two heap entries");
+        // B,G,R,X in memory. Primary colours make linear/sRGB expectations identical.
+        let packed = [255u8, 0, 0, 0, 0, 255, 0, 64];
+        // SAFETY: eight initialized bytes from the local array to a 256-byte shared buffer.
+        unsafe { std::ptr::copy_nonoverlapping(packed.as_ptr(), upload.cpu as *mut u8, packed.len()) };
+        const ID: u32 = 0x1688;
+        const A_B_0_1: u32 = (1 << 12) | 3 | (2 << 3) | (4 << 6) | (5 << 9);
+        const ONE_ZERO_A_R: u32 = (1 << 12) | 5 | (4 << 3) | (3 << 6);
+        // Zero DXGI requests the resource format. None makes the default SRV.
+        let cases = [
+            (88, None, ID, true),
+            (93, None, ID, true),
+            (88, Some(0), A_B_0_1, true),
+            (92, Some(88), ONE_ZERO_A_R, true),
+            (92, Some(93), A_B_0_1, true),
+            (87, None, ID, false),
+            (91, Some(91), A_B_0_1, false),
+            (90, Some(87), ONE_ZERO_A_R, false),
+        ];
+        let errors = m.errors();
+        for (resource_format, view_format, mapping, x8) in cases {
+            let res = crate::resource::test_texture(2, 1, resource_format, 1);
+            // SAFETY: the fixture returns an owned IUnknown resource reference.
+            let _owner = unsafe { IUnknown::from_raw(res.cast_mut().cast()) };
+            let tex = crate::metal::texture::texture(res).expect("backing texture");
+            let desc = view_format.map(|f| [f, 4, mapping, 0, 0, 1, 0, 0, 0, 0]);
+            let view = texture_entry(res, desc.as_ref(), false, &mut SlotMeta::default()).expect("texture SRV");
+            assert_ne!(view.view, 0);
+            let raw = Entry { gpu: output.gpu, view: 0, metadata: 32 };
+            // SAFETY: the shared heap has room for both entries; previous dispatch has finished.
+            unsafe {
+                write_entry(heap.cpu as *mut Entry, view);
+                write_entry((heap.cpu as *mut Entry).add(1), raw);
+                std::ptr::write_bytes(output.cpu as *mut u8, 0xcd, 32);
+            }
+            let mut stream = crate::metal::Stream::default();
+            stream.upload(upload.handle, 0, 256, 256, tex.handle, 0, 0, [0; 3], [2, 1, 1]);
+            let args: Vec<u8> = [0u32, 1, 0, 0].into_iter().flat_map(u32::to_le_bytes).collect();
+            stream.dispatch(pipeline.handle, pipeline.threads, (heap.handle, 0), &args, [1, 1, 1]);
+            let serial = m.submit(&mut stream).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            assert_eq!(m.errors(), errors);
+            // SAFETY: both shader threads finished their four-u32 stores to this buffer.
+            let got = unsafe { std::slice::from_raw_parts(output.cpu as *const u32, 8) };
+            let mut expected = Vec::with_capacity(8);
+            for (green, blue, x) in [(0, 255, 0), (255, 0, 64)] {
+                let alpha = if x8 && x8_alpha_enabled() { 255 } else { x };
+                let pixel = match mapping {
+                    ID => [0, green, blue, alpha],
+                    A_B_0_1 => [alpha, blue, 0, 255],
+                    ONE_ZERO_A_R => [255, 0, alpha, 0],
+                    _ => unreachable!(),
+                };
+                expected.extend(pixel);
+            }
+            assert_eq!(got, expected.as_slice(), "resource={resource_format} view={view_format:?} map={mapping:#x}");
+        }
+        for handle in [upload.handle, output.handle, heap.handle, pipeline.handle] {
+            m.release(handle);
+        }
+    }
 
     /// Typed buffer views as texture buffers (`typed_view`): typed-test.hlsl
     /// reads 16 RGBA8 unorm texels through a typed SRV made from a view
@@ -2337,6 +2801,29 @@ mod tests {
         // A typed SRV of RGBA32F: 16 bytes an element; clipped to the buffer.
         let typed = [2, 1, 0x1688, 0, 4, 0, 1000, 0, 0, 0];
         assert_eq!(buffer_range(&typed, false, 1024), (64, 960));
+        let overflowing = [39, 1, 0x1688, 0, 0, 1 << 30, 64, 0, 1, 0];
+        assert_eq!(buffer_range(&overflowing, false, 4096), (4096, 0));
+    }
+
+    #[test]
+    fn an_empty_buffer_view_does_not_bind_an_address() {
+        let Some(_) = crate::metal::metal() else {
+            println!("SKIPPED an_empty_buffer_view_does_not_bind_an_address: no Metal bridge");
+            return;
+        };
+        let storage = Ours::new(1 << 16).expect("storage");
+        let address = storage.at as u64;
+        crate::metal::memory::wrap(address as usize, 1 << 16);
+        let mut raw = [39, 1, 0x1688, 0, 0, 0, 1, 0, 1, 0];
+        let regular = buffer_view(address, 1 << 16, Some(&raw), false, &mut SlotMeta::default());
+        raw[6] = 0;
+        let mut meta = SlotMeta::default();
+        let empty = buffer_view(address, 1 << 16, Some(&raw), false, &mut meta);
+        crate::metal::memory::unwrap(address as usize, 0);
+        assert_ne!(regular.gpu, 0);
+        assert_eq!(regular.metadata, 4);
+        assert_eq!((empty.gpu, empty.metadata, meta.wrap_id), (0, 0, 0));
+        assert_eq!(empty.view, regular.view);
     }
 
     #[test]

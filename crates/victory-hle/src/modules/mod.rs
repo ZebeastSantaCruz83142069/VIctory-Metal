@@ -31,6 +31,7 @@ pub mod read_stats;
 pub mod rpcrt4;
 pub mod speech;
 pub mod storage;
+pub mod synch;
 pub mod xasync;
 pub mod xg;
 pub mod xgame;
@@ -85,6 +86,12 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(xmem::virtual_free_module());
     #[cfg(windows)]
     all.push(xsystem::module());
+    // The title's blocking waits in slices (`synch`, VICTORY_WAIT_SLICES);
+    // the synch API sets' other functions stay the host's.
+    #[cfg(windows)]
+    if synch::serving() {
+        all.push(synch::module());
+    }
     #[cfg(windows)]
     if fidelityfx::serving() {
         all.push(fidelityfx::module());
