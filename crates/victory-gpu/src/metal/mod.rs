@@ -447,7 +447,7 @@ impl Metal {
 
     /// Copies a 2D region of level 0, slice 0 of a shared texture from
     /// (`upload`) or into `memory`, rows `row_bytes` apart, on the CPU.
-    #[cfg(all(test, victory_dxc_metal))]
+    #[cfg(test)]
     pub(crate) fn texture_region(&self, texture: Handle, upload: bool, size: (u32, u32), memory: *mut u8, row_bytes: usize) {
         let mut a = RegionArgs {
             texture,

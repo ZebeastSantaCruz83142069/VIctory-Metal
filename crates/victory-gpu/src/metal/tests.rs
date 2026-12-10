@@ -1383,7 +1383,7 @@ fn spatial_upscale_interpolates_the_active_input_region() {
     commands.spatial_upscale(src.handle, dst.handle, [2, 1], [4, 1]);
     let serial = m.submit(&mut commands).expect("submit spatial upscale");
     assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
-    let mut output = [0; 16];
+    let mut output = [0u8; 16];
     m.texture_region(dst.handle, false, (4, 1), output.as_mut_ptr(), 16);
     for (p, red) in output.chunks_exact(4).zip([0u8, 64, 191, 255]) {
         assert!(p[0].abs_diff(red) <= 1 && p[1..] == [0, 0, 255], "{p:?}");
