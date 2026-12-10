@@ -6664,6 +6664,8 @@ static const char *AMBIENT_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
     "constant uint CX = 64u, CY = 36u, CELLS = 2304u, PX = 160u, PY = 90u, FLOOR_AT = 2u * 2304u + 1u;\n"
+    // By the bits: fast math may drop isfinite(), and one NaN from the title's images would stay in the running mean.
+    "static inline bool finite3(float3 v) { return all((as_type<uint3>(v) & 0x7f800000u) != 0x7f800000u); }\n"
     // VICTORY_AMBIENT_STILL (STILL, off by default): the raise's and the hold's per-pixel noise (interleaved gradient
     // noise, the same every frame and never filtered: a diagonal lattice on walls once the sky term is most of their
     // light) is left out, and the sky's horizon search takes more directions and finer steps in its place.
@@ -6807,8 +6809,8 @@ static const char *AMBIENT_SOURCE =
     "    if (a > b) { jumped = false; k = 1.0f - exp(-s.dt * 1000.0f / RISE_MS); }\n"
     "#endif\n"
     "    float age = 0.001f;\n"
-    "    if (was.w > 0.0f && !jumped && all(isfinite(was.xyz))) { age = was.w + s.dt; mean = mix(was.xyz, mean, k); }\n"
-    "    if (!all(isfinite(mean))) { mean = float3(0.0f); age = 0.001f; }\n"
+    "    if (was.w > 0.0f && !jumped && finite3(was.xyz)) { age = was.w + s.dt; mean = mix(was.xyz, mean, k); }\n"
+    "    if (!finite3(mean)) { mean = float3(0.0f); age = 0.001f; }\n"
     "    cells[CELLS] = float4(mean, age);\n"
     "    float3 least_light = float3(s.floor_r, s.floor_g, s.floor_b);\n"
     // VICTORY_AMBIENT_SKYVIS (SKY_VIS): the sky dome's mean again, clamped at 32 instead of 8 (a noon dome sits at
@@ -7653,10 +7655,16 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
             NSMutableDictionary<NSString *, NSObject *> *macros = ambient_macros ? [ambient_macros mutableCopy] : [NSMutableDictionary new];
             if (variant == 0) [macros addEntriesFromDictionary:extra];
             else [macros addEntriesFromDictionary:off_extra];
-            // Safe math: the kernels' NaN checks must survive, or one NaN from the title's images stays in the running mean.
-            MTLCompileOptions *ambient_options = [MTLCompileOptions new];
-            ambient_options.mathMode = MTLMathModeSafe;
-            if (macros.count) ambient_options.preprocessorMacros = macros;
+            // mac: fast math, as these kernels have run here ; their NaN checks read
+            // the bits. VICTORY_AMBIENT_SAFE_MATH=1: exact math, as WinMac compiles them.
+            static int safe_math = -1;
+            if (safe_math < 0) { const char *v = getenv("VICTORY_AMBIENT_SAFE_MATH"); safe_math = v && strcmp(v, "1") == 0; }
+            MTLCompileOptions *ambient_options = nil;
+            if (macros.count || safe_math) {
+                ambient_options = [MTLCompileOptions new];
+                if (macros.count) ambient_options.preprocessorMacros = macros;
+                if (safe_math) ambient_options.mathMode = MTLMathModeSafe;
+            }
             id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:AMBIENT_SOURCE] options:ambient_options error:&e];
             if (!l) fprintf(stderr, "victory_metal: ambient library%s failed: %s\n", variant ? " (A/B off)" : "", e.localizedDescription.UTF8String ?: "?");
             for (int i = 0; i < 7; i++) {
