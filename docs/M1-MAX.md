@@ -604,3 +604,6 @@ largely because the game spawns different traffic.
   limited. Per frame about 44 ms compute, 28 ms render and 15 ms mesh stage (which the encoder-gap statistics show as
   a gap before each mesh pass).
 - One-frame headlight dropouts at dusk happen with or without the switches above. Open.
+
+Correction to commit 525be130's message: minimum-gather sampling is not unused. `VICTORY_CONSERVATIVE_HIZ=1` turns it
+on, for the one program that builds the first level of the occlusion depth pyramid.
