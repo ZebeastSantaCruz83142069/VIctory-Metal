@@ -532,6 +532,50 @@ stand-in's own causes:
 
 The STEADY A/B (three 90 s driving runs each way, captures three a second): no black-shade frame in either arm (the event is rare: about one in six runs), and with STEADY more dark pixels (7.2 % against 4.3 %, all six series) at the same frame rate, so it stays off. In gameplay every present had exactly one keeping and one raise (TRACE); the presents with none were a loading screen.
 
+## The WinMac merge (10 December)
+
+The native Metal work of [sahib453/WinMac](https://github.com/sahib453/WinMac) (GPL-3.0-or-later) is merged in
+(see NOTICE). WinMac's own build, on its defaults on this Mac (Series S, MetalFX temporal 720p to 1080p), measured
+7.8 fps with the GPU busy 133 ms a frame; its 30+ fps figures include frame generation.
+
+Outdoors with a still camera (Series X, 1280x720 scene, 3840x2160 output, warm caches, back-to-back runs):
+
+| Build | fps | GPU a frame |
+|---|---|---|
+| Before the merge | 10.85 | 91.4 ms |
+| Merged, as first built | 9.58 | 103.9 ms |
+| Merged, ambient stand-in on fast math again | 10.84 | 91.2 ms |
+| Merged, fast math and the WinMac feature bundle | 9.75 | 101.8 ms |
+| Merged, fast math and conservative depth-pyramid sampling alone | 10.18 | 94.0 ms |
+
+The merge compiled the seven kernels of the ambient stand-in with exact math, so that their NaN checks survive.
+That was the whole 13 ms: all 1,300 compute programs of the title convert to the same DXIL and AIR in both builds.
+The checks now read the bits, which fast math keeps (`VICTORY_AMBIENT_SAFE_MATH=1`: exact math). Per-program times
+from `VICTORY_METAL_GPU_TIMES=2` are not comparable between the two builds: the merged bridge gives each indirect
+dispatch's program an encoder of its own.
+
+The second pre-merge reference changed camera position during scoring, so the table uses the first
+still-camera reference. All three fast-math runs had zero GPU errors, page faults and dropped texture copies.
+Conservative depth-pyramid sampling showed no clear reduction in brief pop-in during these runs. The
+solo switch and the bundle remain experimental.
+
+On the merged build, Series S at 1280x720 render and 1920x1080 output measured 11.33 fps with the
+title's upscaler and 11.68 fps with MetalFX temporal. Neither run reported GPU errors. Traffic differed
+between the runs, including a vehicle that shaded much of the frame during the first one.
+
+A separate regression test writes an indirect compute record with a bridge UAV clear. The original
+merge ran 12 of the expected 13 threadgroups. The patched bridge runs all 13 in both direct modes.
+
+The following tests alternate settings inside one run at 1280x720 on Series X. Each enabled phase
+is compared with its neighbouring disabled phases.
+
+| Setting | Median fps change | Range | Observation |
+|---|---:|---:|---|
+| `VICTORY_AMBIENT_REUSE=1`, with the same math mode on both sides | +0.88% | +0.76% to +2.02% | Camera position changed during the run. |
+| Shared page-table lookups in `CS_IrradianceCache_ShadowTrace_WithFar` | +0.15% | -0.80% to +0.35% | Both shader variants ran throughout their respective phases. |
+| `VICTORY_METAL_MESH_MERGE_DEPTH_SORT=1` | +1.32% | +0.66% to +1.93% | About 400 fewer depth draws per frame in the still view. |
+| `VICTORY_METAL_REUSE_RENDER_ARGS=1`, repeat run | -0.02% | -0.34% to +0.56% | About 7,000 bindings reused per five seconds during enabled phases. The speedup in the first run did not repeat. |
+
 ## Benchmark (harness, not in this repository)
 
 A run is scored from gameplay, not from its start: the cell save opens with an 80-second letterboxed cutscene that
@@ -560,7 +604,7 @@ save, 2 December): it does not size the HUD. A render scale down to 0.2 (the tit
 Separate runs of one setting differ by up to 13 % in the cell, and `VICTORY_AB` refuses switches that change shader
 translation. With `VICTORY_SHADER_AB=<changes>` (`crates/victory-gpu/src/shader_ab.rs`) every pipeline gets a twin
 translated with those changes, and `VICTORY_AB=none:10` flips which one the lists record with every 10 s. `<changes>`
-names switches such as `LEGACY_FCMP`, `-LOOSE_MINMAX` or `LEAN` (the seven translator switches of the lean set).
+names switches such as `LEGACY_FCMP`, `-LOOSE_MINMAX`, `GLOBAL_RUNS` or `LEAN` (the seven translator switches of the lean set).
 `crate::ab` was armed by the host's draw count, which the Metal route never moves, so `VICTORY_AB` had not flipped
 there before; it is now armed by title draws.
 
