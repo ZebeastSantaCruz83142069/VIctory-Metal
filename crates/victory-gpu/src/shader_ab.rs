@@ -15,7 +15,7 @@
 //! `BVH_MISS` (`VICTORY_BVH_MISS`: every BVH node test misses, so the title's rays find nothing in structures that
 //! were never built; the pictures of the two sides show what the false hits put on screen), `PLAIN_LEGACY_MUL`
 //! (`VICTORY_PLAIN_LEGACY_MUL`: legacy multiplies as plain IEEE ones, no zero tests), `FAST_RCP` (`VICTORY_FAST_RCP`),
-//! and
+//! `GLOBAL_RUNS` (share a page-table lookup across consecutive loads from the same pointer), and
 //! `LEAN` for the first seven together (the lean set of the 3 December runs). Both sides' translations are cached under their own keys; the twins are
 //! made beside the pipelines from the start (twice the pipeline work while the world loads). Diagnostics: off when
 //! unset, and then nothing changes but one load of a `OnceLock` per twin lookup.
@@ -70,6 +70,7 @@ fn parse(text: &str) -> Result<Vec<Change>, String> {
             "BVH_MISS" => out.push(Change::BvhMiss(on)),
             "PLAIN_LEGACY_MUL" => out.push(Change::Clean(clean::PLAIN_LEGACY_MUL, on)),
             "FAST_RCP" => out.push(Change::Clean(clean::FAST_RCP, on)),
+            "GLOBAL_RUNS" => out.push(Change::Clean(clean::GLOBAL_RUNS, on)),
             "READ_BLOCKS" => {
                 let n = if on {
                     match value.as_deref().map(str::parse::<u32>) {
@@ -225,7 +226,7 @@ mod tests {
 
     #[test]
     fn names_turn_switches_on_and_off() {
-        let c = parse("LEGACY_FCMP, -loose_minmax,FAST_MATH, read_blocks=16").unwrap();
+        let c = parse("LEGACY_FCMP, -loose_minmax,FAST_MATH, read_blocks=16, global_runs").unwrap();
         assert_eq!(
             c,
             vec![
@@ -233,13 +234,14 @@ mod tests {
                 Change::Clean(clean::LOOSE_MINMAX, false),
                 Change::FastMath(true),
                 Change::ReadBlocks(16),
+                Change::Clean(clean::GLOBAL_RUNS, true),
             ]
         );
         let a = Options { shader_clean: clean::LOOSE_MINMAX | (3 << clean::READ_BLOCKS_SHIFT), ..Options::default() };
         let b = apply(a, &c);
-        assert_eq!(b.shader_clean, clean::LEGACY_FCMP | (16 << clean::READ_BLOCKS_SHIFT));
+        assert_eq!(b.shader_clean, clean::LEGACY_FCMP | (16 << clean::READ_BLOCKS_SHIFT) | clean::GLOBAL_RUNS);
         assert!(b.fast_math && !b.fast_flush);
-        assert_eq!(apply(b, &parse("-READ_BLOCKS,-LEGACY_FCMP").unwrap()).shader_clean, 0);
+        assert_eq!(apply(b, &parse("-READ_BLOCKS,-LEGACY_FCMP,-GLOBAL_RUNS").unwrap()).shader_clean, 0);
     }
 
     #[test]
