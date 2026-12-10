@@ -1012,13 +1012,27 @@ impl Layout {
                 .get(ranges.partition_point(|r| r.1 <= a))
                 .is_some_and(|r| r.0 < b)
         };
+        // The rows of a non-tail tiled mip are stored in contiguous rows of
+        // macro tiles. Reject a whole tile row before inspecting its individual
+        // swizzled rows. Tails can start inside a tile, so use the row walk there.
+        let tile_rows = !linear && m.tail.is_none();
+        let rows_per_group = if tile_rows { self.block[1] } else { m.height.max(1) };
+        let group_bytes = (m.pitch / self.block[0]) as usize * self.alignment as usize;
         let mut bands: Vec<std::ops::Range<u32>> = Vec::new();
-        for y in 0..m.height {
-            let at = row_start(y);
-            if hit(at + lo, at + hi) {
-                match bands.last_mut() {
-                    Some(prev) if y <= prev.end.saturating_add(merge_gap) => prev.end = y + 1,
-                    _ => bands.push(y..y + 1),
+        for y0 in (0..m.height).step_by(rows_per_group as usize) {
+            if tile_rows {
+                let group_start = base as usize + (y0 / rows_per_group) as usize * group_bytes;
+                if !hit(group_start, group_start + group_bytes) {
+                    continue;
+                }
+            }
+            for y in y0..y0.saturating_add(rows_per_group).min(m.height) {
+                let at = row_start(y);
+                if hit(at + lo, at + hi) {
+                    match bands.last_mut() {
+                        Some(prev) if y <= prev.end.saturating_add(merge_gap) => prev.end = y + 1,
+                        _ => bands.push(y..y + 1),
+                    }
                 }
             }
         }
@@ -2483,6 +2497,70 @@ mod tests {
         let mut mip = l.mips[0];
         mip.width = 3;
         assert_eq!(l.tiled_row_bounds(&mip, 4, true), Some((0, 16)));
+    }
+
+    #[test]
+    fn touched_row_bands_match_an_element_address_scan() {
+        let cases = [
+            desc(131, 133, 6, 4, Swizzle::LINEAR),
+            Desc { depth: 2, ..desc(189, 275, 8, 1, Swizzle::SW_4KB_S) },
+            Desc { block: 4, ..desc(1099, 1065, 8, 16, Swizzle::SW_64KB_D) },
+            Desc {
+                dimension: Dimension::Tex3d,
+                depth: 4,
+                ..desc(131, 271, 7, 4, Swizzle::SW_64KB_S)
+            },
+        ];
+        for d in cases {
+            let l = Layout::new(&d).unwrap();
+            let slices = if d.dimension == Dimension::Tex3d { 1 } else { l.slices };
+            for slice in 0..slices {
+                for (mip, m) in l.mips.iter().enumerate().filter(|(_, m)| m.depth == 1) {
+                    let mip = mip as u32;
+                    let mut spans = Vec::new();
+                    for y in 0..m.height {
+                        let mut start = usize::MAX;
+                        let mut end = 0;
+                        for x in 0..m.width {
+                            let at = l.offset(mip, x, y, slice).unwrap() as usize;
+                            start = start.min(at);
+                            end = end.max(at + d.element_bytes as usize);
+                        }
+                        spans.push(start..end);
+                    }
+                    let left = spans.iter().map(|s| s.start).min().unwrap();
+                    let right = spans.iter().map(|s| s.end).max().unwrap();
+                    let first = left + (right - left) / 4;
+                    let last = right - (right - left) / 4;
+                    let small = [(first, (first + 3).min(last)), (last, (last + 4096).min(right))];
+                    let full = [(left, right)];
+                    for dirty in [&[][..], &small, &full] {
+                        for gap in [0u32, 16, 128] {
+                            let mut expected: Vec<(std::ops::Range<u32>, std::ops::Range<usize>)> = Vec::new();
+                            for (y, span) in spans.iter().enumerate() {
+                                let y = y as u32;
+                                if !dirty.iter().any(|&(a, b)| a < span.end && span.start < b) {
+                                    continue;
+                                }
+                                if let Some((rows, bytes)) = expected.last_mut()
+                                    && y <= rows.end.saturating_add(gap)
+                                {
+                                    for part in &spans[rows.end as usize..=y as usize] {
+                                        bytes.start = bytes.start.min(part.start);
+                                        bytes.end = bytes.end.max(part.end);
+                                    }
+                                    rows.end = y + 1;
+                                } else {
+                                    expected.push((y..y + 1, span.clone()));
+                                }
+                            }
+                            assert_eq!(l.touched_row_bands(mip, slice, dirty, gap), Some(expected),
+                                "{d:?}, slice {slice}, mip {mip}, gap {gap}, dirty {dirty:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
