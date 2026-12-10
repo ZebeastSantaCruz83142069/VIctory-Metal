@@ -520,6 +520,66 @@ fn log_eager_mips(frame: u64) {
     );
 }
 
+/// `VICTORY_METAL_KEEP_UNMAPPED=1` (off by default; `count`: only counts; 9 Dec): a page of a texture that held
+/// uploaded data (a page hash of its bytes) and is now unmapped is left out of the re-upload, so the texture keeps
+/// what it showed. Without it (and with `VICTORY_METAL_ZERO_UNMAPPED=1`) the page hashes as unmapped, differs, and
+/// its rows are uploaded as zeros: walking, a facade or a walkway went black (or navy) in 64 KiB blocks for one frame
+/// while the title moved the texture and its old descriptor was still in use (texq vtx-base-1/2: ~60 a 4 min walk).
+/// When the page is mapped again its bytes are hashed against the kept hash as usual. Every mode logs, every 300
+/// frames, the pages and textures it met and the frames they were in (to match a frame dump's flashes).
+fn keep_unmapped_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_METAL_KEEP_UNMAPPED") {
+            Ok(v) if v.trim() == "count" => 2,
+            Ok(v) if crate::switch::value_is_on(Some(std::ffi::OsStr::new(v.trim()))) => 1,
+            _ => 0,
+        };
+        if mode != 0 {
+            tracing::info!(count_only = mode == 2, "VICTORY_METAL_KEEP_UNMAPPED: uploaded pages of a texture that are unmapped now keep their data");
+        }
+        mode
+    })
+}
+/// `VICTORY_METAL_KEEP_UNMAPPED`: pages and textures met since the last line, and the frames they were met in.
+static UNMAPPED_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static UNMAPPED_FRAMES: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
+static UNMAPPED_LINE: AtomicU64 = AtomicU64::new(0);
+
+fn note_unmapped(pages: u32) {
+    UNMAPPED_COUNTS[0].fetch_add(u64::from(pages), Ordering::Relaxed);
+    UNMAPPED_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+    let frame = crate::frame::current();
+    let mut f = UNMAPPED_FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, n)) = f.last_mut()
+        && *at == frame
+    {
+        *n += pages;
+    } else if f.len() < 400 {
+        f.push((frame, pages));
+    }
+}
+
+fn log_unmapped(frame: u64) {
+    if keep_unmapped_mode() == 0 {
+        return;
+    }
+    let last = UNMAPPED_LINE.load(Ordering::Relaxed);
+    if frame < last + 300 || UNMAPPED_LINE.compare_exchange(last, frame, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let c: Vec<u64> = UNMAPPED_COUNTS.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
+    let frames = std::mem::take(&mut *UNMAPPED_FRAMES.lock().unwrap_or_else(|e| e.into_inner()));
+    let list: Vec<String> = frames.iter().map(|(f, n)| format!("{f}:{n}")).collect();
+    tracing::info!(
+        "VICTORY_METAL_KEEP_UNMAPPED frame {frame}: uploaded texture pages found unmapped {} in {} textures ({}), in frames (frame:pages) {}",
+        c[0],
+        c[1],
+        if keep_unmapped_mode() == 1 { "kept" } else { "counted only: uploaded as zeros" },
+        list.join(" ")
+    );
+}
+
 /// Title memory changed where the write watch may not see it, since the last
 /// look: `(start, end, remapped)`.
 static NOTICED: Mutex<Vec<(usize, usize, bool)>> = Mutex::new(Vec::new());
@@ -1009,6 +1069,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     midframe_looked();
     take_noticed(frame);
     log_eager_mips(frame);
+    log_unmapped(frame);
     let requested = take_uploads();
     // `VICTORY_METAL_STREAM_TIMES=1` (`crate::stream_times`): scan, take, detile.
     let timed = crate::stream_times::on().then(std::time::Instant::now);
@@ -2656,6 +2717,8 @@ impl MetalTexture {
                 dirty_pis.sort_unstable();
                 dirty_pis.dedup();
                 let n_dirty = dirty_pis.len() as u64;
+                let keep_mode = keep_unmapped_mode();
+                let mut met_unmapped = 0u32;
                 if !dirty_pis.is_empty() {
                     ensure_tiled(&mut tiled_vec);
                     let tiled = &mut tiled_vec[..len];
@@ -2666,6 +2729,13 @@ impl MetalTexture {
                             continue;
                         }
                         let new_hash = if st.unmapped.contains(&p) {
+                            // VICTORY_METAL_KEEP_UNMAPPED: a page that held uploaded bytes keeps them.
+                            if keep_mode != 0 && st.page_hashes[pi] > 1 {
+                                met_unmapped += 1;
+                                if keep_mode == 1 {
+                                    continue;
+                                }
+                            }
                             1
                         } else {
                             crate::host::copy_mapped(
@@ -2681,6 +2751,9 @@ impl MetalTexture {
                         }
                         changed_pages.push((pi, off_lo, off_hi, new_hash));
                     }
+                }
+                if met_unmapped > 0 {
+                    note_unmapped(met_unmapped);
                 }
                 if crate::stream_times::on() {
                     crate::stream_times::pages(n_dirty, changed_pages.len() as u64);

@@ -405,6 +405,14 @@ than 40). Three causes in how a title texture reaches the GPU, each a switch, of
   or a finer level asked for) keeps the old entry while GPU work is queued, and the new one is copied in by the GPU
   right after the submission's uploads; later writes to that slot follow its copy. A world load held ~3,300 such
   entries in 300 frames.
+- **Pages unmapped under a texture still in view** (`VICTORY_METAL_KEEP_UNMAPPED=1`, `count` only counts): with
+  `VICTORY_METAL_ZERO_UNMAPPED=1` (the player set) a page of a tracked texture that held uploaded bytes and is now
+  unmapped hashes as unmapped, differs from its recorded hash, and its rows were uploaded as zeros. Walking outdoors,
+  hotel facades and a walkway went black or navy in 64 KiB blocks for one frame (frame dumps, 4 minutes: 56 and 75
+  flagged, nearly all real), consistent with the title moving a texture while its old entry is still in use. With the
+  switch such a page is left out of the re-upload and the texture keeps what it showed; when the page is mapped
+  again its bytes are hashed against the kept hash as usual. Every mode logs, every 300 frames, the pages and textures
+  met and the frames they were in, to match a frame dump's flashes.
 
 ## How far the title runs ahead of the GPU (`VICTORY_METAL_PRESENT_AHEAD`, 9 December)
 
