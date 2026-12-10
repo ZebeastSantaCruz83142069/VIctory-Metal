@@ -504,9 +504,9 @@ fn names_on() -> bool {
 /// mac: with `VICTORY_PROGRAM_NAMES=1`, dispatches of the programs
 /// `VICTORY_RAY_SKIP` knows, run and left out, said every 2,000 of them (the
 /// Metal backend has no frame line that says it).
-pub(crate) fn count(kind: u8, left: bool) {
-    static RAN: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
-    static LEFT: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+pub(crate) fn count(kind: u32, left: bool) {
+    static RAN: [AtomicU64; NUM_PARTS] = [const { AtomicU64::new(0) }; NUM_PARTS];
+    static LEFT: [AtomicU64; NUM_PARTS] = [const { AtomicU64::new(0) }; NUM_PARTS];
     static ALL: AtomicU64 = AtomicU64::new(0);
     if !names_on() {
         return;
@@ -515,8 +515,8 @@ pub(crate) fn count(kind: u8, left: bool) {
         if left { &LEFT[i] } else { &RAN[i] }.fetch_add(1, Ordering::Relaxed);
     }
     if ALL.fetch_add(1, Ordering::Relaxed) % 2000 == 1999 {
-        let n = |a: &[AtomicU64; 3]| a.each_ref().map(|n| n.load(Ordering::Relaxed));
-        tracing::info!(ran = ?n(&RAN), left_out = ?n(&LEFT), "ray pass dispatches so far [resolve, activate, shadow]");
+        let n = |a: &[AtomicU64; NUM_PARTS]| a.each_ref().map(|n| n.load(Ordering::Relaxed));
+        tracing::info!(ran = ?n(&RAN), left_out = ?n(&LEFT), "ray pass dispatches so far, by part");
     }
 }
 
