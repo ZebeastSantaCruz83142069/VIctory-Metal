@@ -663,6 +663,14 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    let key = if options.halves_group_skip {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"halves group skip");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     if key == *build {
         return build;
     }
@@ -742,6 +750,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         halves_whole_wave: crate::mac_switches::whole_wave(),
         // Per program (`host_shader_with`, `VICTORY_HALVES_WHOLE_WAVE_LDS`).
         halves_whole_wave_no_lds: false,
+        halves_group_skip: crate::mac_switches::group_skip(),
         code_table_loads: crate::mac_switches::code_table_loads(),
         cross_page_reads: crate::mac_switches::cross_page_reads(),
         // Per program (`host_shader_with`, `VICTORY_EXPOSURE_REALTIME`).

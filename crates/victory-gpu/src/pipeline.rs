@@ -146,7 +146,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             .unwrap_or_else(|e| e.into_inner())
             .get_or_insert_with(HashMap::new)
             .entry(*full.as_bytes())
-            .or_insert_with(|| Shader::own(stage, bytes, crate::shader_ab::options()));
+            .or_insert_with(|| Shader::own(stage, bytes, crate::shader_ab::options(bytes)));
     }
     // Written outside the lock every pipeline creation takes.
     #[cfg(windows)]
@@ -1029,6 +1029,9 @@ struct Pipeline {
     /// ([`metal_pipeline_side`]); none while the switch is off.
     #[cfg(windows)]
     host_b: Option<Arc<make::Pending>>,
+    /// Which A/B sides have looked up a ready compute pipeline.
+    #[cfg(windows)]
+    shader_ab_ready: std::sync::atomic::AtomicU8,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -1095,21 +1098,38 @@ pub(crate) fn metal_pipeline_side<'a>(this: This, b: bool) -> Option<&'a metal::
         return None;
     }
     let p = pipeline(this);
-    match (&p.host_b, b) {
-        (Some(twin), true) => {
-            let made = make::ready_metal(twin);
-            crate::shader_ab::used(true, made.is_some());
-            made
+    let Some(twin) = &p.host_b else {
+        return make::ready_metal(&p.host);
+    };
+    let made = if b {
+        let made = make::ready_metal(twin);
+        crate::shader_ab::used(true, made.is_some());
+        made
+    } else {
+        // The twin starts with its original's first use, so it is made by the time the side flips.
+        make::begin(twin);
+        crate::shader_ab::used(false, true);
+        make::ready_metal(&p.host)
+    };
+    if let Some(metal) = made
+        && metal.compute
+        && let Some((shader, _)) = metal.stages.first()
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        let bit = 1u8 << usize::from(b);
+        if p.shader_ab_ready.load(Relaxed) & bit == 0
+            && p.shader_ab_ready.fetch_or(bit, Relaxed) & bit == 0
+        {
+            let side = if b { "B" } else { "A" };
+            let frame = crate::frame::current();
+            let dxil = shader.translated.get().and_then(Option::as_ref)
+                .map(|t| blake3::hash(&t.host.dxil).to_hex()[..16].to_owned())
+                .unwrap_or_default();
+            tracing::info!(side, frame, hash = %shader.hash, %dxil, handle = format_args!("{:#x}", metal.handle),
+                "VICTORY_SHADER_AB: first ready compute lookup");
         }
-        (Some(twin), false) => {
-            // The twin starts with its original's first use, so that it is
-            // made by the time the side flips.
-            make::begin(twin);
-            crate::shader_ab::used(false, true);
-            make::ready_metal(&p.host)
-        }
-        (None, _) => make::ready_metal(&p.host),
     }
+    made
 }
 
 /// How a dispatch counted in threads (`DispatchX` with flag 0x20) runs
@@ -1533,6 +1553,8 @@ fn hand_out(
         uav_watch,
         #[cfg(windows)]
         host_b,
+        #[cfg(windows)]
+        shader_ab_ready: std::sync::atomic::AtomicU8::new(0),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

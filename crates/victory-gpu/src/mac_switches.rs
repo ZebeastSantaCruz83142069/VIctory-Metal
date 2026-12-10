@@ -2234,6 +2234,7 @@ pub(crate) fn program_options_override(container: &[u8]) -> Option<victory_shade
         halves_across: Vec<String>,
         halves_exact: Vec<String>,
         halves_order: Vec<String>,
+        halves_group_skip: Vec<String>,
         read_blocks: Option<(u32, Vec<String>)>,
         wide_loads: Vec<String>,
         f16_host: Vec<String>,
@@ -2273,6 +2274,11 @@ pub(crate) fn program_options_override(container: &[u8]) -> Option<victory_shade
         let halves_across = parse_hashes("VICTORY_HALVES_ACROSS_PROGRAMS");
         let halves_exact = parse_hashes("VICTORY_HALVES_EXACT_PROGRAMS");
         let halves_order = parse_hashes("VICTORY_HALVES_ORDER_PROGRAMS");
+        let halves_group_skip = if crate::metal::on() {
+            parse_hashes("VICTORY_HALVES_GROUP_SKIP_PROGRAMS")
+        } else {
+            Vec::new()
+        };
         let read_blocks = parse_read_blocks();
         let wide_loads = parse_hashes("VICTORY_WIDE_LOADS_PROGRAMS");
         let f16_host = parse_hashes("VICTORY_F16_HOST_PROGRAMS");
@@ -2288,6 +2294,7 @@ pub(crate) fn program_options_override(container: &[u8]) -> Option<victory_shade
         let any = !halves_across.is_empty()
             || !halves_exact.is_empty()
             || !halves_order.is_empty()
+            || !halves_group_skip.is_empty()
             || read_blocks.is_some()
             || !wide_loads.is_empty()
             || !f16_host.is_empty()
@@ -2303,6 +2310,7 @@ pub(crate) fn program_options_override(container: &[u8]) -> Option<victory_shade
                 across = halves_across.len(),
                 exact = halves_exact.len(),
                 order = halves_order.len(),
+                group_skip = halves_group_skip.len(),
                 read_blocks = ?read_blocks.as_ref().map(|(n, v)| (*n, v.len())),
                 wide_loads = wide_loads.len(),
                 f16_host = f16_host.len(),
@@ -2320,6 +2328,7 @@ pub(crate) fn program_options_override(container: &[u8]) -> Option<victory_shade
             halves_across,
             halves_exact,
             halves_order,
+            halves_group_skip,
             read_blocks,
             wide_loads,
             f16_host,
@@ -2355,6 +2364,10 @@ pub(crate) fn program_options_override(container: &[u8]) -> Option<victory_shade
     if has(&l.halves_order) {
         opts.halves_order = true;
         opts.lds_order = true;
+        changed = true;
+    }
+    if has(&l.halves_group_skip) {
+        opts.halves_group_skip = true;
         changed = true;
     }
     if let Some((n, ref list)) = l.read_blocks
@@ -2871,4 +2884,19 @@ mod metal_rt_tests {
         assert!(metal_rt_setting(Some("only"), Some("1")));
         assert!(metal_rt_setting(Some(" only"), None));
     }
+}
+
+/// `VICTORY_HALVES_GROUP_SKIP=1` (off by default; after srt54558/macbox-gdk's `MACBOX_HALVES_GROUP_SKIP`,
+/// GPL-3.0-or-later): with `VICTORY_HALVES_WHOLE_WAVE=1`, opened `s_cbranch_execz` skips run as threadgroup-uniform
+/// lockstep branches (`victory_shader::emit::Options::halves_group_skip`).
+/// With the global switch unset, `VICTORY_HALVES_GROUP_SKIP_PROGRAMS` enables it for the listed container hashes.
+pub(crate) fn group_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_HALVES_GROUP_SKIP").is_ok_and(|v| v == "1");
+        if on {
+            tracing::info!("VICTORY_HALVES_GROUP_SKIP=1: opened execz skips run as lockstep branches");
+        }
+        on
+    })
 }

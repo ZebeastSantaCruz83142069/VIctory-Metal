@@ -357,6 +357,7 @@ mod valu_tests;
 #[cfg(all(test, windows))]
 mod waterfall_tests;
 mod walk;
+pub use walk::group_skip_stats;
 #[cfg(test)]
 mod walk_tests;
 #[cfg(test)]
@@ -949,6 +950,11 @@ pub struct Options {
     /// before it came (`VICTORY_HALVES_WHOLE_WAVE_LDS` lists the programs
     /// that keep it; mac, `notes/far-ray.md`). The shader cache keys on it.
     pub halves_whole_wave_no_lds: bool,
+    /// With [`Options::halves_whole_wave`]: keep the non-trivial `s_cbranch_execz` skips that the walk opened as
+    /// threadgroup-uniform lockstep branches (`GroupCond::AnyTrueUnmasked(EXEC)`) in place of running their bodies
+    /// flattened, so that a thread group with no lane in EXEC skips the body. The shader cache keys on it. Mac; after
+    /// srt54558/macbox-gdk (GPL-3.0-or-later), commit d63a5665.
+    pub halves_group_skip: bool,
     /// A vector buffer load (`buffer_load_dword*`) through a descriptor the
     /// program builds around its own constant table (`s_getpc_b64`) reads
     /// the table's dwords, 0 past its byte count (`lower::code_table`).

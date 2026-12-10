@@ -5,10 +5,12 @@
 //! of one setting differ by up to 13 % in the cell (harness ASTRA-LOG, 2 December), so a translation switch worth a
 //! few percent cannot be judged from separate runs. With `VICTORY_SHADER_AB=<changes>` every title pipeline gets a
 //! twin made from translations with this run's options changed as `<changes>` says (side B; side A is this run's
-//! options as the environment sets them), and a list records with the twins while its `VICTORY_AB` side is B. Set
+//! options as the environment sets them, including any per-program overrides), and a list records with the twins
+//! while its `VICTORY_AB` side is B. Set
 //! `VICTORY_AB=none:<seconds>` to flip the side (`none` changes nothing else); the frame lines name each frame's side
 //! as with any `VICTORY_AB` run (harness `vm-ab2.py`).
 //!
+//! `HALVES_GROUP_SKIP` compares the opened-skip lowering while keeping the rest of the half-wave settings fixed.
 //! `<changes>`: names separated by commas, each turning a translation switch on, or off with a leading `-`:
 //! `LEGACY_FCMP`, `GROUP_FENCE`, `LOOSE_MINMAX`, `LOOSE_MED3`, `SHADER_CLEAN` (every clean-up pass), `FAST_MATH`,
 //! `FAST_FLUSH`, `HALVES_FAST_FIRST`, `NATIVE_F16`, `F16_HOST`, `F16_LEAN`, `READ_BLOCKS=<n>` (`-READ_BLOCKS` for none),
@@ -35,6 +37,7 @@ enum Change {
     FastMath(bool),
     FastFlush(bool),
     FastFirst(bool),
+    HalvesGroupSkip(bool),
     NativeF16(bool),
     F16Host(bool),
     F16Lean(bool),
@@ -64,6 +67,7 @@ fn parse(text: &str) -> Result<Vec<Change>, String> {
             "FAST_MATH" => out.push(Change::FastMath(on)),
             "FAST_FLUSH" => out.push(Change::FastFlush(on)),
             "HALVES_FAST_FIRST" => out.push(Change::FastFirst(on)),
+            "HALVES_GROUP_SKIP" => out.push(Change::HalvesGroupSkip(on)),
             "NATIVE_F16" => out.push(Change::NativeF16(on)),
             "F16_HOST" => out.push(Change::F16Host(on)),
             "F16_LEAN" => out.push(Change::F16Lean(on)),
@@ -113,6 +117,7 @@ fn apply(a: Options, changes: &[Change]) -> Options {
             Change::FastMath(on) => b.fast_math = on,
             Change::FastFlush(on) => b.fast_flush = on,
             Change::FastFirst(on) => b.halves_fast_first = on,
+            Change::HalvesGroupSkip(on) => b.halves_group_skip = on,
             Change::NativeF16(on) => b.native_f16 = on,
             Change::F16Host(on) => b.f16_host = on,
             Change::F16Lean(on) => b.f16_lean = on,
@@ -204,9 +209,12 @@ pub(crate) fn listed(hash: &str) -> bool {
     list.as_ref().is_none_or(|v| v.iter().any(|x| x == hash))
 }
 
-/// Side B's translation options: this run's with the changes made.
+/// Side B's translation options: apply the changes to the same base the unmodified program uses.
 #[cfg(windows)]
-pub(crate) fn options() -> Options {
+pub(crate) fn options(container: &[u8]) -> Options {
+    if let Some(base) = crate::mac_switches::program_options_override(container) {
+        return apply(base, changes().unwrap_or(&[]));
+    }
     static B: OnceLock<Options> = OnceLock::new();
     *B.get_or_init(|| apply(crate::shader_cache::runtime_options(), changes().unwrap_or(&[])))
 }
@@ -214,6 +222,20 @@ pub(crate) fn options() -> Options {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_skip_twin_changes_only_the_group_skip_option() {
+        let base = Options {
+            halves_whole_wave: true,
+            halves_whole_wave_no_lds: true,
+            halves_fast_first: true,
+            shader_clean: clean::PLAIN_LEGACY_MUL | clean::FAST_RCP,
+            ..Options::default()
+        };
+        let group_skip = apply(base, &parse("HALVES_GROUP_SKIP").unwrap());
+        assert_eq!(group_skip, Options { halves_group_skip: true, ..base });
+        assert_eq!(apply(group_skip, &parse("-HALVES_GROUP_SKIP").unwrap()), base);
+    }
 
     #[test]
     fn program_lists_keep_only_whole_hashes() {
