@@ -533,6 +533,7 @@ static int ab_clamp_only;  // VICTORY_METAL_AB=<s>:clamp_ahead: only VICTORY_MET
 static int ab_light_only;  // VICTORY_METAL_AB=<s>:light: only the stand-in light's VICTORY_AMBIENT_WIDE, _SHINE and _AIR turn (8 Dec night; AIR 9 Dec)
 static int ab_reuse_only;  // VICTORY_METAL_AB=<s>:reuse: only VICTORY_AMBIENT_REUSE turns
 static int ab_dic_only;    // VICTORY_METAL_AB=<s>:dic: only VICTORY_METAL_DIRECT_INDIRECT_COMPUTE turns
+static int ab_dsort_only;  // VICTORY_METAL_AB=<s>:depth_sort: only VICTORY_METAL_MESH_MERGE_DEPTH_SORT turns
 static u64 ab_t0, ab_presents, ab_gpu0, ab_phase;
 static _Atomic u64 ab_gpu_ns;  // GPU time of the completed title command buffers (gpu_word is read and reset elsewhere)
 // VICTORY_METAL_NOBOUNDS_AB (defined below): ab_present reports its twin counts each phase.
@@ -553,15 +554,16 @@ static int ab_period(void)
         ab_light_only = target && !strcmp(target, ":light");
         ab_reuse_only = target && !strcmp(target, ":reuse");
         ab_dic_only = target && !strcmp(target, ":dic");
+        ab_dsort_only = target && !strcmp(target, ":depth_sort");
         v = e ? atoi(e) : 0;
         if (v < 0) v = 0;
     }
     return v;
 }
 // Whether an A/B switch keeps the value it was set to now (1) or is off for this phase (0).
-static int ab_keep(void) { return !ab_period() || ab_render_args_only || ab_twins_only || ab_clamp_only || ab_light_only || ab_reuse_only || ab_dic_only || ab_state; }
+static int ab_keep(void) { return !ab_period() || ab_render_args_only || ab_twins_only || ab_clamp_only || ab_light_only || ab_reuse_only || ab_dic_only || ab_dsort_only || ab_state; }
 // The same for the twin switches, which also turn under VICTORY_METAL_AB=<s>:twins (the others keep their values there).
-static int ab_twin_keep(void) { return !ab_period() || ab_render_args_only || ab_clamp_only || ab_light_only || ab_reuse_only || ab_dic_only || ab_state; }
+static int ab_twin_keep(void) { return !ab_period() || ab_render_args_only || ab_clamp_only || ab_light_only || ab_reuse_only || ab_dic_only || ab_dsort_only || ab_state; }
 static void ab_present(void)
 {
     if (!ab_period()) return;
@@ -638,6 +640,167 @@ static int pt_dontcare_asked(void)
 }
 static int pt_dontcare(void) { int v = pt_dontcare_asked(); return v && ab_keep() ? v : 0; }
 static int pt_meta(void) { return pt_on() || (pt_dontcare_asked() & 2); }
+// VICTORY_METAL_MESH_MERGE_DEPTH_SORT=1 (with VICTORY_METAL_MESH_MERGE; off by default): in a pass with a depth
+// attachment and no colour, mesh draws that write only depth, with an ordering compare, give the same picture in any
+// order, so the merge groups them by pipeline and state instead of taking neighbours only. What may move: draws of a
+// pipeline whose shaders call nothing that writes memory (read from their DXIL below), under a depth state that writes
+// depth, compares less/less-equal or greater/greater-equal (one direction per stretch), without stencil. Any other draw
+// or command ends the stretch. VICTORY_METAL_AB=<s>:depth_sort turns only this.
+static char mmg_clean_key, mmg_dir_key;  // associated objects: a pipeline that writes nothing; a depth state's direction
+static _Atomic u64 mmg_ds_clean, mmg_ds_dirty;  // mesh pipelines found writing nothing, and not
+static int mmg_dsort_env(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("VICTORY_METAL_MESH_MERGE_DEPTH_SORT");
+        on = e && (!strcmp(e, "1") || !strcmp(e, "on") || !strcmp(e, "true"));
+    }
+    return on;
+}
+static int mmg_dsort_now(void) { return mmg_dsort_env() && (!ab_period() || !ab_dsort_only || ab_state); }
+
+// The translator writes its bitcode with unabbreviated records only, so little is needed to read the module's names.
+struct mmg_bits { const uint8_t *p; u64 at, n; int bad; };
+static u64 mmg_read(struct mmg_bits *b, unsigned w)
+{
+    if (w > 32 || b->at + w > b->n) { b->bad = 1; return 0; }
+    u64 v = 0;
+    for (unsigned i = 0; i < w;) {
+        const u64 at = b->at + i;
+        unsigned sh = at & 7, take = 8 - sh;
+        if (take > w - i) take = w - i;
+        v |= (u64)((b->p[at >> 3] >> sh) & ((1u << take) - 1)) << i;
+        i += take;
+    }
+    b->at += w;
+    return v;
+}
+static u64 mmg_vbr(struct mmg_bits *b, unsigned w)
+{
+    u64 v = 0;
+    for (unsigned sh = 0; sh < 64; sh += w - 1) {
+        const u64 x = mmg_read(b, w);
+        v |= (x & ((1ull << (w - 1)) - 1)) << sh;
+        if (b->bad || !(x >> (w - 1))) return v;
+    }
+    b->bad = 1;
+    return v;
+}
+// The operations (dx.op.<class>) that write nothing but the shader's own outputs. Anything else counts as a write.
+static int mmg_op_reads_only(const char *op, size_t len)
+{
+    static const char *const ok[] = {
+        "annotateHandle", "createHandle", "createHandleFromBinding", "createHandleFromHeap", "cbufferLoad",
+        "cbufferLoadLegacy", "bufferLoad", "rawBufferLoad", "rawBufferVectorLoad", "textureLoad", "textureGather",
+        "textureGatherCmp", "sample", "sampleBias", "sampleLevel", "sampleGrad", "sampleCmp", "sampleCmpLevelZero",
+        "sampleCmpLevel", "sampleCmpGrad", "sampleCmpBias", "calculateLOD", "getDimensions", "unary", "unaryBits",
+        "binary", "tertiary", "quaternary", "dot2", "dot3", "dot4", "legacyF32ToF16", "legacyF16ToF32", "makeDouble",
+        "splitDouble", "loadInput", "storeOutput", "storeVertexOutput", "storePrimitiveOutput", "setMeshOutputCounts",
+        "emitIndices", "discard", "isHelperLane", "barrier", "coverage", "sampleIndex", "primitiveID", "viewID",
+        "threadId", "groupId", "threadIdInGroup", "flattenedThreadIdInGroup", "waveIsFirstLane", "waveGetLaneIndex",
+        "waveGetLaneCount", "waveAnyTrue", "waveAllTrue", "waveActiveAllEqual", "waveActiveBallot", "waveReadLaneAt",
+        "waveReadLaneFirst", "waveActiveOp", "waveActiveBit", "wavePrefixOp", "quadReadLaneAt", "quadOp",
+        "evalSnapped", "evalSampleIndex", "evalCentroid", "dot4AddPacked", "isSpecialFloat", "bitcastI16toF16",
+        "bitcastF16toI16", "bitcastI32toF32", "bitcastF32toI32",
+    };
+    for (size_t i = 0; i < sizeof ok / sizeof *ok; i++)
+        if (strlen(ok[i]) == len && !memcmp(ok[i], op, len)) return 1;
+    return 0;
+}
+// Whether the DXIL container's module declares no operation that writes memory. Whatever is not understood (another
+// writer's abbreviated records among it) counts as writing; `why` names it.
+static int mmg_dxil_writes_nothing(const uint8_t *d, u64 len, char *why, size_t why_len)
+{
+    snprintf(why, why_len, "unreadable shader");
+    if (!d || len < 36 || memcmp(d, "DXBC", 4)) return 0;
+    uint32_t parts;
+    memcpy(&parts, d + 28, 4);
+    const uint8_t *bc = NULL;
+    uint32_t bc_len = 0;
+    for (u64 q = 0; q < parts && 36 + 4 * q <= len; q++) {
+        uint32_t off, from, size;
+        memcpy(&off, d + 32 + 4 * q, 4);
+        if (off + 32ull > len || memcmp(d + off, "DXIL", 4) || memcmp(d + off + 16, "DXIL", 4)) continue;
+        memcpy(&from, d + off + 24, 4);
+        memcpy(&size, d + off + 28, 4);
+        if ((u64)off + 16 + from + size > len) return 0;
+        bc = d + off + 16 + from;
+        bc_len = size;
+        break;
+    }
+    if (!bc) return 0;
+    struct mmg_bits b = {bc, 0, (u64)bc_len * 8, 0};
+    if (mmg_read(&b, 32) != 0xdec04342u) return 0;  // 'BC' 0xC0 0xDE
+    unsigned width = 2, outer_width[2];
+    u64 block = ~0ull, outer_block[2];
+    int depth = 0, named = 0;
+    for (;;) {
+        const u64 a = mmg_read(&b, width);
+        if (b.bad) return 0;
+        if (a == 0) {  // END_BLOCK
+            b.at = (b.at + 31) & ~31ull;
+            if (!depth) return 0;
+            depth--;
+            width = outer_width[depth];
+            block = outer_block[depth];
+            if (!depth) return named;  // the module is read
+        } else if (a == 1) {  // ENTER_SUBBLOCK
+            const u64 id = mmg_vbr(&b, 8), nw = mmg_vbr(&b, 4);
+            b.at = (b.at + 31) & ~31ull;
+            const u64 words = mmg_read(&b, 32);
+            if (b.bad || nw < 2 || nw > 32) return 0;
+            if ((depth == 0 && id == 8) || (depth == 1 && id == 14)) {  // the module; its value names
+                outer_width[depth] = width;
+                outer_block[depth] = block;
+                depth++;
+                width = (unsigned)nw;
+                block = id;
+            } else {
+                b.at += words * 32;
+            }
+        } else if (a == 3) {  // UNABBREV_RECORD
+            const u64 code = mmg_vbr(&b, 6), n = mmg_vbr(&b, 6);
+            char name[64];
+            size_t nl = 0;
+            for (u64 q = 0; q < n && !b.bad; q++) {
+                const u64 v = mmg_vbr(&b, 6);
+                if (block == 14 && q && nl < sizeof name - 1) name[nl++] = (char)v;
+            }
+            name[nl] = 0;
+            if (b.bad) return 0;
+            if (block != 14 || code == 2) continue;  // 2: a block's name
+            if (code != 1) return 0;
+            named = 1;
+            if (strncmp(name, "dx.op.", 6)) continue;
+            if (!mmg_op_reads_only(name + 6, strcspn(name + 6, "."))) {
+                snprintf(why, why_len, "%s", name);
+                return 0;
+            }
+        } else {
+            return 0;
+        }
+    }
+}
+static void mmg_note_pipeline(id pipeline, u64 mesh, u64 mesh_len, u64 fragment, u64 fragment_len)
+{
+    if (!pipeline || !mmg_dsort_env()) return;
+    char why[64];
+    if (mmg_dxil_writes_nothing((const uint8_t *)(uintptr_t)mesh, mesh_len, why, sizeof why)
+        && (!fragment || mmg_dxil_writes_nothing((const uint8_t *)(uintptr_t)fragment, fragment_len, why, sizeof why))) {
+        objc_setAssociatedObject(pipeline, &mmg_clean_key, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        atomic_fetch_add(&mmg_ds_clean, 1);
+    } else if (atomic_fetch_add(&mmg_ds_dirty, 1) < 8) {
+        fprintf(stderr, "victory_metal: mesh merge depth sort: a mesh pipeline stays in order: %s\n", why);
+    }
+}
+static void mmg_note_depth(id state, u64 compare, u64 write, u64 stencil)
+{
+    if (!state || !mmg_dsort_env() || !write || stencil) return;
+    const int dir = compare == MTLCompareFunctionLess || compare == MTLCompareFunctionLessEqual ? 1
+                    : compare == MTLCompareFunctionGreater || compare == MTLCompareFunctionGreaterEqual ? 2 : 0;
+    if (dir) objc_setAssociatedObject(state, &mmg_dir_key, @(dir), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
 // What a render pipeline can write (bit i: colour slot i has a format, a write mask and a pixel stage) and what a
 // depth-stencil state can (bit 0 depth writes, bit 1 depth is tested, bit 2 stencil is on), kept on the Metal objects.
 static void pt_note_pipeline(id pipeline, const u64 *colors, const u64 *blend, int fragment)
@@ -3473,6 +3636,7 @@ static NTSTATUS make_graphics(void *p)
             a->handle = hand_out(pipeline);
             if (pipeline_labels) log_pipeline_label(pipeline.label, a->handle);
             pt_note_pipeline(pipeline, a->colors, a->blend, fragment != nil);
+            if (kind == 2) mmg_note_pipeline(pipeline, a->first, a->first_len, a->fragment, a->fragment_len);
             if (log_gfx_fnv) {
                 if (kind == 3)
                     fprintf(stderr, "victory_metal: graphics pipeline %#llx kind geometry first %016llx (%llu bytes) geometry %016llx (%llu bytes) fragment %s (%llu bytes)\n",
@@ -3645,6 +3809,7 @@ static NTSTATUS make_depth(void *p)
         id<MTLDepthStencilState> state = [device newDepthStencilStateWithDescriptor:d];
         if (!state) return 0;
         pt_note_depth(state, a->compare, a->write, a->stencil);
+        mmg_note_depth(state, a->compare, a->write, a->stencil);
         a->handle = hand_out(state);
         a->ok = 1;
     }
@@ -3921,6 +4086,16 @@ static id<MTLComputePipelineState> mmg_prep_pipeline(void)
     return p;
 }
 static _Atomic u64 mmg_cands, mmg_runs_n, mmg_recs_n, mmg_drawn, mmg_short[4];  // short: no room in scratch, tlab, jobs; table byte
+// VICTORY_METAL_MESH_MERGE_DEPTH_SORT: depth-only draws grouped, the stretches they came in, the draws made of them,
+// and the draws merging neighbours only would have made of the same ones.
+static _Atomic u64 mmg_ds_cands, mmg_ds_segs, mmg_ds_draws, mmg_ds_adj;
+// One draw of a stretch: its index among the indirects, pipeline, depth state, K_MESH_MERGE, mesh and pixel K_ARGS,
+// K_INDIRECT, and the viewport, scissor and raster commands in force (NULL: none since the pass began).
+struct mmg_item { u64 k, pipe, ds; const u64 *pm, *am, *ap, *thr, *vp, *sc, *rs; int adj, used; };
+static int mmg_same_state(const u64 *a, const u64 *b)
+{
+    return a == b || (a && b && a[0] == b[0] && !memcmp(a, b, ((a[0] >> 16) & 0xffff) * sizeof(u64)));
+}
 // Where mesh ExecuteIndirects drop out of the merge (5 s line): submissions with K_MESH_MERGE, with the run table, scans with the
 // prep pipeline; then per mesh K_INDIRECT met in a scan: with a K_MESH_MERGE before it, a twin, one record, clamped, mesh
 // arguments, a pipeline, pixel arguments if the twin wants them.
@@ -3943,6 +4118,12 @@ static void mmg_present(void)
     for (int q = 0; q < 11; q++) fu[q] = atomic_exchange(&mmg_funnel[q], 0);
     fprintf(stderr, "victory_metal: mesh merge funnel: submissions with K_MESH_MERGE %llu, with a run table %llu, scans with prep %llu; mesh indirects in scans %llu, after a K_MESH_MERGE %llu, with a twin %llu, one record %llu, clamped %llu, mesh args %llu, pipeline %llu, pixel args %llu\n",
             fu[0], fu[1], fu[2], fu[3], fu[4], fu[5], fu[6], fu[7], fu[8], fu[9], fu[10]);
+    if (mmg_dsort_env()) {
+        const u64 dc = atomic_exchange(&mmg_ds_cands, 0), dg = atomic_exchange(&mmg_ds_segs, 0);
+        const u64 dd = atomic_exchange(&mmg_ds_draws, 0), da = atomic_exchange(&mmg_ds_adj, 0);
+        fprintf(stderr, "victory_metal: mesh merge depth sort (5 s, %llu frames): %llu depth-only draws (%.0f a frame) in %llu stretches, drawn as %llu sorted (neighbours only: %llu; %.0f fewer a frame); mesh pipelines %llu write nothing, %llu stay in order\n",
+                frames, dc, dc / F, dg, dd, da, ((double)da - (double)dd) / F, atomic_load(&mmg_ds_clean), atomic_load(&mmg_ds_dirty));
+    }
     frames = 0;
 }
 
@@ -7377,6 +7558,17 @@ static NTSTATUS submit(void *p)
                             u64 run_n = 0, run_k[256];
                             const u64 *run_pm = NULL, *run_am[256], *run_ap[256], *run_thr = NULL;
                             const u64 maxn = mmg_max();
+                            // VICTORY_METAL_MESH_MERGE_DEPTH_SORT: the stretch of depth-only draws being gathered.
+                            enum { MMG_SEG = 1024 };
+                            static __thread struct mmg_item *seg;
+                            const int dsort = mmg_dsort_now();
+                            if (dsort && !seg) seg = malloc(MMG_SEG * sizeof *seg);
+                            u64 seg_n = 0;
+                            int seg_dir = 0;
+                            // Whether the pass has a depth attachment and no colour attachment (its K_PASS operands).
+#define MMG_DEPTH_ONLY(p) ((p)[40] && !((p)[0] | (p)[5] | (p)[10] | (p)[15] | (p)[20] | (p)[25] | (p)[30] | (p)[35]))
+                            int pass_ok = dsort && seg && MMG_DEPTH_ONLY(o);
+                            const u64 *vp = NULL, *sc = NULL, *rsc = NULL;  // the last viewport, scissor, raster commands
                             // Whether two K_ARGS match past their first `ud` bytes (the user data the table holds).
 #define MMG_ARGS_SAME(x, y, ud) ((x) == (y) || ((x) && (y) && (x)[2] == (y)[2] && (x)[3] == (y)[3] && (x)[4] == (y)[4] && (x)[2] >= (ud) \
                                  && !memcmp((const uint8_t *)(uintptr_t)(x)[1] + (ud), (const uint8_t *)(uintptr_t)(y)[1] + (ud), (x)[2] - (ud))))
@@ -7429,10 +7621,52 @@ static NTSTATUS submit(void *p)
                                 } \
                                 run_n = 0; \
                             } while (0)
+                            // Whether item x may share a draw with item y, which would head it.
+#define MMG_ITEM_SAME(x, y) ((x).pipe == (y).pipe && (x).ds == (y).ds && !memcmp((x).pm, (y).pm, 5 * sizeof(u64)) \
+                             && (x).thr[8] == (y).thr[8] && (x).thr[9] == (y).thr[9] && (x).thr[10] == (y).thr[10] \
+                             && mmg_same_state((x).vp, (y).vp) && mmg_same_state((x).sc, (y).sc) && mmg_same_state((x).rs, (y).rs) \
+                             && MMG_ARGS_SAME((x).am, (y).am, (y).pm[1]) && MMG_ARGS_SAME((x).ap, (y).ap, (y).pm[2]))
+                            // The stretch ends: its draws grouped, each group a run headed by its first draw.
+#define MMG_SEG_FLUSH() do { \
+                                if (seg_n) { \
+                                    u64 near_draws = 0, near_len = 0, made = 0; \
+                                    for (u64 q = 0; q < seg_n; q++) { \
+                                        if (!near_len || near_len >= maxn || !seg[q].adj || !MMG_ITEM_SAME(seg[q], seg[q - near_len])) { near_draws++; near_len = 1; } \
+                                        else near_len++; \
+                                    } \
+                                    for (u64 q = 0; q < seg_n; q++) { \
+                                        if (seg[q].used) continue; \
+                                        for (u64 e = q; e < seg_n && run_n < maxn; e++) { \
+                                            if (seg[e].used || (e != q && !MMG_ITEM_SAME(seg[e], seg[q]))) continue; \
+                                            if (!run_n) { run_pm = seg[e].pm; run_thr = seg[e].thr; } \
+                                            seg[e].used = 1; \
+                                            run_k[run_n] = seg[e].k; run_am[run_n] = seg[e].am; run_ap[run_n] = seg[e].ap; run_n++; \
+                                        } \
+                                        const u64 members = run_n, before = mmg_nruns; \
+                                        MMG_END_RUN(); \
+                                        made += mmg_nruns > before ? 1 : members; \
+                                    } \
+                                    atomic_fetch_add(&mmg_ds_segs, 1); \
+                                    atomic_fetch_add(&mmg_ds_draws, made); \
+                                    atomic_fetch_add(&mmg_ds_adj, near_draws); \
+                                    seg_n = 0; between = 1; \
+                                } \
+                            } while (0)
                             for (u64 i = at + len, k = indirect_seen; i < a->words;) {
                                 u64 h = w[i], l = (h >> 16) & 0xffff, kk = h & 0xffff;
                                 if (l == 0 || PASS_SCAN_END(i, h)) break;
                                 const u64 *c = w + i + 1;
+                                if (dsort) {
+                                    // Only these may lie within a stretch (and the mesh indirects, below).
+                                    if (kk != K_INDIRECT && kk != K_RENDER_PIPELINE && kk != K_MESH_MERGE && kk != K_VIEWPORTS
+                                        && kk != K_SCISSORS && kk != K_RASTER && kk != K_BLEND_COLOR && kk != K_STENCIL_REF
+                                        && !(kk == K_ARGS && l == 6 && (c[0] == 1 || c[0] == 2))) MMG_SEG_FLUSH();
+                                    if (kk == K_VIEWPORTS) vp = w + i;
+                                    else if (kk == K_SCISSORS) sc = w + i;
+                                    else if (kk == K_RASTER) rsc = w + i;
+                                    else if (kk == K_PASS) { pass_ok = seg && l == 53 && MMG_DEPTH_ONLY(c); vp = sc = rsc = NULL; }
+                                    else if (kk == K_END_PASS) pass_ok = 0;
+                                }
                                 if (kk == K_RENDER_PIPELINE && l == 3) {
                                     if (c[0] != r_pipe || c[1] != r_ds) { between = 1; r_pipe = c[0]; r_ds = c[1]; }
                                 } else if (kk == K_ARGS && l == 6 && (c[0] == 1 || c[0] == 2)) {
@@ -7454,14 +7688,30 @@ static NTSTATUS submit(void *p)
                                         if (pm[4] == 0xffffffffull || ap) atomic_fetch_add(&mmg_funnel[f], 1); } } } } } }
                                     }
                                     if (cand) atomic_fetch_add(&mmg_cands, 1);
-                                    int cont = cand && run_n && !between && run_n < maxn && !memcmp(pm, run_pm, 5 * sizeof(u64))
-                                               && c[8] == run_thr[8] && c[9] == run_thr[9] && c[10] == run_thr[10]
-                                               && MMG_ARGS_SAME(am, run_am[0], pm[1]) && MMG_ARGS_SAME(ap, run_ap[0], pm[2]);
-                                    if (!cont) {
-                                        MMG_END_RUN();
-                                        if (cand) { run_pm = pm; run_thr = c; }
+                                    // A draw whose place does not matter joins the stretch; any other ends it.
+                                    int sorted = 0;
+                                    if (cand && pass_ok) {
+                                        const int dir = r_ds && r_ds != ~0ull ? [objc_getAssociatedObject(OBJ(r_ds), &mmg_dir_key) intValue] : 0;
+                                        if (dir && objc_getAssociatedObject(OBJ(r_pipe), &mmg_clean_key)
+                                            && objc_getAssociatedObject(OBJ(pm[0]), &mmg_clean_key)) {
+                                            if (seg_n && (dir != seg_dir || seg_n == MMG_SEG)) MMG_SEG_FLUSH();
+                                            if (!seg_n) { MMG_END_RUN(); seg_dir = dir; between = 1; }
+                                            seg[seg_n++] = (struct mmg_item){k, r_pipe, r_ds, pm, am, ap, c, vp, sc, rsc, !between, 0};
+                                            atomic_fetch_add(&mmg_ds_cands, 1);
+                                            sorted = 1;
+                                        }
                                     }
-                                    if (cand) { run_k[run_n] = k; run_am[run_n] = am; run_ap[run_n] = ap; run_n++; }
+                                    if (!sorted) {
+                                        MMG_SEG_FLUSH();
+                                        int cont = cand && run_n && !between && run_n < maxn && !memcmp(pm, run_pm, 5 * sizeof(u64))
+                                                   && c[8] == run_thr[8] && c[9] == run_thr[9] && c[10] == run_thr[10]
+                                                   && MMG_ARGS_SAME(am, run_am[0], pm[1]) && MMG_ARGS_SAME(ap, run_ap[0], pm[2]);
+                                        if (!cont) {
+                                            MMG_END_RUN();
+                                            if (cand) { run_pm = pm; run_thr = c; }
+                                        }
+                                        if (cand) { run_k[run_n] = k; run_am[run_n] = am; run_ap[run_n] = ap; run_n++; }
+                                    }
                                     pm = NULL;
                                     between = 0;
                                     k++;
@@ -7472,7 +7722,11 @@ static NTSTATUS submit(void *p)
                                 }
                                 i += l;
                             }
+                            MMG_SEG_FLUSH();
                             MMG_END_RUN();
+#undef MMG_SEG_FLUSH
+#undef MMG_ITEM_SAME
+#undef MMG_DEPTH_ONLY
 #undef MMG_END_RUN
 #undef MMG_ARGS_SAME
                             if (mj) {

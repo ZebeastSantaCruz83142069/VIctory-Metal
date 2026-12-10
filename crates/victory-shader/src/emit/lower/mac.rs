@@ -348,6 +348,10 @@ pub(crate) struct Mac {
     /// A rectangle-list vertex program lowered as a plain triangle-list vertex
     /// shader expanding 3 corners to 6 vertices (`emit::rect::translate_rect_vs`).
     pub rect_vs: bool,
+    /// Consecutive global loads off one pointer in a compute program look the
+    /// page table up once (`lower::global_runs`, `emit::clean::GLOBAL_RUNS`,
+    /// `VICTORY_GLOBAL_RUNS_PROGRAMS`).
+    pub global_runs: bool,
 }
 
 /// Writes [`Mac::guard_stores`] guarded, in every translation so far.

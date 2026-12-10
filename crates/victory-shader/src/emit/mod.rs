@@ -285,6 +285,8 @@ mod exchange_tests;
 #[cfg(all(test, windows))]
 mod flow_tests;
 #[cfg(test)]
+mod global_runs_tests;
+#[cfg(test)]
 mod f64_tests;
 #[cfg(test)]
 mod fast_math_tests;
@@ -1115,6 +1117,10 @@ pub mod clean {
     /// Not a pass: `v_rcp_f32` / `v_rcp_iflag_f32` as `fdiv fast 1.0, a`
     /// (`lower::Mac::fast_rcp`, `VICTORY_FAST_RCP=1`).
     pub const FAST_RCP: u32 = 1 << 28;
+    /// Not a pass: consecutive global loads off one pointer look the page
+    /// table up once where they lie in one 64 KiB page
+    /// (`lower::Mac::global_runs`, `VICTORY_GLOBAL_RUNS_PROGRAMS`).
+    pub const GLOBAL_RUNS: u32 = 1 << 29;
 }
 
 /// Metal's limit on a mesh shader's outputs per thread group, in bytes
@@ -1669,6 +1675,7 @@ fn emit_form_with(
             plain_legacy_mul: options.shader_clean & clean::PLAIN_LEGACY_MUL != 0,
             fast_rcp: options.shader_clean & clean::FAST_RCP != 0,
             rect_vs: rect::active(),
+            global_runs: options.shader_clean & clean::GLOBAL_RUNS != 0,
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {

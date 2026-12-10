@@ -33,6 +33,7 @@ mod exchange;
 mod f64_cvt;
 mod f64_sum;
 mod fast_math;
+mod global_runs;
 mod halves;
 mod host16;
 mod f16_lean;
@@ -542,6 +543,8 @@ struct Lower<'a> {
     memory_null: Option<V>,
     /// Reads that cross a page (`pages`).
     pages: pages::Pages,
+    /// Mac ([`Mac::global_runs`]): loads already read with their run.
+    runs: global_runs::Runs,
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
@@ -1188,6 +1191,7 @@ impl<'a> Lower<'a> {
             code_table: None,
             memory_null: None,
             pages: Default::default(),
+            runs: Default::default(),
             counters: HashMap::new(),
             abort: None,
             round16: round16(p),
@@ -1294,6 +1298,14 @@ impl<'a> Lower<'a> {
         let Some(Operand::Vector { reg, .. }) = *dst else {
             return Err("a global load result");
         };
+        // Mac (`Mac::global_runs`): read with the loads around it, one page
+        // lookup for them all (`global_runs`).
+        if let Some(dwords) = self.global_run(inst, (b, i), guard)? {
+            for (k, x) in dwords.into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            }
+            return Ok(());
+        }
         let c = self.cur;
         let bytes = sub.map_or(4 * n, |(width, _)| width / 8);
         let (h, off) = if a.param == MEMORY {
@@ -1375,11 +1387,19 @@ impl<'a> Lower<'a> {
     /// its SGPR pair plus its VGPR offset, or its VGPR pair, plus its
     /// immediate; the high dword cut to address bits 32-47.
     fn global_address(&mut self, inst: &Inst) -> Result<(V, V), Why> {
+        let Fields::Flat { offset, .. } = inst.fields else {
+            return Err("a global address");
+        };
+        let (lo, hi) = self.global_pointer(inst)?;
+        Ok(self.global_offset(lo, hi, i32::from(offset)))
+    }
+
+    /// [`Self::global_address`] before the immediate offset is added.
+    fn global_pointer(&mut self, inst: &Inst) -> Result<(V, V), Why> {
         const WHY: Why = "a global address";
         let Fields::Flat {
             addr: Some(Operand::Vector { reg, .. }),
             saddr,
-            offset,
             ..
         } = inst.fields
         else {
@@ -1389,18 +1409,23 @@ impl<'a> Lower<'a> {
             let v = inst.read(r).ok_or(WHY)?;
             l.i32_of(v)
         };
-        let (lo, hi) = match saddr {
+        Ok(match saddr {
             Some(Operand::Scalar { code, .. }) if code != NULL => {
                 let (lo, hi) = (read(self, Reg::S(code))?, read(self, Reg::S(code + 1))?);
                 let x = read(self, Reg::V(reg))?;
                 self.add64(lo, hi, x, false)
             }
             _ => (read(self, Reg::V(reg))?, read(self, Reg::V(reg + 1))?),
-        };
-        let k = self.s.m.i32(offset as i32 as u32);
+        })
+    }
+
+    /// A pointer plus the immediate `offset`, its high dword cut to address
+    /// bits 32-47.
+    fn global_offset(&mut self, lo: V, hi: V, offset: i32) -> (V, V) {
+        let k = self.s.m.i32(offset as u32);
         let (lo, hi) = self.add64(lo, hi, k, offset < 0);
         let mask = self.s.m.i32(0xFFFF);
-        Ok((lo, self.s.m.bin(self.cur, Bin::And, hi, mask)))
+        (lo, self.s.m.bin(self.cur, Bin::And, hi, mask))
     }
 
     /// A global store or atomic (`global_store_*`, `global_atomic_*`)

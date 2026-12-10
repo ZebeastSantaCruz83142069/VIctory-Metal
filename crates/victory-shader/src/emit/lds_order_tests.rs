@@ -28,6 +28,7 @@ const ORDER: Mac = Mac {
     fast_rcp: false,
     plain_legacy_mul: false,
     rect_vs: false,
+    global_runs: false,
     typed_gap: false,
     walk: false,
     across: false,

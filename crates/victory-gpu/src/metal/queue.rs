@@ -637,6 +637,7 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     // What the title wrote into its heaps as bytes, before the lists that
     // index them run (as the D3D12 path syncs before each submission).
     crate::descriptor::sync_heaps();
+    crate::descriptor::metal::refresh_shadow_typed();
     upload_viewed();
     complete();
     let kind = (crate::queue::kind_of(queue) as usize).min(3);

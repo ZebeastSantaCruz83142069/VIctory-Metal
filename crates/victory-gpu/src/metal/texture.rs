@@ -1468,6 +1468,20 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
             }
             return Some(t.clone());
         }
+        // mac: one made without shader write that now needs it
+        // (`VICTORY_METAL_RT_COMPRESS`), counted and told at 1, 2, 4, ...
+        if rt_compress() && needed & !t.usage & 2 != 0 && t.usage & 4 != 0 {
+            let n = RT_REMADE.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(
+                    n,
+                    width = t.width,
+                    height = t.height,
+                    format = t.format,
+                    "metal: a render target is made again with shader write for a resource placed over it (VICTORY_METAL_RT_COMPRESS)"
+                );
+            }
+        }
         more = t.usage;
     }
     let t = Arc::new(make(memory, desc, more)?);
@@ -1505,6 +1519,29 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
 
 /// Textures replaced by one with more usage (heap slots may still name them).
 static REMADE: Mutex<Vec<Arc<MetalTexture>>> = Mutex::new(Vec::new());
+
+/// `VICTORY_METAL_RT_COMPRESS=1` (off unless set; ported from
+/// sahib453/WinMac, GPL-3.0-or-later): a render target not made for unordered
+/// access is made without shader write. Metal fixes a texture's usage when it
+/// is made and an Apple GPU compresses a render target losslessly only without
+/// that usage; every target had it, in case a resource placed over the same
+/// memory wrote it in a shader later. With the switch such a later resource has
+/// the texture made again with shader write, its contents the title's to set,
+/// as for any resource whose usage the texture lacks ([`RT_REMADE`] counts them).
+fn rt_compress() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_METAL_RT_COMPRESS");
+        if on {
+            tracing::info!("VICTORY_METAL_RT_COMPRESS=1: render targets not made for unordered access get no shader write ahead of need");
+        }
+        on
+    })
+}
+
+/// Textures made again because a later resource at their memory needed
+/// shader write they were made without ([`rt_compress`]).
+static RT_REMADE: AtomicU64 = AtomicU64::new(0);
 
 /// `MTLTextureUsage` for a resource: shader read and pixel-format views,
 /// render target for render targets and depth, shader write for unordered
@@ -1551,9 +1588,11 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
     // upfront so aliased UAVs never force a remake, while leaving depth/stencil
     // and read-only sampled textures without ShaderWrite so Apple Silicon keeps
     // lossless compression (and never requests invalid depth ShaderWrite).
+    // With `VICTORY_METAL_RT_COMPRESS=1` a target the title did not make for
+    // unordered access gets no shader write ahead of need ([`rt_compress`]).
     let target = desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0 || more & 4 != 0;
     let upfront_write = if samples == 1
-        && (target || raw_format == mtl::RGB9E5_FLOAT)
+        && ((!rt_compress() && target) || desc.flags & UNORDERED != 0 || raw_format == mtl::RGB9E5_FLOAT)
         && format::shader_writable(format)
     {
         2

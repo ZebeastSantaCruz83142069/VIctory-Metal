@@ -940,6 +940,8 @@ mod shader_clean_tests {
         assert_eq!(GROUP_FENCE & (ALL | LOOSE_MINMAX | LOOSE_MED3 | READ_BLOCKS | LEGACY_FCMP), 0);
         assert_eq!(PLAIN_LEGACY_MUL & (ALL | LOOSE_MINMAX | LOOSE_MED3 | READ_BLOCKS | LEGACY_FCMP | GROUP_FENCE | GUARD_STORES), 0);
         assert_eq!(FAST_RCP & (ALL | LOOSE_MINMAX | LOOSE_MED3 | READ_BLOCKS | LEGACY_FCMP | GROUP_FENCE | GUARD_STORES | PLAIN_LEGACY_MUL), 0);
+        use victory_shader::emit::clean::GLOBAL_RUNS;
+        assert_eq!(GLOBAL_RUNS & (ALL | LOOSE_MINMAX | LOOSE_MED3 | READ_BLOCKS | LEGACY_FCMP | GROUP_FENCE | GUARD_STORES | PLAIN_LEGACY_MUL | FAST_RCP), 0);
     }
 }
 
@@ -2033,6 +2035,7 @@ pub(crate) fn program_options_override(container: &[u8]) -> Option<victory_shade
         plain_legacy_mul_skip: Vec<String>,
         fast_rcp_only: Vec<String>,
         fast_rcp_skip: Vec<String>,
+        global_runs: Vec<String>,
         any: bool,
     }
     fn parse_hashes(var: &str) -> Vec<String> {
@@ -2071,6 +2074,9 @@ pub(crate) fn program_options_override(container: &[u8]) -> Option<victory_shade
         let plain_legacy_mul_skip = parse_hashes("VICTORY_PLAIN_LEGACY_MUL_SKIP");
         let fast_rcp_only = parse_hashes("VICTORY_FAST_RCP_PROGRAMS");
         let fast_rcp_skip = parse_hashes("VICTORY_FAST_RCP_SKIP");
+        // Consecutive global loads off one pointer with one page lookup
+        // (`lower::Mac::global_runs`). Listed programs only.
+        let global_runs = parse_hashes("VICTORY_GLOBAL_RUNS_PROGRAMS");
         let any = !halves_across.is_empty()
             || !halves_exact.is_empty()
             || !halves_order.is_empty()
@@ -2082,7 +2088,8 @@ pub(crate) fn program_options_override(container: &[u8]) -> Option<victory_shade
             || !plain_legacy_mul_only.is_empty()
             || !plain_legacy_mul_skip.is_empty()
             || !fast_rcp_only.is_empty()
-            || !fast_rcp_skip.is_empty();
+            || !fast_rcp_skip.is_empty()
+            || !global_runs.is_empty();
         if any {
             tracing::info!(
                 across = halves_across.len(),
@@ -2097,6 +2104,7 @@ pub(crate) fn program_options_override(container: &[u8]) -> Option<victory_shade
                 plain_legacy_mul_skip = plain_legacy_mul_skip.len(),
                 fast_rcp_only = fast_rcp_only.len(),
                 fast_rcp_skip = fast_rcp_skip.len(),
+                global_runs = global_runs.len(),
                 "per-program shader option overrides active (warm cache preserved for other shaders)"
             );
         }
@@ -2113,6 +2121,7 @@ pub(crate) fn program_options_override(container: &[u8]) -> Option<victory_shade
             plain_legacy_mul_skip,
             fast_rcp_only,
             fast_rcp_skip,
+            global_runs,
             any,
         }
     });
@@ -2177,6 +2186,10 @@ pub(crate) fn program_options_override(container: &[u8]) -> Option<victory_shade
     }
     if has(&l.fast_rcp_skip) {
         opts.shader_clean &= !victory_shader::emit::clean::FAST_RCP;
+        changed = true;
+    }
+    if has(&l.global_runs) {
+        opts.shader_clean |= victory_shader::emit::clean::GLOBAL_RUNS;
         changed = true;
     }
     changed.then_some(opts)
