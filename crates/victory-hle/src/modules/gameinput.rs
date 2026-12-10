@@ -806,7 +806,7 @@ impl State {
         &mut self,
         devices: &[Device; DEVICES],
         one_pad: bool,
-        pads: [Option<PadState>; PADS],
+        mut pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         script_keys: &[u8],
         mouse: PadState,
@@ -814,8 +814,9 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
-        // A wireless receiver answers for a switched-off pad with an all-zero
-        // report; ignore a slot until its current connection reports input.
+        // A switched-off wireless pad may report zero, and idle sticks can
+        // drift. Only input that survives the dead zone activates a slot.
+        self.mac.dead_zones(&mut pads);
         let mut pads: [Option<PadState>; PADS] = std::array::from_fn(|slot| {
             let Some(pad) = pads[slot] else {
                 self.seen_input[slot] = false;
@@ -826,7 +827,6 @@ impl State {
             }
             self.seen_input[slot].then_some(pad)
         });
-        self.mac.dead_zones(&mut pads);
         if one_pad {
             return self.poll_one_pad(devices, pads, keys, script_keys, mouse, scripted, now, events);
         }
@@ -1880,15 +1880,19 @@ mod host {
         }
     }
 
+    fn host_pads_enabled() -> bool {
+        static HOST_PADS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *HOST_PADS.get_or_init(|| std::env::var("VICTORY_HOST_PADS").as_deref() != Ok("0"))
+    }
+
     impl Source for Host {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
             // macOS port: `VICTORY_HOST_PADS=0` leaves every XInput slot empty, so
             // only the keyboard's stand-in pad exists (bench runs: a controller
             // waking over Bluetooth took over from the scripted keys and paused
             // The title, queue89 29 Nov).
-            static HOST_PADS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if !*HOST_PADS.get_or_init(|| std::env::var("VICTORY_HOST_PADS").as_deref() != Ok("0")) {
-                return self.rearm.pad(slot, Some(None), now());
+            if !host_pads_enabled() {
+                return None;
             }
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 self.watch.pad(slot, None, now());
@@ -1964,7 +1968,10 @@ mod host {
             self.watch.rumble(slot, low, high, now());
             // macOS port: `VICTORY_PAD_RUMBLE=0` drops it; not while
             // `VICTORY_PAD_REARM` re-arms XInput.
-            if super::mac::rumble_dropped() || !self.rearm.rumble(slot, low, high, now()) {
+            if !host_pads_enabled()
+                || super::mac::rumble_dropped()
+                || !self.rearm.rumble(slot, low, high, now())
+            {
                 return;
             }
             let speeds = XINPUT_VIBRATION {
@@ -2836,6 +2843,58 @@ mod tests {
         let back = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         assert_eq!(pad(back).buttons, A);
         release(back);
+    }
+
+    #[test]
+    fn idle_stick_drift_does_not_replace_the_keyboard_stand_in() {
+        let (hub, host) = fake();
+        hub.state().mac = mac::dead_zone_for_tests(0.15);
+        let log = Log::default();
+        register(hub, GAMEPAD_KIND, 2, &log);
+
+        let idle = PadState {
+            left_x: 0.05,
+            left_y: -0.04,
+            right_x: -0.1,
+            ..Default::default()
+        };
+        {
+            let mut h = host.lock().unwrap();
+            h.pads[0] = Some(idle);
+            h.keys = vec![key(b'W')];
+        }
+        hub.poll();
+        assert_eq!(*log.lock().unwrap(), [(FALLBACK, STATUS_CONNECTED, 0)]);
+        assert_eq!(current(hub, GAMEPAD_KIND, 0), Err(DEVICE_DISCONNECTED));
+        let keyboard = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(keyboard).left_y, 1.0);
+        release(keyboard);
+
+        host.lock().unwrap().pads[0].as_mut().unwrap().left_y = 0.5;
+        hub.poll();
+        assert_eq!(
+            log.lock().unwrap()[1..],
+            [(0, STATUS_CONNECTED, 0), (FALLBACK, 0, STATUS_CONNECTED)]
+        );
+        let physical = current(hub, GAMEPAD_KIND, 0).unwrap();
+        assert!(pad(physical).left_y > 0.0);
+        release(physical);
+
+        host.lock().unwrap().pads[0] = Some(idle);
+        hub.poll();
+        assert_eq!(log.lock().unwrap().len(), 3);
+        let resting = current(hub, GAMEPAD_KIND, 0).unwrap();
+        assert_eq!(pad(resting), PadState::default());
+        release(resting);
+
+        host.lock().unwrap().pads[0] = None;
+        hub.poll();
+        host.lock().unwrap().pads[0] = Some(idle);
+        hub.poll();
+        assert_eq!(
+            log.lock().unwrap()[3..],
+            [(0, 0, STATUS_CONNECTED), (FALLBACK, STATUS_CONNECTED, 0)]
+        );
     }
 
     #[test]
