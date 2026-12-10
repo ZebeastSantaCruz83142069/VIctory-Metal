@@ -531,6 +531,8 @@ static int ab_render_args_only;
 static int ab_twins_only;  // VICTORY_METAL_AB=<s>:twins: only the twin switches (NOBOUNDS_AB=1, NOBOUNDS_GFX_AB=1, MESH_MERGE) turn
 static int ab_clamp_only;  // VICTORY_METAL_AB=<s>:clamp_ahead: only VICTORY_METAL_CLAMP_AHEAD turns (8 Dec evening)
 static int ab_light_only;  // VICTORY_METAL_AB=<s>:light: only the stand-in light's VICTORY_AMBIENT_WIDE, _SHINE and _AIR turn (8 Dec night; AIR 9 Dec)
+static int ab_reuse_only;  // VICTORY_METAL_AB=<s>:reuse: only VICTORY_AMBIENT_REUSE turns
+static int ab_dic_only;    // VICTORY_METAL_AB=<s>:dic: only VICTORY_METAL_DIRECT_INDIRECT_COMPUTE turns
 static u64 ab_t0, ab_presents, ab_gpu0, ab_phase;
 static _Atomic u64 ab_gpu_ns;  // GPU time of the completed title command buffers (gpu_word is read and reset elsewhere)
 // VICTORY_METAL_NOBOUNDS_AB (defined below): ab_present reports its twin counts each phase.
@@ -549,15 +551,17 @@ static int ab_period(void)
         ab_twins_only = target && !strcmp(target, ":twins");
         ab_clamp_only = target && !strcmp(target, ":clamp_ahead");
         ab_light_only = target && !strcmp(target, ":light");
+        ab_reuse_only = target && !strcmp(target, ":reuse");
+        ab_dic_only = target && !strcmp(target, ":dic");
         v = e ? atoi(e) : 0;
         if (v < 0) v = 0;
     }
     return v;
 }
 // Whether an A/B switch keeps the value it was set to now (1) or is off for this phase (0).
-static int ab_keep(void) { return !ab_period() || ab_render_args_only || ab_twins_only || ab_clamp_only || ab_light_only || ab_state; }
+static int ab_keep(void) { return !ab_period() || ab_render_args_only || ab_twins_only || ab_clamp_only || ab_light_only || ab_reuse_only || ab_dic_only || ab_state; }
 // The same for the twin switches, which also turn under VICTORY_METAL_AB=<s>:twins (the others keep their values there).
-static int ab_twin_keep(void) { return !ab_period() || ab_render_args_only || ab_clamp_only || ab_light_only || ab_state; }
+static int ab_twin_keep(void) { return !ab_period() || ab_render_args_only || ab_clamp_only || ab_light_only || ab_reuse_only || ab_dic_only || ab_state; }
 static void ab_present(void)
 {
     if (!ab_period()) return;
@@ -1307,6 +1311,17 @@ static NTSTATUS init(void *p)
             SAY(a->err, "the library has ABI %d and the caller %llu: rebuild both", ABI, a->abi);
             a->abi = ABI;
             return 0;
+        }
+        // VICTORY_METAL_NO_APP_NAP=1 (off by default; after WinMac's switch of the same name): a process activity, so
+        // macOS does not nap the game's process (when its window is behind others, say). This process only, no system
+        // setting; the activity lives as long as the process.
+        static id nap_activity;
+        const char *nap_e = getenv("VICTORY_METAL_NO_APP_NAP");
+        if (!nap_activity && nap_e && atoi(nap_e)) {
+            nap_activity = [[NSProcessInfo processInfo]
+                beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical
+                                  reason:@"VIctory-Metal frame loop"];
+            fprintf(stderr, "victory_metal: VICTORY_METAL_NO_APP_NAP: App Nap off for this process\n");
         }
         if (!device) {
             const char *labels = getenv("VICTORY_METAL_LABELS");
@@ -3968,6 +3983,9 @@ static const char *CLAMP_SOURCE =
     "        if ((g.y != 0 && g.x > (1u << 20) / g.y) || (g.z != 0 && g.x * g.y > (1u << 20) / g.z)) g = uint3(0);\n"
     "    } else {\n"
     "        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));\n"
+    "#ifdef MESH_N00\n"
+    "        if (g.x != 0u) { g.y = 1u; g.z = 1u; }\n"
+    "#endif\n"
     "    }\n"
     "    d[0] = g.x; d[1] = g.y; d[2] = g.z; d[3] = 0; d[4] = 0;\n"
     "    return g.x * g.y * g.z * (kind == 2 ? 64u : 128u);\n"
@@ -4608,10 +4626,33 @@ static const char *AMBIENT_SOURCE =
     "}\n"
     "kernel void ambient_raise(device const float4 *cells [[buffer(0)]], device const float4 *points [[buffer(1)]],\n"
     "                          constant AmbientSet &s [[buffer(2)]], texture2d<uint, access::read_write> light [[texture(0)]],\n"
-    "                          texture2d<float, access::read> depth [[texture(1)]], uint2 at [[thread_position_in_grid]]) {\n"
+    "                          texture2d<float, access::read> depth [[texture(1)]],\n"
+    // VICTORY_AMBIENT_REUSE (SKY_KEEP: 1 and 2; TERMS_PASS, TERMS_USE: 2). SKY_KEEP: what the sky search found at each
+    // pixel is kept for ambient_hold, which searched the same depth the same way over again. TERMS_PASS: this kernel over
+    // every second pixel of every second row, writing only the two shades and the sky search (what costs: up to 60 depth
+    // reads a pixel). TERMS_USE: each pixel takes them from the half-size samples lying in its own surface plane; where
+    // none does (thin things, edges) it works them out itself, as before.
+    "#ifdef SKY_KEEP\n"
+    "                          device float *sky_kept [[buffer(4)]],\n"
+    "#endif\n"
+    "#if defined(TERMS_PASS) || defined(TERMS_USE)\n"
+    "                          device uint4 *terms [[buffer(3)]],\n"
+    "#endif\n"
+    "                          uint2 at [[thread_position_in_grid]]) {\n"
+    "#ifdef TERMS_PASS\n"
+    "    uint2 hs = (uint2(s.width, s.height) + 1u) / 2u;\n"
+    "    if (at.x >= hs.x || at.y >= hs.y || s.flat != 0u) return;\n"
+    "    float2 size = float2(s.width, s.height);\n"
+    "    int2 p = int2(at) * 2;\n"
+    "    float terms_sky = -1.0f;\n"
+    "#else\n"
     "    if (at.x >= s.width || at.y >= s.height) return;\n"
     "    float2 size = float2(s.width, s.height);\n"
     "    int2 p = int2(at);\n"
+    "#endif\n"
+    "#ifdef SKY_KEEP\n"
+    "    float kept_v = -1.0f;\n"
+    "#endif\n"
     "    float4 around = cells[CELLS];\n"
     "    float3 found = around.xyz * s.level;\n"
     "    float open = 1.0f;\n"
@@ -4635,12 +4676,46 @@ static const char *AMBIENT_SOURCE =
     "        { float up = saturate(n.y), down = saturate(-n.y);\n"
     "          shape = FLOOR_UP * up + FLOOR_DOWN * down + FLOOR_SIDE * (1.0f - up - down); }\n"
     "#endif\n"
+    "        bool own = true;\n"
+    "#ifdef TERMS_USE\n"
+    "        float3 reused = float3(0.0f);\n"
+    "        {\n"
+    "            // The half-size samples around, weighted 1,2,1 (an even pixel) or 2,2,0 (an odd one) an axis, so that the\n"
+    "            // four rotations the half-size pass took count alike; only those in this surface plane and facing its way.\n"
+    "            int2 hs = (int2(size) + 1) / 2;\n"
+    "            int2 mid = (p + 1) / 2;\n"
+    "            int2 odd = p & 1;\n"
+    "            float total = 0.0f;\n"
+    "            for (int y = -1; y <= 1; y++)\n"
+    "                for (int x = -1; x <= 1; x++) {\n"
+    "                    float bx = odd.x != 0 ? (x < 1 ? 2.0f : 0.0f) : (x == 0 ? 2.0f : 1.0f);\n"
+    "                    float by = odd.y != 0 ? (y < 1 ? 2.0f : 0.0f) : (y == 0 ? 2.0f : 1.0f);\n"
+    "                    if (bx * by == 0.0f) continue;\n"
+    "                    int2 q = clamp(mid + int2(x, y), int2(0), hs - 1);\n"
+    "                    uint4 t = terms[q.y * hs.x + q.x];\n"
+    "                    float z = as_type<float>(t.w);\n"
+    "                    float2 ndc = (float2(q * 2) + 0.5f) / size * 2.0f - 1.0f;\n"
+    "                    float3 there = float3(ndc.x * s.tan_y * size.x / size.y * z, -ndc.y * s.tan_y * z, z);\n"
+    "                    if (abs(dot(there - c, n)) > 0.01f * c.z || abs(z - c.z) > 0.25f * c.z) continue;\n"
+    "                    if (dot(n, unpack_snorm4x8_to_float(t.z).xyz) < 0.9f) continue;\n"
+    "                    half2 shades = as_type<half2>(t.x);\n"
+    "                    reused += bx * by * float3(float(shades.x), float(shades.y), as_type<float>(t.y));\n"
+    "                    total += bx * by;\n"
+    "                }\n"
+    "            own = total < 4.0f;\n"
+    "            reused /= max(total, 1.0f);\n"
+    "        }\n"
+    "#endif\n"
     "        float px = min(s.radius * size.y / (2.0f * s.tan_y * c.z), 128.0f);\n"
     "        float noise = fract(52.9829189f * fract(dot(float2(p), float2(0.06711056f, 0.00583715f))));\n"
+    "#ifdef TERMS_PASS\n"
+    "        // Four rotations in a 2x2 pattern, which the full-size pass averages in equal parts: no pattern is left.\n"
+    "        noise = (float((at.x & 1u) * 2u + (at.y & 1u)) + 0.5f) * 0.25f;\n"
+    "#endif\n"
     "#ifdef STILL\n"
     "        noise = 0.5f;\n"
     "#endif\n"
-    "        if (s.strength > 0.0f && px >= 1.5f && c.z < 400.0f) {\n"
+    "        if (own && s.strength > 0.0f && px >= 1.5f && c.z < 400.0f) {\n"
     "            float shut = 0.0f;\n"
     "            const int N = 12;\n"
     "            for (int i = 0; i < N; i++) {\n"
@@ -4653,6 +4728,9 @@ static const char *AMBIENT_SOURCE =
     "            }\n"
     "            open = saturate(1.0f - s.strength * 2.0f * shut / float(N));\n"
     "        }\n"
+    "#ifdef TERMS_USE\n"
+    "        if (!own) open = reused.x;\n"
+    "#endif\n"
     // VICTORY_AMBIENT_WIDE (WIDE, off by default, 8 Dec night): the creases' shade above reaches 0.6 m, so nothing
     // larger than a crease shut any light out: the ground under a car or a table, a room's corners and the foot of a
     // wall got what open ground gets, and the picture looked flat. A second shade out to WIDE_R metres (16 samples,
@@ -4662,7 +4740,7 @@ static const char *AMBIENT_SOURCE =
     "#ifdef WIDE\n"
     "        {\n"
     "            float wpx = min(WIDE_R * size.y / (2.0f * s.tan_y * c.z), 256.0f);\n"
-    "            if (wpx >= 2.0f && c.z < 400.0f) {\n"
+    "            if (own && wpx >= 2.0f && c.z < 400.0f) {\n"
     "                float occ = 0.0f;\n"
     "                const int WN = 16;\n"
     "                float spin = fract(noise * 1.6180340f + 0.3183099f) * 6.2831853f;\n"
@@ -4677,6 +4755,9 @@ static const char *AMBIENT_SOURCE =
     "                }\n"
     "                wide = pow(saturate(1.0f - 2.0f * occ / float(WN)), WIDE_GAIN);\n"
     "            }\n"
+    "#ifdef TERMS_USE\n"
+    "            if (!own) wide = reused.y;\n"
+    "#endif\n"
     "        }\n"
     "#endif\n"
     "        float2 g = (float2(p) + 0.5f) / size * float2(PX, PY) - 0.5f + (noise - 0.5f) * 0.5f;\n"
@@ -4715,10 +4796,17 @@ static const char *AMBIENT_SOURCE =
     "            float4 dome = cells[FLOOR_AT + 1u];\n"
     "            float outdoors = saturate((cells[FLOOR_AT + 2u].x - SKY_LO) / max(SKY_HI - SKY_LO, 1e-4f));\n"
     "            float facing = saturate(0.5f + 0.5f * n.y);\n"
+    "#ifdef SKY_KEEP\n"
+    "            if (dome.w > 1e-4f && outdoors > 0.0f) kept_v = 0.0f;\n"
+    "#endif\n"
+    "#ifdef TERMS_PASS\n"
+    "            if (dome.w > 1e-4f && outdoors > 0.0f) {\n"
+    "#else\n"
     "            if (dome.w > 1e-4f && outdoors > 0.0f && facing > 0.0f) {\n"
+    "#endif\n"
     "                float reach = size.y * SKY_REACH;\n"
     "                float seen_sky = 0.0f;\n"
-    "                for (int k = 0; k < SKY_DIRS; k++) {\n"
+    "                for (int k = 0; own && k < SKY_DIRS; k++) {\n"
     "                    float a = ((float(k) + noise) / float(SKY_DIRS) - 0.5f) * 2.4f;\n"
     "                    float2 dir = float2(sin(a), -cos(a));\n"
     "                    float h = 0.0f;\n"
@@ -4734,6 +4822,15 @@ static const char *AMBIENT_SOURCE =
     "                    seen_sky += 1.0f - saturate(h);\n"
     "                }\n"
     "                seen_sky *= 4.0f / float(SKY_DIRS);\n"
+    "#ifdef TERMS_USE\n"
+    "                if (!own) seen_sky = reused.z;\n"
+    "#endif\n"
+    "#ifdef TERMS_PASS\n"
+    "                terms_sky = seen_sky;\n"
+    "#endif\n"
+    "#ifdef SKY_KEEP\n"
+    "                if (c.z < 900.0f) kept_v = facing * 0.25f * seen_sky;\n"
+    "#endif\n"
     // WIDE_COVER (VICTORY_AMBIENT_WIDE's third value, outdoors only): what the estimate gives a surface is cut by the
     // sky it does not see, by its facing (all of it facing up, half on a wall: a porch's floor and back wall, the
     // ground under a roof or a car): it gathers the light of the whole picture, the sunlit street included, which such
@@ -4756,6 +4853,16 @@ static const char *AMBIENT_SOURCE =
     "            }\n"
     "        }\n"
     "#endif\n"
+    "#ifdef TERMS_PASS\n"
+    "#ifdef WIDE\n"
+    "        half2 shades = half2(open, wide);\n"
+    "#else\n"
+    "        half2 shades = half2(open, 1.0f);\n"
+    "#endif\n"
+    "        terms[at.y * hs.x + at.x] = uint4(as_type<uint>(shades), as_type<uint>(terms_sky),\n"
+    "                                          pack_float_to_snorm4x8(float4(n, 0.0f)), as_type<uint>(c.z));\n"
+    "        return;\n"
+    "#endif\n"
     "    }\n"
     // With FLOOR_SHAPE the floor (light from what is off screen) is also shut out of creases more than the light
     // the estimate gathers (FLOOR_AO, a power of `open`) and shaped by the facing above; unset, as before.
@@ -4777,6 +4884,9 @@ static const char *AMBIENT_SOURCE =
     "        was *= min(1.0f, top / max(luma(was), 1e-6f));\n"
     "        written = max(was, found);\n"
     "    }\n"
+    "#ifdef SKY_KEEP\n"
+    "    sky_kept[at.y * s.width + at.x] = kept_v;\n"
+    "#endif\n"
     "    light.write(uint4(pack9995(written), 0u, 0u, 0u), at);\n"
     "}\n"
     "kernel void ambient_air(device const float4 *cells [[buffer(0)]], device const float4 *points [[buffer(1)]],\n"
@@ -4807,6 +4917,9 @@ static const char *AMBIENT_SOURCE =
     "                         constant AmbientSet &s [[buffer(2)]], texture2d<uint, access::read_write> light [[texture(0)]],\n"
     "#ifdef SHINE\n"
     "                         texture2d<float, access::read> depth [[texture(1)]],\n"
+    "#ifdef SKY_KEEP\n"
+    "                         device const float *sky_kept [[buffer(4)]],\n"
+    "#endif\n"
     "#endif\n"
     "                         uint2 at [[thread_position_in_grid]]) {\n"
     "    if (at.x >= s.width || at.y >= s.height) return;\n"
@@ -4831,6 +4944,16 @@ static const char *AMBIENT_SOURCE =
     "        float2 dsize = float2(depth.get_width(), depth.get_height());\n"
     "        if (dome.w > 1e-4f && outdoors > 0.0f && dsize.x > 2.0f) {\n"
     "            int2 p = int2((float2(at) + 0.5f) / float2(s.width, s.height) * dsize);\n"
+    "#ifdef SKY_KEEP\n"
+    "            float kept = sky_kept[uint(p.y) * uint(dsize.x) + uint(p.x)];\n"
+    "            if (kept >= 0.0f) {\n"
+    "                shine = saturate(SHINE_GAIN * outdoors * kept);\n"
+    "                float top = max(luma(dome.xyz) * SHINE_TOP, cap);\n"
+    "                float has_l = luma(there);\n"
+    "                if (has_l > top) bright = there * (top / has_l);\n"
+    "            } else\n"
+    "#endif\n"
+    "            {\n"
     "            float3 c = seen(depth, p, dsize, s.near_z, s.tan_y);\n"
     "            if (c.z < 900.0f) {\n"
     "                float3 l = seen(depth, p + int2(-1, 0), dsize, s.near_z, s.tan_y);\n"
@@ -4868,6 +4991,7 @@ static const char *AMBIENT_SOURCE =
     "                float top = max(luma(dome.xyz) * SHINE_TOP, cap);\n"
     "                float has_l = luma(there);\n"
     "                if (has_l > top) bright = there * (top / has_l);\n"
+    "            }\n"
     "            }\n"
     "        }\n"
     "    }\n"
@@ -4952,6 +5076,15 @@ static const char *AMBIENT_SOURCE =
 
 // VICTORY_AMBIENT_SHINE: the depth the stand-in's raise read last, which the reflections' hold searches for the sky (the
 // hold's own program binds no depth); until there is one, a 1x1 texture of 0 (the far plane: no shine anywhere).
+// VICTORY_AMBIENT_REUSE: the raise and hold that share their work, the half-size pass (2), the buffers between them, and
+// the size of the depth image the kept sky search belongs to (0: none). All used under the submit lock.
+static id<MTLComputePipelineState> amb_re_raise, amb_re_hold, amb_re_terms;
+static id<MTLBuffer> amb_sky_kept, amb_terms;
+static u64 amb_kept_size;
+#define AMB_RE_W 2560u
+#define AMB_RE_H 1440u
+// Under VICTORY_METAL_AB=<s>:reuse the "off" phases run without it.
+static int ambient_reuse_now(void) { return !(ab_period() && ab_reuse_only && !ab_state); }
 static int ambient_shine;
 static id<MTLTexture> ambient_depth;
 static os_unfair_lock ambient_depth_lock = OS_UNFAIR_LOCK_INIT;
@@ -5248,6 +5381,38 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
             }
         }
         if (!light_ab) for (int i = 0; i < 7; i++) made_off[i] = made[i];
+        // VICTORY_AMBIENT_REUSE=1|2 (off by default): 1: ambient_hold takes the sky search of ambient_raise instead of
+        // searching again (the same values); 2: also the raise's shades and sky search at half size (see SKY_KEEP above).
+        // Not with VICTORY_METAL_AB=<s>:light, whose off libraries have no such twins.
+        const char *reuse_e = getenv("VICTORY_AMBIENT_REUSE");
+        int reuse = reuse_e ? atoi(reuse_e) : 0;
+        if (reuse > 0 && !light_ab) {
+            NSMutableDictionary<NSString *, NSObject *> *m = ambient_macros ? [ambient_macros mutableCopy] : [NSMutableDictionary new];
+            [m addEntriesFromDictionary:extra];
+            NSMutableDictionary<NSString *, NSObject *> *tm = [m mutableCopy];
+            m[@"SKY_KEEP"] = @"1";
+            if (reuse >= 2) { m[@"TERMS_USE"] = @"1"; tm[@"TERMS_PASS"] = @"1"; }
+            id<MTLComputePipelineState> (^build)(NSDictionary<NSString *, NSObject *> *, NSString *) = ^(NSDictionary<NSString *, NSObject *> *macros, NSString *name) {
+                MTLCompileOptions *o = [MTLCompileOptions new];
+                o.preprocessorMacros = macros;
+                NSError *err = nil;
+                id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:AMBIENT_SOURCE] options:o error:&err];
+                id<MTLFunction> f = [l newFunctionWithName:name];
+                id<MTLComputePipelineState> ps = f ? [device newComputePipelineStateWithFunction:f error:&err] : nil;
+                if (!ps) fprintf(stderr, "victory_metal: VICTORY_AMBIENT_REUSE: %s failed: %s\n", name.UTF8String, err.localizedDescription.UTF8String ?: "?");
+                return ps;
+            };
+            id<MTLComputePipelineState> re_raise = build(m, @"ambient_raise"), re_hold = build(m, @"ambient_hold");
+            id<MTLComputePipelineState> re_terms = reuse >= 2 ? build(tm, @"ambient_raise") : nil;
+            const MTLResourceOptions ro = MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked;
+            amb_sky_kept = [device newBufferWithLength:AMB_RE_W * AMB_RE_H * 4u options:ro];
+            if (reuse >= 2) amb_terms = [device newBufferWithLength:AMB_RE_W / 2u * (AMB_RE_H / 2u) * 16u options:ro];
+            if (re_raise && re_hold && amb_sky_kept && (reuse < 2 || (re_terms && amb_terms))) {
+                amb_re_raise = re_raise; amb_re_hold = re_hold; amb_re_terms = re_terms;
+                fprintf(stderr, "victory_metal: VICTORY_AMBIENT_REUSE=%d: the reflections' hold takes the raise's sky search%s\n",
+                        reuse >= 2 ? 2 : 1, reuse >= 2 ? "; the shades and the search are worked out at half size" : "");
+            }
+        }
     });
     if (pass >= 7) return nil;
     return ab_period() && ab_light_only && !ab_state ? made_off[pass] : made[pass];
@@ -5274,9 +5439,20 @@ static id<MTLComputePipelineState> clamp_batch_pipeline(bool single)
     dispatch_once(&once, ^{
         NSError *e = nil;
         MTLCompileOptions *opts = nil;
-        if (ind_stats_buffer()) {
+        NSMutableDictionary<NSString *, NSObject *> *defines = [NSMutableDictionary new];
+        if (ind_stats_buffer()) defines[@"CLAMP_STATS"] = @"1";
+        // VICTORY_METAL_MESH_N00=1 (off by default; after WinMac's WINMAC_METAL_MESH_N00, GPL-3.0-or-later,
+        // github.com/sahib453/WinMac): a mesh record whose first count is not zero runs as (n, 1, 1). WinMac found the
+        // title writes such records as (n, 0, 0), which the clamp of the other two counts to at most 1 left at no
+        // groups at all: those meshes were not drawn. (0, y, z) stays empty.
+        const char *n00 = getenv("VICTORY_METAL_MESH_N00");
+        if (n00 && atoi(n00)) {
+            defines[@"MESH_N00"] = @"1";
+            fprintf(stderr, "victory_metal: VICTORY_METAL_MESH_N00: mesh records (n, 0, 0) run as (n, 1, 1)\n");
+        }
+        if (defines.count) {
             opts = [MTLCompileOptions new];
-            opts.preprocessorMacros = @{ @"CLAMP_STATS": @"1" };
+            opts.preprocessorMacros = defines;
         }
         id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:CLAMP_SOURCE] options:opts error:&e];
         id<MTLFunction> f = [l newFunctionWithName:@"clamp_batch"];
@@ -6483,6 +6659,14 @@ static NTSTATUS submit(void *p)
         u64 cur_raster[7] = {0}, cur_blend[2] = {0}, cur_sref[2] = {0};
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
         int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0;
+        int dic_run = 0;  // VICTORY_METAL_DIRECT_INDIRECT_COMPUTE: the barrier of this run of dispatches is in
+        static int dic_env = -1;
+        if (dic_env < 0) {
+            const char *e = getenv("VICTORY_METAL_DIRECT_INDIRECT_COMPUTE");
+            dic_env = e && atoi(e) > 0;
+            if (dic_env) fprintf(stderr, "victory_metal: VICTORY_METAL_DIRECT_INDIRECT_COMPUTE: single uncounted indirect dispatches run from the title's arguments\n");
+        }
+        const int dic_on = dic_env && !(ab_period() && ab_dic_only && !ab_state);  // one value for a whole submission
         int compute_conc = 0, want_conc = 0;
         // Serial compute encoders match D3DMetal (`[commands computeCommandEncoder]`)
         // and prevent races when a title dispatches back-to-back compute passes
@@ -6749,7 +6933,19 @@ static NTSTATUS submit(void *p)
                 if (o[0] == 2) {
                     if (gt_sb && compute && gt_cur && gt_cur->kind == 0 && gt_cur->pipe && gt_cur->pipe != o[8] && gt_enabled() == 4) { END_COMPUTE }
                     COMPUTE
-                    if (clamped_at && clamped_at[k]) {
+                    // VICTORY_METAL_DIRECT_INDIRECT_COMPUTE=1 (off by default; after WinMac's switch of the same name,
+                    // GPL-3.0-or-later, github.com/sahib453/WinMac): an indirect dispatch of one record and no count
+                    // buffer runs from the title's own arguments, with no clamp dispatch ahead of it. A buffer barrier
+                    // orders the fetch after this encoder's writes. The clamp it leaves out caps a record's groups, so a
+                    // record of garbage is the GPU's to run.
+                    const int ind_direct = dic_on && records == 1 && !o[5] && o[1];
+                    if (ind_direct) {
+                        off = o[2];
+                        // Once per run of these (dic_run), as the clamp path orders a whole run once: a title barrier
+                        // stands between a dispatch that writes arguments and the one that reads them.
+                        if (compute_dirty && !dic_run) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        dic_run = 1;
+                    } else if (clamped_at && clamped_at[k]) {
                         off = clamped_at[k];
                     } else if (scratch && clamped_at) {
                         // Batch all consecutive kind-2 K_INDIRECTs up to the next barrier/non-compute command.
@@ -6758,7 +6954,8 @@ static NTSTATUS submit(void *p)
                             u64 sh = w[si], sl = (sh >> 16) & 0xffff, skind = sh & 0xffff;
                             if (sl == 0) break;
                             if (skind == K_INDIRECT && sl == 17 && w[si + 1] == 2) {
-                                if (!clamped_at[sk] && w[si + 5] && w[si + 2]) n_jobs++;
+                                // (one the direct path takes needs no clamped copy)
+                                if (!clamped_at[sk] && w[si + 5] && w[si + 2] && !(dic_on && w[si + 5] == 1 && !w[si + 6])) n_jobs++;
                                 sk++;
                             } else if (skind != K_DISPATCH) {
                                 break;
@@ -6775,7 +6972,7 @@ static NTSTATUS submit(void *p)
                                 if (sl == 0) break;
                                 if (skind == K_INDIRECT && sl == 17 && w[si + 1] == 2) {
                                     const u64 *co = w + si + 1;
-                                    if (!clamped_at[sk] && co[4] && co[1]) {
+                                    if (!clamped_at[sk] && co[4] && co[1] && !(dic_on && co[4] == 1 && !co[5])) {
                                         u64 out_off = scratch_used;
                                         scratch_used += (co[4] * 20 + 15) & ~15ull;
                                         __unsafe_unretained id<MTLBuffer> inb = OBJ(co[1]);
@@ -6836,8 +7033,10 @@ static NTSTATUS submit(void *p)
                         [compute setBytes:(const void *)(uintptr_t)o[11] length:o[12] atIndex:2];
                         cur_ctlab = 0;
                     }
+                    __unsafe_unretained id<MTLBuffer> args_buf = scratch;
+                    if (ind_direct) args_buf = OBJ(o[1]);
                     for (u64 r = 0; r < records; r++)
-                        [compute dispatchThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:off + 20 * r
+                        [compute dispatchThreadgroupsWithIndirectBuffer:args_buf indirectBufferOffset:off + 20 * r
                                                  threadsPerThreadgroup:MTLSizeMake(o[13], o[14], o[15])];
                     compute_dirty = 1;
                     break;
@@ -6969,6 +7168,7 @@ static NTSTATUS submit(void *p)
                     && ((cur_cpipe && cur_cpipe != o[0])
                         || (gt_enabled() == 4 && gt_cur && gt_cur->kind == 0 && gt_cur->pipe && gt_cur->pipe != o[0]))) END_COMPUTE
                 want_conc = serial_compute && conc_n && conc_pipe(o[0]);
+                dic_run = 0;
                 // VICTORY_METAL_CONCURRENT_RUN=<n>: a run of n or more dispatches (with barriers between, which are kept) that
                 // would start a compute encoder goes to a concurrent one; shorter runs stay serial.
                 static int run_min = -1;
@@ -7015,6 +7215,7 @@ static NTSTATUS submit(void *p)
                 break;
             case K_BARRIER:
                 pair_bar = 1; enc_bar = 1; rf_bar = 1;
+                dic_run = 0;
                 if (compute && rf_c_relaxed) { rf_rc_ended++; END_COMPUTE }  // VICTORY_METAL_RELAX_FENCE=4
                 // Inside a compute encoder or a render pass, a memory barrier;
                 // skip redundant barriers with no intervening work (new encoders
@@ -7969,12 +8170,27 @@ static NTSTATUS submit(void *p)
                 if (o[0] == 4 && !o[2]) atomic_fetch_add(&amb_seen[7], 1);
                 __unsafe_unretained id<MTLComputePipelineState> ap = ambient_pipeline(o[0]);
                 if (!ap || !ambient_cells || !ambient_points || !o[4] || !o[5] || !o[6]) break;
+                // VICTORY_AMBIENT_REUSE: which of the sharing twins this pass takes, if any.
+                __unsafe_unretained id<MTLComputePipelineState> rp = nil;
+                if (o[0] == 4) {
+                    amb_kept_size = 0;
+                    if (amb_re_raise && o[2] && o[8] >= 36 && ambient_reuse_now()) {
+                        const uint32_t *ws = (const uint32_t *)(uintptr_t)o[7];  // AmbientSet: width, height at words 7, 8
+                        if (ws[7] && ws[8] && ws[7] <= AMB_RE_W && ws[8] <= AMB_RE_H) {
+                            rp = amb_re_raise;
+                            amb_kept_size = (u64)ws[7] << 32 | ws[8];
+                        }
+                    }
+                } else if (o[0] == 6 && amb_re_hold && ambient_shine && ambient_reuse_now()) {
+                    id<MTLTexture> seen_depth = ambient_shine_depth();
+                    if (amb_kept_size == ((u64)seen_depth.width << 32 | seen_depth.height)) rp = amb_re_hold;
+                }
                 static const MTLSize tgs[7] = {
                     {8, 4, 1}, {1, 1, 1}, {8, 4, 1}, {8, 2, 1}, {8, 8, 1}, {8, 8, 2}, {8, 8, 1}
                 };
                 COMPUTE
                 if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-                [compute setComputePipelineState:ap];
+                [compute setComputePipelineState:rp ?: ap];
                 RESET_COMPUTE_CACHE();
                 [compute setBuffer:ambient_cells offset:0 atIndex:0];
                 [compute setBuffer:ambient_points offset:0 atIndex:1];
@@ -7984,6 +8200,18 @@ static NTSTATUS submit(void *p)
                 else if (o[0] == 6 && ambient_shine) [compute setTexture:ambient_shine_depth() atIndex:1];
                 if (o[0] == 4 && o[2] && ambient_shine) ambient_keep_depth(OBJ(o[2]));
                 if (o[3]) [compute setTexture:OBJ(o[3]) atIndex:2];
+                if (rp) {
+                    [compute setBuffer:amb_sky_kept offset:0 atIndex:4];
+                    if (o[0] == 4 && amb_re_terms) {
+                        // The half-size shades and sky search first, then the raise that takes them.
+                        [compute setBuffer:amb_terms offset:0 atIndex:3];
+                        [compute setComputePipelineState:amb_re_terms];
+                        [compute dispatchThreadgroups:MTLSizeMake((o[4] + 1) / 2, (o[5] + 1) / 2, 1)
+                                threadsPerThreadgroup:tgs[4]];
+                        [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        [compute setComputePipelineState:rp];
+                    }
+                }
                 [compute dispatchThreadgroups:MTLSizeMake(o[4], o[5], o[6])
                         threadsPerThreadgroup:tgs[o[0]]];
                 [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];

@@ -586,3 +586,21 @@ Twins make every pipeline twice, so the first minute after the world is slower w
   `VICTORY_NATIVE_F16=1` uses.
 - The first start after a build or a flag change converts every pipeline: about 2 fps for several minutes. Start it
   once and close it before measuring.
+
+## Frame-rate sweep, 10 December 2026 (M1 Max, 24 GPU cores, 720p, still camera, about 10.7 fps)
+
+Judge only in-run A/B (`VICTORY_AB` or `VICTORY_METAL_AB`): identical settings differed by up to 15 % between runs,
+largely because the game spawns different traffic.
+
+- `VICTORY_METAL_DIRECT_INDIRECT_COMPUTE=1` (after WinMac): +2.0 %, no GPU errors; walking and 10-minute runs show the
+  same one-frame dark rate as without it. In the player set. `VICTORY_METAL_AB=<s>:dic` flips it in-run.
+- `VICTORY_METAL_PASS_SKIP=shadows/2`: +6.0 % with a still camera, but while walking the whole side of the car goes
+  black for single frames. Rejected.
+- Output size 1440p or 1080p instead of 4K: no gain.
+- `VICTORY_RAY_SKIP` `irradiance` +1.4 %, `finalgather` +0.9 % (the car loses bounce light). `raybins,probes,primary`
+  without those two: 1.5 fps (stale counts). All together +9 %, but a black screen when set from boot. None adopted.
+- `VICTORY_AMBIENT_REUSE=2`: no gain.
+- In play the GPU is at 1296 MHz and active the whole time at about 12 W and 46 GB/s: not clock, power or bandwidth
+  limited. Per frame about 44 ms compute, 28 ms render and 15 ms mesh stage (which the encoder-gap statistics show as
+  a gap before each mesh pass).
+- One-frame headlight dropouts at dusk happen with or without the switches above. Open.

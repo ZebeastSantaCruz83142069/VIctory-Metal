@@ -180,14 +180,16 @@ fn the_converter_accepts_fast_rcp_fdiv() {
         half: false,
     }];
     let undef = s.m.undef(s.t.i32);
-    let vid = s.op(b, "loadInput.i32", Attr::ReadNone, s.t.i32, 4, &[s.m.i32(0), s.m.i32(0), s.m.i8(0), undef]);
+    let args = [s.m.i32(0), s.m.i32(0), s.m.i8(0), undef];
+    let vid = s.op(b, "loadInput.i32", Attr::ReadNone, s.t.i32, 4, &args);
     let vf = s.m.cast(b, super::bitcode::Cast::UiToFp, vid, s.t.f32);
     let one = s.m.f32(1.0f32.to_bits());
     let denom = s.m.bin(b, Bin::Add, vf, one);
     let rcp = s.m.bin_fast(b, Bin::SDiv, one, denom, 0x1F);
     for col in 0..4u8 {
         let v = if col == 0 { rcp } else { one };
-        s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[s.m.i32(0), s.m.i32(0), s.m.i8(col), v]);
+        let args = [s.m.i32(0), s.m.i32(0), s.m.i8(col), v];
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
     }
     s.m.terminate(b, Term::Ret);
     let dxil = s.finish();

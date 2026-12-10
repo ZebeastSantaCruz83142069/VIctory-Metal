@@ -169,6 +169,8 @@ pub(crate) struct Mac {
     /// it (`notes/uav-size.md`; first seen in its shadow min/max program,
     /// `07f451a14b13fecb`).
     pub uav_level0: bool,
+    /// `emit::Options::min_gather_samples`.
+    pub min_gather: bool,
     /// Typed accesses add the view's gap to their element index
     /// (`emit::Options::typed_gap`).
     pub typed_gap: bool,
@@ -631,5 +633,22 @@ impl Lower<'_> {
         });
         self.write(inst, Reg::S(code + k as u8), seconds, None);
         Ok(())
+    }
+}
+
+impl Lower<'_> {
+    /// The minimum of the 2x2 texels a bilinear sample at `point` weighs, in channel `channel`
+    /// (`Mac::min_gather`): one gather and three minimums. `args` holds the gather's view and sampler.
+    /// After WinMac (GPL-3.0-or-later, github.com/sahib453/WinMac).
+    pub(super) fn min_gather(&mut self, c: usize, mut args: Vec<V>, point: &[V], channel: u32) -> V {
+        args.extend(point);
+        args.push(self.s.m.i32(channel));
+        let g = self.s.op(c, "textureGather.f32", Attr::ReadOnly, self.s.t.res_ret, 73, &args);
+        let mut m = self.s.m.extract(c, g, 0);
+        for k in 1..4 {
+            let x = self.s.m.extract(c, g, k);
+            m = self.binary(36, m, x);
+        }
+        m
     }
 }

@@ -556,7 +556,7 @@ fn pump(s: &mut State) {
         for (seg, barrier) in items {
             let w = seg.stream.words().len();
             let (max_segs, max_words) = if first { (FIRST_MAX_SEGS, FIRST_MAX_WORDS) } else { (NEXT_MAX_SEGS, NEXT_MAX_WORDS) };
-            if w > 0 && non_empty > 0 && (non_empty >= max_segs || words + w > max_words) {
+            if w > 0 && non_empty > 0 && (seg.own_submission || non_empty >= max_segs || words + w > max_words) {
                 submit_chunk(std::mem::take(&mut chunk));
                 non_empty = 0;
                 words = 0;

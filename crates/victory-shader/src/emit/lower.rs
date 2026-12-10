@@ -10859,6 +10859,21 @@ impl<'a> Lower<'a> {
                     self.s
                         .op(c, name, Attr::ReadOnly, self.s.t.res_ret, op, &args)
                 }
+                62 if self.x.mac.min_gather
+                    && name == "image_sample_lz"
+                    && kind == 2
+                    && dmask.count_ones() == 1
+                    && !*a16
+                    && !*d16 =>
+                {
+                    let m = self.min_gather(c, args, &os[..2], dmask.trailing_zeros());
+                    let Operand::Vector { reg, .. } = *data else {
+                        return Err("an image result");
+                    };
+                    let x = self.as_int(m);
+                    self.write(inst, Reg::V(reg), x, guard);
+                    return Ok(());
+                }
                 62 => {
                     let lod = if name == "image_sample_l" {
                         let x = addr_val(self, coords)?;

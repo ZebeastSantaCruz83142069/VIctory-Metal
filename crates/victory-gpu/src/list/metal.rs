@@ -153,6 +153,8 @@ pub(crate) fn twin_submitted(first: u8, late: Option<u8>, last: Option<u8>, newe
 #[derive(Default)]
 pub(crate) struct Segment {
     pub(crate) stream: Stream,
+    /// It starts a command buffer of its own (`VICTORY_METAL_DRAIN_BEFORE`).
+    pub(crate) own_submission: bool,
     pub(crate) framegen_taps: Vec<crate::metal::gamemv::Tap>,
     /// The waits at its start.
     pub(crate) waits: Vec<ValueWait>,
@@ -959,6 +961,21 @@ impl Recording {
         self.pass_targets[..self.pass_target_count]
             .iter()
             .any(|&(r, m, h)| key_matches(r as This, m, h, resource, memory, handle))
+    }
+
+    /// Ends the segment here, inside a list: what follows is recorded into a new one, submitted in a command buffer of
+    /// its own (`VICTORY_METAL_DRAIN_BEFORE`). Like the end of a list without its copy-backs. Call it between
+    /// commands (`with_state`), never inside `with`.
+    fn cut_submission(&mut self) {
+        self.end_pass();
+        self.wrap_cache = [None; 8];
+        self.root_cache = [None; 16];
+        self.cache_epoch = 0;
+        let mut segment = std::mem::take(&mut self.current);
+        segment.twin_uses = self.twin_uses.drain().map(|(_, u)| u).collect();
+        segment.stream.sealed();
+        self.done.push(Arc::new(segment));
+        self.current.own_submission = true;
     }
 
     fn close_with(&mut self, uploads: Vec<Arc<super::Upload>>) {
@@ -3368,6 +3385,13 @@ impl Recording {
 
 extern "system" fn execute_indirect(this: This, signature: This, max: u32, records: This, offset: u64, count: This, count_offset: u64) {
     super::count_draw();
+    // `VICTORY_METAL_DRAIN_BEFORE`: split before the command and outside `with`, which holds the segment's pins aside
+    // while a command records (split inside it, the pins would move to the second half).
+    with_state(this, |r| {
+        if drain_before(r.pipeline as This) {
+            r.cut_submission();
+        }
+    });
     with(this, |r| {
         let _ = r.indirect(signature, max, records, offset, count, count_offset);
     });
@@ -4234,9 +4258,50 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
     f
 }
 
+/// `VICTORY_METAL_DRAIN_BEFORE=<shader hash prefixes>` (off unless set; after WinMac's `WINMAC_DRAIN_BEFORE`,
+/// GPL-3.0-or-later, github.com/sahib453/WinMac): whether the command buffer is ended before the indirect dispatch of
+/// `pipeline`. Such a dispatch's group count is filled in by GPU passes recorded just before it; WinMac measured that in
+/// the same command buffer the meshlet cull `4fb41636` ran with a stale count, its draws then got no geometry in random
+/// frames, and distant trees and buildings popped in a still view.
+#[cfg(windows)]
+fn drain_before(pipeline: This) -> bool {
+    static PREFIXES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let prefixes = PREFIXES.get_or_init(|| {
+        let v = std::env::var("VICTORY_METAL_DRAIN_BEFORE").unwrap_or_default();
+        let list: Vec<String> =
+            v.split(',').map(|h| h.trim().to_owned()).filter(|h| h.len() >= 8 && h.chars().all(|c| c.is_ascii_hexdigit())).collect();
+        if !list.is_empty() {
+            tracing::info!(programs = ?list, "VICTORY_METAL_DRAIN_BEFORE: the command buffer is ended before these programs' indirect dispatches");
+        }
+        list
+    });
+    if prefixes.is_empty() || !crate::pipeline::shader_hashes(pipeline).any(|h| prefixes.iter().any(|p| h.starts_with(p.as_str()))) {
+        return false;
+    }
+    static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(n, "VICTORY_METAL_DRAIN_BEFORE: command buffers ended before an indirect dispatch");
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cut_submission_leaves_pins_with_the_first_half() {
+        let mut r = Recording::default();
+        r.current.stream.barrier();
+        r.current.pins.had_miss = true;
+        r.cut_submission();
+        r.current.stream.barrier();
+        r.close();
+        assert_eq!(r.done.len(), 2);
+        assert!(!r.done[0].own_submission && r.done[1].own_submission);
+        assert!(r.done[0].pins.had_miss && !r.done[1].pins.had_miss);
+    }
     use super::super::CopyLocation;
     use crate::resource::{PlacedFootprint, buffer_bytes, test_buffer, test_texture, texture_memory};
 
