@@ -14,6 +14,11 @@
 //! in order: a status entry is written once every request enqueued before
 //! it on its queue has finished, with the first failure (in queue order)
 //! since the previous status entry, or success.
+//!
+//! On Wine, `VICTORY_DSTORAGE_CV_WATCH=1` asks the existing condition-variable
+//! watcher to wake the scheduler periodically so it can recover from a lost
+//! notify under MSync. `VICTORY_CV_SLICES` sets the interval or disables the
+//! watcher.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -341,6 +346,7 @@ struct Scheduler {
     work: Condvar,
     /// A request finished (for full queues and `close`).
     finished: Condvar,
+    watch_waits: bool,
 }
 
 /// Priority weights per class (low, normal, high and real-time), as the
@@ -481,6 +487,10 @@ fn scheduler() -> Option<&'static Scheduler> {
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
+                watch_waits: std::env::var_os("VICTORY_DSTORAGE_CV_WATCH")
+                    .is_some_and(|value| value == "1")
+                    && super::xmem::on_wine()
+                    && victory_gpu::cv::slice().is_some(),
             })
         })
         .as_ref()?;
@@ -500,7 +510,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, "dstorage: workers");
+        tracing::info!(workers = started, watch_waits = scheduler.watch_waits, "dstorage: workers");
     });
     Some(scheduler)
 }
@@ -508,6 +518,18 @@ fn scheduler() -> Option<&'static Scheduler> {
 impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wait<'a>(
+        &self,
+        signal: &'static Condvar,
+        lanes: MutexGuard<'a, Lanes>,
+    ) -> MutexGuard<'a, Lanes> {
+        if self.watch_waits {
+            victory_gpu::cv::wait_watched(signal, lanes)
+        } else {
+            signal.wait(lanes).unwrap_or_else(|e| e.into_inner())
+        }
     }
 }
 
@@ -517,10 +539,7 @@ fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
-            lanes = scheduler
-                .work
-                .wait(lanes)
-                .unwrap_or_else(|e| e.into_inner());
+            lanes = scheduler.wait(&scheduler.work, lanes);
             continue;
         };
         drop(lanes);
@@ -922,10 +941,7 @@ fn close_lane(id: u64) {
     dropped.extend(std::mem::take(&mut lane.reads).into_values());
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
-        lanes = scheduler
-            .finished
-            .wait(lanes)
-            .unwrap_or_else(|e| e.into_inner());
+        lanes = scheduler.wait(&scheduler.finished, lanes);
     }
     lanes.lanes.remove(&id);
     scheduler.finished.notify_all();
@@ -1120,10 +1136,7 @@ fn queue(this: QueueRef, command: Command) {
             lanes.submit(id);
             scheduler.work.notify_all();
         }
-        lanes = scheduler
-            .finished
-            .wait(lanes)
-            .unwrap_or_else(|e| e.into_inner());
+        lanes = scheduler.wait(&scheduler.finished, lanes);
     }
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         drop(lanes);
