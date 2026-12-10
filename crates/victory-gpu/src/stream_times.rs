@@ -8,7 +8,8 @@
 //! for the viewed textures' refresh: how many frames refreshed, the time scanning the viewed list, taking dirty pages
 //! and checksums (one thread), and detiling into staging (rayon), the textures viewed, listed, and with work, and the
 //! bytes copied; and for pipelines: the time draws waited for them, how many waits ran out of the frame's budget, how
-//! many were made and the time their makers took. Off: one load of a `OnceLock` where each is counted.
+//! many were made and the time their makers took. It also counts lookups that found a pending Metal pipeline,
+//! including recording-time probes. Off: one load of a `OnceLock` where each is counted.
 //!
 //! Plain std, so its tests run everywhere.
 
@@ -42,6 +43,8 @@ static PAGES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static BATCHES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Mip refresh demands that bypassed a check made earlier in the same frame.
 static MIP_FOLLOWUPS: AtomicU64 = AtomicU64::new(0);
+/// Lookups that found the Metal pipeline was still being made.
+static PENDING_PIPELINE_LOOKUPS: AtomicU64 = AtomicU64::new(0);
 /// Microseconds draws waited for pipelines, waits that used up the frame's budget, pipelines made, microseconds
 /// making them.
 static PIPELINES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -82,6 +85,10 @@ pub(crate) fn waited(us: u64, ran_out: bool) {
     PIPELINES[1].fetch_add(u64::from(ran_out), Relaxed);
 }
 
+pub(crate) fn pending_pipeline_lookup() {
+    PENDING_PIPELINE_LOOKUPS.fetch_add(1, Relaxed);
+}
+
 /// A pipeline made in `us` (`pipeline::make::Pending::make`).
 pub(crate) fn made(us: u64) {
     PIPELINES[2].fetch_add(1, Relaxed);
@@ -117,6 +124,7 @@ pub(crate) fn report(frames: f64) {
         mip_followups = MIP_FOLLOWUPS.swap(0, Relaxed),
         pipeline_wait_ms_per_frame = format_args!("{:.1}", per(p[0])),
         budget_ran_out = p[1],
+        pending_pipeline_lookups = PENDING_PIPELINE_LOOKUPS.swap(0, Relaxed),
         pipelines_made = p[2],
         making_ms = p[3] / 1000,
         "metal: streaming (5 s): viewed textures' refresh and pipeline waits"
@@ -130,6 +138,7 @@ mod tests {
         super::refresh(1000, 2000, 3000, 50, 10, 4, 1 << 20);
         super::refresh(1000, 0, 0, 60, 5, 0, 0);
         super::waited(500, true);
+        super::pending_pipeline_lookup();
         super::made(7000);
         super::pages(10, 3);
         super::pages(5, 0);
@@ -137,6 +146,7 @@ mod tests {
         assert_eq!(super::REFRESH[4].load(super::Relaxed), 60);
         assert_eq!(super::REFRESH[8].load(super::Relaxed), 6000);
         assert_eq!(super::PIPELINES[1].load(super::Relaxed), 1);
+        assert_eq!(super::PENDING_PIPELINE_LOOKUPS.swap(0, super::Relaxed), 1);
         assert_eq!((super::PAGES[0].load(super::Relaxed), super::PAGES[1].load(super::Relaxed)), (15, 3));
     }
 }

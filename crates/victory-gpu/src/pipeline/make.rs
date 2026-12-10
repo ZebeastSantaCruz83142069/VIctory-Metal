@@ -45,6 +45,8 @@ pub(crate) struct Pending {
     taken: AtomicBool,
     /// The first title frame a use waited for it (`VICTORY_LIVE_BUDGET`); `u64::MAX` before.
     first_wait_frame: AtomicU64,
+    /// Whether a regular Metal graphics wait already timed out (`VICTORY_METAL_PIPELINE_RETRY_MS`).
+    graphics_retry: GraphicsRetry,
     made: OnceLock<Option<HostPipeline>>,
     /// The Metal pipeline (`VICTORY_GPU=metal`), made where `made` is.
     metal: OnceLock<Option<super::metal::MetalPipeline>>,
@@ -97,6 +99,7 @@ impl Pending {
             now: AtomicBool::new(false),
             taken: AtomicBool::new(false),
             first_wait_frame: AtomicU64::new(u64::MAX),
+            graphics_retry: GraphicsRetry::default(),
             made,
             metal: OnceLock::new(),
             compute_wait_expired: AtomicBool::new(false),
@@ -122,6 +125,7 @@ impl Pending {
             now: AtomicBool::new(false),
             taken: AtomicBool::new(false),
             first_wait_frame: AtomicU64::new(u64::MAX),
+            graphics_retry: GraphicsRetry::default(),
             made,
             metal: OnceLock::new(),
             compute_wait_expired: AtomicBool::new(false),
@@ -288,9 +292,46 @@ fn budget() -> Duration {
 /// The wait a value of the variable stands for (whole milliseconds, at most
 /// [`BUDGET`]; anything else is [`BUDGET`]).
 fn budget_from(value: Option<&str>) -> Duration {
+    parse_wait_ms(value).unwrap_or(BUDGET)
+}
+
+fn parse_wait_ms(value: Option<&str>) -> Option<Duration> {
     value
         .and_then(|v| v.trim().parse().ok())
-        .map_or(BUDGET, |ms| Duration::from_millis(ms).min(BUDGET))
+        .map(|ms| Duration::from_millis(ms).min(BUDGET))
+}
+
+/// `VICTORY_METAL_PIPELINE_RETRY_MS=<ms>` (off by default): from title frame
+/// 300, after an ordinary Metal graphics wait times out, a later use of that
+/// pipeline has at most this much of the frame's budget. A zero cap polls for readiness.
+fn metal_graphics_retry_budget() -> Option<Duration> {
+    static RETRY: OnceLock<Option<Duration>> = OnceLock::new();
+    *RETRY.get_or_init(|| {
+        parse_wait_ms(
+            std::env::var("VICTORY_METAL_PIPELINE_RETRY_MS")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+#[derive(Default)]
+struct GraphicsRetry {
+    timed_out: AtomicBool,
+}
+
+impl GraphicsRetry {
+    fn limit(&self, budget: Duration, cap: Option<Duration>) -> Duration {
+        match cap {
+            Some(cap) if self.timed_out.load(Ordering::Relaxed) => budget.min(cap),
+            _ => budget,
+        }
+    }
+
+    /// A wait with only the retry allowance left does not use up this pipeline's initial wait.
+    fn record_timeout(&self, left: Duration, cap: Option<Duration>) -> bool {
+        cap.is_some_and(|cap| left > cap && !self.timed_out.swap(true, Ordering::Relaxed))
+    }
 }
 
 /// `VICTORY_LIVE_BUDGET=1`: once the title is past its first 300 frames, a
@@ -304,6 +345,7 @@ const COMPUTE_QUIET_MS: u64 = 100;
 const GRAPHICS_BURST_MS: u64 = 12;
 const COMPUTE_BURST_MS: u64 = 20;
 const BURST_QUEUE: u64 = 8;
+const LIVE_BUDGET_START_FRAME: u64 = 300;
 
 fn live_budget_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -324,7 +366,7 @@ fn compute_budget_override() -> Option<u64> {
 
 /// A frame's wait budget for a pipeline that is no screen pass.
 fn live_budget(on: bool, graphics: bool, frame: u64, first_frame: bool, waiting: u64, override_ms: Option<u64>) -> Duration {
-    if frame < 300 || !(on || override_ms.is_some()) {
+    if frame < LIVE_BUDGET_START_FRAME || !(on || override_ms.is_some()) {
         return BUDGET;
     }
     if let Some(ms) = override_ms {
@@ -370,7 +412,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.note_use();
     if p.made.get().is_none() {
         start(p, true);
-        wait(p, crate::frame::current());
+        wait(p, crate::frame::current(), false);
         if p.made.get().is_none() {
             PENDING_SKIPS.fetch_add(1, Ordering::Relaxed);
         }
@@ -390,10 +432,14 @@ pub(crate) fn ready_metal(p: &Arc<Pending>) -> Option<&super::metal::MetalPipeli
         }) {
             wait_compute(p);
         } else {
-            wait(p, crate::frame::current());
+            wait(p, crate::frame::current(), true);
         }
     }
-    p.metal.get()?.as_ref()
+    let metal = p.metal.get();
+    if metal.is_none() && p.made.get().is_none() && crate::stream_times::on() {
+        crate::stream_times::pending_pipeline_lookup();
+    }
+    metal?.as_ref()
 }
 
 /// Starts making `p` now, without waiting for it.
@@ -453,7 +499,7 @@ pub(crate) fn early_twin(b: &Arc<Pending>, a: &Pending) {
 }
 
 /// Waits for `p` while frame `frame` has budget left.
-fn wait(p: &Pending, frame: u64) {
+fn wait(p: &Pending, frame: u64, metal: bool) {
     if p.screen && wait_long(p) {
         return;
     }
@@ -470,13 +516,31 @@ fn wait(p: &Pending, frame: u64) {
     let override_ms = if graphics { graphics_budget_override() } else { compute_budget_override() };
     let live = live_budget(live_budget_on(), graphics, frame, first_frame, WAITING.load(Ordering::Relaxed), override_ms);
     // `VICTORY_PIPELINE_WAIT_MS` still bounds the wait, unless one of the explicit budgets is in force.
-    let allowed = if override_ms.is_some() && frame >= 300 { live } else { live.min(budget()) };
+    let allowed = if override_ms.is_some() && frame >= LIVE_BUDGET_START_FRAME {
+        live
+    } else {
+        live.min(budget())
+    };
+    let retry = if metal && graphics && !p.screen && frame >= LIVE_BUDGET_START_FRAME {
+        metal_graphics_retry_budget()
+    } else {
+        None
+    };
+    let allowed = p.graphics_retry.limit(allowed, retry);
     let left = allowed.saturating_sub(Duration::from_micros(WAITED_US.load(Ordering::Relaxed)));
     let (elapsed, made) = wait_until_made(p, left);
     let waited = elapsed.as_micros() as u64;
     WAITED_US.fetch_add(waited, Ordering::Relaxed);
     if crate::stream_times::on() {
         crate::stream_times::waited(waited, !made);
+    }
+    if !made && p.graphics_retry.record_timeout(left, retry) {
+        tracing::info!(
+            frame,
+            shaders = ?p.shaders,
+            waited_ms = elapsed.as_millis() as u64,
+            "Metal graphics pipeline timed out: later waits use the retry cap"
+        );
     }
 }
 
@@ -497,6 +561,9 @@ fn wait_compute(p: &Pending) {
 }
 
 fn wait_until_made(p: &Pending, budget: Duration) -> (Duration, bool) {
+    if budget.is_zero() {
+        return (Duration::ZERO, p.made.get().is_some());
+    }
     let started = Instant::now();
     let (lock, done) = &DONE;
     let held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -652,6 +719,30 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphics_retry_cap_applies_only_after_a_longer_wait_times_out() {
+        let retry = GraphicsRetry::default();
+        let twelve_ms = Duration::from_millis(12);
+        let cap = Some(twelve_ms);
+        assert_eq!(parse_wait_ms(None), None);
+        assert_eq!(parse_wait_ms(Some("invalid")), None);
+        assert_eq!(parse_wait_ms(Some("0")), Some(Duration::ZERO));
+        assert_eq!(parse_wait_ms(Some("12")), cap);
+        assert_eq!(parse_wait_ms(Some("501")), Some(BUDGET));
+        assert!(!retry.record_timeout(BUDGET, None));
+        assert!(!retry.record_timeout(twelve_ms, cap));
+        assert_eq!(retry.limit(BUDGET, cap), BUDGET);
+
+        assert!(retry.record_timeout(BUDGET, cap));
+        assert!(!retry.record_timeout(BUDGET, cap));
+        assert_eq!(retry.limit(BUDGET, cap), twelve_ms);
+        let five_ms = Duration::from_millis(5);
+        assert_eq!(retry.limit(five_ms, cap), five_ms);
+        assert_eq!(retry.limit(BUDGET, Some(Duration::ZERO)), Duration::ZERO);
+        assert_eq!(retry.limit(BUDGET, None), BUDGET);
+        assert_eq!(GraphicsRetry::default().limit(BUDGET, cap), BUDGET);
+    }
 
     #[test]
     fn compute_wait_does_not_treat_a_refused_pipeline_as_pending() {
