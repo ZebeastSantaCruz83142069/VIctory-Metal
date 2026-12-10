@@ -399,6 +399,13 @@ than 40). Three causes in how a title texture reaches the GPU, each a switch, of
   `VICTORY_METAL_EVICT_STATS=1` logs evicted and re-made counts every 300 frames. The unused limit was fixed at 256 MB,
   so a larger total alone did little: at 12288,600 an 11-minute play still dropped 54,775 textures (14 GB) and made
   7,361 of them again. The third value sets it; given a total, it defaults to half the total.
+- **Measured (9 Dec evening, harness texq: the player set, outdoor seed, walking 4 minutes, every frame dumped):**
+  player set 8.9 fps with 54-75 flagged one-frame dark flashes, nearly all real (hotel facades black or navy;
+  8,000-13,000 textures evicted and ~4,000 made again every 300 frames). `VIEW_HOLD=1` + `EAGER_MIPS=all` alone still
+  showed real facade flashes. With `EVICT=12288,900,2048` as well: 9.2 fps, 0-1 real flash a run (the rest flagged
+  were the camera inside a bush), ~800 made again every 300 frames, about 3 GB more wired memory. Keeping every
+  texture (`EVICT=24576,1800`) filled memory (free 0, 48.7 GB wired, 7 GB compressed) and the CPU's uploads grew
+  (detile 19 ms a frame): fps fell to 4-7.
 - **Entries written before the upload** (`VICTORY_METAL_VIEW_HOLD=1`, `count` only counts): heap slots are mirrored at
   each submission, at once, while the GPU still runs earlier submissions that read the same slots, and a texture's
   upload goes in after them. With the hold, a slot's new entry that names a texture still to upload (never uploaded,
@@ -412,7 +419,8 @@ than 40). Three causes in how a title texture reaches the GPU, each a switch, of
   flagged, nearly all real), consistent with the title moving a texture while its old entry is still in use. With the
   switch such a page is left out of the re-upload and the texture keeps what it showed; when the page is mapped
   again its bytes are hashed against the kept hash as usual. Every mode logs, every 300 frames, the pages and textures
-  met and the frames they were in, to match a frame dump's flashes.
+  met and the frames they were in, to match a frame dump's flashes. **Measured: not the cause.** `count` on the same 4-minute walk (vtx-kuc-1,
+  54 flagged flashes) met 0 such pages in every 300-frame window; the flashes follow eviction (next).
 
 ## How far the title runs ahead of the GPU (`VICTORY_METAL_PRESENT_AHEAD`, 9 December)
 
