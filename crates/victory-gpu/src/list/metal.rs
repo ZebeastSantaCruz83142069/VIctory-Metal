@@ -35,6 +35,7 @@ use crate::metal::stream::{Attachment, RenderStage};
 use crate::metal::texture::MetalTexture;
 use crate::metal::{Handle, Stream, format};
 use crate::object::This;
+use crate::pipeline::metal::MetalPipeline;
 use crate::queue::Written;
 use victory_shader::emit::root::{ParamKind, Visibility};
 use victory_shader::native::RootType;
@@ -339,6 +340,8 @@ pub(crate) struct Recording {
     stencil: u32,
     index: Option<(u64, u32, u32)>,
     pass: Option<PassKey>,
+    /// Targets changed, or a viewport/scissor changed for a pass without targets.
+    pass_key_dirty: bool,
     /// Whether the open pass renders into a standalone shadow atlas.
     pass_shadow_atlas: bool,
     /// `VICTORY_METAL_PASS_SKIP`: the depth record last asked about, the frame and the answer (per-draw cache).
@@ -726,7 +729,7 @@ impl Recording {
     }
 
     /// The bound pipeline's Metal pipeline on this list's side.
-    fn metal_pipeline<'a>(&self) -> Option<&'a crate::pipeline::metal::MetalPipeline> {
+    fn metal_pipeline<'a>(&self) -> Option<&'a MetalPipeline> {
         crate::pipeline::metal_pipeline_side(self.pipeline as This, self.ab)
     }
 
@@ -738,6 +741,26 @@ impl Recording {
         self.pass_blend_dirty = true;
         self.pass_sref_dirty = true;
         self.pass_vb_valid = 0;
+    }
+
+    fn set_targets(&mut self, colors: Vec<Option<RtvRecord>>, depth: Option<RtvRecord>) {
+        self.colors = colors;
+        self.depth = depth;
+        self.pass_key_dirty = true;
+    }
+
+    fn set_viewports(&mut self, viewports: impl IntoIterator<Item = [f32; 6]>) {
+        self.viewports.clear();
+        self.viewports.extend(viewports);
+        self.pass_vp_dirty = true;
+        self.pass_key_dirty |= self.pass.as_ref().is_some_and(|key| key.no_target_size != (0, 0));
+    }
+
+    fn set_scissors(&mut self, scissors: impl IntoIterator<Item = [u32; 4]>) {
+        self.scissors.clear();
+        self.scissors.extend(scissors);
+        self.pass_sc_dirty = true;
+        self.pass_key_dirty |= self.pass.as_ref().is_some_and(|key| key.no_target_size != (0, 0));
     }
 
     #[track_caller]
@@ -1729,7 +1752,16 @@ impl Recording {
     }
 
     /// Opens the render pass the targets need, unless it is open.
+    #[inline]
     fn pass(&mut self) -> bool {
+        if self.pass.is_some() && !self.pass_key_dirty {
+            return true;
+        }
+        self.update_pass()
+    }
+
+    /// Rechecks the key after a state change, or opens a new pass.
+    fn update_pass(&mut self) -> bool {
         let mut no_target_size = (0, 0);
         if self.colors.iter().all(|c| c.is_none()) && self.depth.is_none() {
             no_target_size = self
@@ -1751,6 +1783,7 @@ impl Recording {
             no_target_size,
         };
         if self.pass == Some(key) {
+            self.pass_key_dirty = false;
             return true;
         }
         self.end_pass();
@@ -1925,6 +1958,7 @@ impl Recording {
             self.pass_targets[i] = (res as usize, mem, h);
         }
         self.pass = Some(key);
+        self.pass_key_dirty = false;
         self.pass_shadow_atlas = mesh_cv_shadow_atlas(
             size,
             depth.is_some_and(|(_, _, stencil)| stencil.is_none()) && colors.iter().all(|(a, _)| a.texture == 0),
@@ -1934,18 +1968,17 @@ impl Recording {
         true
     }
 
-    /// Records the draw's state and arguments; false if it cannot draw.
-    fn bind_draw(&mut self) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
-        self.bind_draw_rects(None)
+    /// Records the draw's state and arguments for the caller's ready pipeline.
+    fn bind_draw(&mut self, p: &MetalPipeline) -> bool {
+        self.bind_draw_rects(p, None)
     }
 
     /// Records the draw's state and arguments; when `expand` is `Some((rects, first))`,
     /// expands per-vertex input-layout rectangle buffers (`p.rect_inputs`) into shared
     /// Metal staging buffers for a triangle-list draw of `rects * 6` vertices from 0.
-    fn bind_draw_rects(&mut self, expand: Option<(u32, u32)>) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
-        let p = self.metal_pipeline().filter(|p| !p.compute)?;
-        if self.pass_skipped() {
-            return None;
+    fn bind_draw_rects(&mut self, p: &MetalPipeline, expand: Option<(u32, u32)>) -> bool {
+        if p.compute || self.pass_skipped() {
+            return false;
         }
         self.pending_twin_uses.clear();
         let heaps = self.heap_handles();
@@ -1973,19 +2006,19 @@ impl Recording {
         }
         if !ok_stages {
             self.stage_args = stages;
-            return None;
+            return false;
         }
         self.apply_pending_twin_uses();
         if !self.pass() {
             self.stage_args = stages;
-            return None;
+            return false;
         }
         // Prepare any expanded rectangle vertex buffers before writing into stream.
         let mut expanded_slots: Vec<(u32, Handle, u32)> = Vec::new();
         if let Some((rects, first)) = expand {
             let Some(m) = crate::metal::metal() else {
                 self.stage_args = stages;
-                return None;
+                return false;
             };
             for slot in 0..16u32 {
                 if p.vertex_slots & (1 << slot) == 0 {
@@ -2010,7 +2043,7 @@ impl Recording {
                 }
                 let Some(buf) = m.new_buffer(out_bytes.next_multiple_of(65536)) else {
                     self.stage_args = stages;
-                    return None;
+                    return false;
                 };
                 let src_va = v.address + u64::from(first) * u64::from(v.stride);
                 self.current.rect_expands.push(RectExpand {
@@ -2109,7 +2142,7 @@ impl Recording {
         {
             crate::ambient_estimate::metal_sky_drawn(sky.resource);
         }
-        Some(p)
+        true
     }
 
     /// Runs `VICTORY_AMBIENT=estimate` passes on Metal right after matching
@@ -2402,9 +2435,7 @@ extern "system" fn viewports(this: This, count: u32, viewports: *const D3D12_VIE
     // SAFETY: the title passes `count` viewports.
     let v = unsafe { std::slice::from_raw_parts(viewports, count.min(16) as usize) };
     with_state(this, |r| {
-        r.viewports.clear();
-        r.viewports.extend(v.iter().map(|v| [v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth]));
-        r.pass_vp_dirty = true;
+        r.set_viewports(v.iter().map(|v| [v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth]));
     });
 }
 
@@ -2415,12 +2446,10 @@ extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
     // SAFETY: the title passes `count` rectangles.
     let v = unsafe { std::slice::from_raw_parts(rects, count.min(16) as usize) };
     with_state(this, |r| {
-        r.scissors.clear();
-        r.scissors.extend(v.iter().map(|s| {
+        r.set_scissors(v.iter().map(|s| {
             let (left, top) = (s.left.max(0) as u32, s.top.max(0) as u32);
             [left, top, (s.right.max(0) as u32).saturating_sub(left), (s.bottom.max(0) as u32).saturating_sub(top)]
         }));
-        r.pass_sc_dirty = true;
     });
 }
 
@@ -2566,10 +2595,7 @@ extern "system" fn targets(this: This, count: u32, handles: *const u64, one_rang
     }
     // SAFETY: a depth handle or null.
     let depth = (!depth.is_null()).then(|| crate::descriptor::dsv_record(unsafe { *depth })).flatten();
-    with_state(this, |r| {
-        r.colors = colors;
-        r.depth = depth;
-    });
+    with_state(this, |r| r.set_targets(colors, depth));
 }
 
 impl Recording {
@@ -2577,8 +2603,10 @@ impl Recording {
     /// sizes), the input being triangles: a rectangle list, or a triangle
     /// list for a pipeline that has one. `None` for other draws; a
     /// rectangle list without a geometry program is dropped (counted).
-    fn geometry_draw(&self) -> Result<Option<crate::metal::stream::GeometrySizes>, ()> {
-        let sizes = self.metal_pipeline().and_then(|p| p.geometry);
+    fn geometry_draw(
+        &self,
+        sizes: Option<crate::metal::stream::GeometrySizes>,
+    ) -> Result<Option<crate::metal::stream::GeometrySizes>, ()> {
         match (self.topology, sizes) {
             (RECTANGLE_LIST, None) => Err(()),
             (RECTANGLE_LIST, Some(s)) => Ok(Some(s)),
@@ -2591,32 +2619,30 @@ impl Recording {
 extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
     super::count_draw();
     with(this, |r| {
-        if r.topology == RECTANGLE_LIST
-            && r.metal_pipeline().is_some_and(|p| p.rect_vs)
-        {
+        // Keep the readiness result used for geometry selection through binding.
+        let Some(p) = r.metal_pipeline() else { return };
+        if r.topology == RECTANGLE_LIST && p.rect_vs {
             let rects = vertices / 3;
             let first_rect = first / 3;
-            if rects > 0 && instances > 0 && r.bind_draw().is_some() {
+            if rects > 0 && instances > 0 && r.bind_draw(p) {
                 r.current.stream.draw(3, first_rect * 6, rects * 6, instances, first_instance);
             }
             return;
         }
-        if r.topology == RECTANGLE_LIST
-            && r.metal_pipeline().is_some_and(|p| !p.rect_inputs.is_empty())
-        {
+        if r.topology == RECTANGLE_LIST && !p.rect_inputs.is_empty() {
             let rects = vertices / 3;
-            if rects > 0 && instances > 0 && r.bind_draw_rects(Some((rects, first))).is_some() {
+            if rects > 0 && instances > 0 && r.bind_draw_rects(p, Some((rects, first))) {
                 r.current.stream.draw(3, 0, rects * 6, instances, first_instance);
             }
             return;
         }
-        let Ok(geometry) = r.geometry_draw() else {
+        let Ok(geometry) = r.geometry_draw(p.geometry) else {
             return;
         };
         let Some(kind) = primitive(r.topology).or(geometry.map(|_| 3)) else {
             return;
         };
-        if r.bind_draw().is_some() {
+        if r.bind_draw(p) {
             match geometry {
                 Some(sizes) => r.current.stream.draw_geometry(sizes, None, vertices, instances, first, 0, first_instance),
                 None => r.current.stream.draw(kind, first, vertices, instances, first_instance),
@@ -2628,14 +2654,15 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
 extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
     super::count_draw();
     with(this, |r| {
-        if r.topology == RECTANGLE_LIST && r.metal_pipeline().is_some_and(|p| p.rect_vs) {
+        let Some(p) = r.metal_pipeline() else { return };
+        if r.topology == RECTANGLE_LIST && p.rect_vs {
             static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 tracing::warn!("rect_vs: unexpected DrawIndexedInstanced on RECTANGLE_LIST rect_vs pipeline");
             }
             return;
         }
-        let Ok(geometry) = r.geometry_draw() else {
+        let Ok(geometry) = r.geometry_draw(p.geometry) else {
             return;
         };
         let Some(kind) = primitive(r.topology).or(geometry.map(|_| 3)) else {
@@ -2646,7 +2673,7 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
         // R16_UINT (57) or R32_UINT (42).
         let wide = format == 42;
         let Some(place) = r.translate_cached(address, u64::from(size)) else { return };
-        if r.bind_draw().is_some() {
+        if r.bind_draw(p) {
             match geometry {
                 // The converter's emulation reads the indices from their
                 // start, at the first index.
@@ -2669,8 +2696,11 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
 extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
     super::count_draw();
     with(this, |r| {
-        if let Some(p) = r.bind_draw().filter(|p| p.mesh) {
-            r.emit_mesh_cv(&p);
+        if let Some(p) = r.metal_pipeline()
+            && r.bind_draw(p)
+            && p.mesh
+        {
+            r.emit_mesh_cv(p);
             r.current.stream.draw_mesh([x, y, z], p.threads);
         }
     });
@@ -3708,13 +3738,14 @@ impl Recording {
             self.alpha_light(p);
             return true;
         }
+        let pipeline = self.metal_pipeline();
         // Indirect RECTANGLE_LIST draws (indexed or non-indexed) with a vertex input layout:
         // expand 3-corner rects into 6-vertex triangles on the GPU before the pass.
         if (kind == 0 || kind == 1)
             && max == 1
             && self.topology == RECTANGLE_LIST
-            && self.metal_pipeline()
-                .is_some_and(|p| !p.compute && p.geometry.is_none() && !p.rect_inputs.is_empty())
+            && let Some(p) = pipeline
+                .filter(|p| !p.compute && p.geometry.is_none() && !p.rect_inputs.is_empty())
         {
             let rect_index = if kind == 1 {
                 let Some((address, size, format)) = self.index else {
@@ -3733,7 +3764,9 @@ impl Recording {
             } else {
                 None
             };
-            let Some(p) = self.bind_draw() else { return true };
+            if !self.bind_draw(p) {
+                return true;
+            }
             let mut expands = Vec::new();
             for slot in 0..16u32 {
                 if p.vertex_slots & (1 << slot) == 0 {
@@ -3799,9 +3832,9 @@ impl Recording {
         }
         if self.topology == RECTANGLE_LIST
             && kind == 0
-            && self.metal_pipeline().is_some_and(|p| p.rect_vs)
+            && let Some(p) = pipeline.filter(|p| p.rect_vs)
         {
-            if self.bind_draw().is_some() {
+            if self.bind_draw(p) {
                 self.current.stream.indirect(Indirect::RectDraw, at, stride, max, counted, widest);
                 fix_indirect(&mut self.current.stream);
             }
@@ -3809,7 +3842,7 @@ impl Recording {
         }
         if self.topology == RECTANGLE_LIST
             && kind == 1
-            && self.metal_pipeline().is_some_and(|p| p.rect_vs)
+            && pipeline.is_some_and(|p| p.rect_vs)
         {
             static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -3819,7 +3852,7 @@ impl Recording {
         }
         let geometry = match kind {
             3 => None,
-            _ => match self.geometry_draw() {
+            _ => match self.geometry_draw(pipeline.and_then(|p| p.geometry)) {
                 Ok(g) => g,
                 Err(()) => return why(4, "geometry draw indirect"),
             },
@@ -3836,7 +3869,10 @@ impl Recording {
             },
             _ => None,
         };
-        let Some(p) = self.bind_draw() else { return true };
+        let Some(p) = pipeline else { return true };
+        if !self.bind_draw(p) {
+            return true;
+        }
         let what = match (kind, geometry, primitive, index) {
             (0, Some(sizes), _, _) => Indirect::Geometry { sizes, indices: None },
             (1, Some(sizes), _, Some((_, _, gpu, wide, _, _))) => {
@@ -4863,6 +4899,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn targetless_render_pass_rechecks_viewport_and_scissor_size() {
+        let mut r = Recording::default();
+        assert!(!r.pass());
+
+        r.set_scissors([[0, 0, 64, 40]]);
+        assert!(r.pass());
+        assert!(r.pass());
+        assert_eq!(r.pass.unwrap().no_target_size, (64, 40));
+        assert_eq!(r.current.stream.commands(), 1);
+
+        r.set_targets(Vec::new(), None);
+        r.set_scissors([[0, 0, 64, 40]]);
+        assert!(r.pass());
+        assert_eq!(r.current.stream.commands(), 1);
+
+        r.set_viewports([[0.0, 0.0, 80.0, 48.0, 0.0, 1.0]]);
+        assert!(r.pass());
+        r.set_scissors([[0, 0, 96, 56]]);
+        assert!(r.pass());
+        assert_eq!(r.pass.unwrap().no_target_size, (80, 48));
+        assert_eq!(r.current.stream.commands(), 3);
+
+        r.set_viewports([]);
+        assert!(r.pass());
+        assert_eq!(r.pass.unwrap().no_target_size, (96, 56));
+        assert_eq!(r.current.stream.commands(), 5);
+
+        r.end_pass();
+        assert!(r.pass());
+        assert_eq!(r.current.stream.commands(), 7);
+    }
+
+    #[test]
     fn cut_submission_leaves_pins_with_the_first_half() {
         let mut r = Recording::default();
         r.current.stream.barrier();
@@ -5417,9 +5486,9 @@ mod tests {
         for (defer, want_passes) in [(false, 3usize), (true, 2usize)] {
             let mut r = Recording { defer_clears_test: Some(defer), ..Default::default() };
             r.defer_rtv_clear(a_res, a_att, a_tex.clone(), a_sz, a_cnt, a_fmt, [1.0, 0.0, 0.0, 1.0]);
-            r.colors = vec![Some(b_rtv)];
+            r.set_targets(vec![Some(b_rtv)], None);
             assert!(r.pass());
-            r.colors = vec![Some(a_rtv)];
+            r.set_targets(vec![Some(a_rtv)], None);
             assert!(r.pass());
             r.close();
             let passes = parse_recorded_passes(r.done[0].stream.words());
@@ -5438,17 +5507,17 @@ mod tests {
         //    array-slice clears stay deferred across passes targeting other slices.
         {
             let mut r = Recording { defer_clears_test: Some(true), ..Default::default() };
-            r.colors = vec![Some(a_rtv)];
+            r.set_targets(vec![Some(a_rtv)], None);
             assert!(r.pass());
             r.defer_rtv_clear(b_res, b_att, b_tex.clone(), b_sz, b_cnt, b_fmt, [0.0, 1.0, 0.0, 1.0]);
             assert!(r.pass.is_some(), "unrelated clear must not close open pass on A");
             r.defer_rtv_clear(arr_res, arr_s0_att, arr_tex.clone(), arr_sz, arr_s0_cnt, arr_fmt, [0.1, 0.2, 0.3, 1.0]);
             r.defer_rtv_clear(arr_res, arr_s1_att, arr_tex.clone(), arr_sz, arr_s1_cnt, arr_fmt, [0.4, 0.5, 0.6, 1.0]);
             assert_eq!(r.pending_clears.len(), 3);
-            r.colors = vec![Some(arr_s0)];
+            r.set_targets(vec![Some(arr_s0)], None);
             assert!(r.pass());
             assert_eq!(r.pending_clears.len(), 2, "B and Arr slice 1 stay deferred");
-            r.colors = vec![Some(arr_s1)];
+            r.set_targets(vec![Some(arr_s1)], None);
             assert!(r.pass());
             assert_eq!(r.pending_clears.len(), 1, "B stays deferred");
             r.close();
