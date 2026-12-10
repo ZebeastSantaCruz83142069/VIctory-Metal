@@ -551,6 +551,7 @@ static int ab_light_only;  // VICTORY_METAL_AB=<s>:light: only the stand-in ligh
 static int ab_reuse_only;  // VICTORY_METAL_AB=<s>:reuse: only VICTORY_AMBIENT_REUSE turns
 static int ab_dic_only;    // VICTORY_METAL_AB=<s>:dic: only VICTORY_METAL_DIRECT_INDIRECT_COMPUTE turns
 static int ab_dsort_only;  // VICTORY_METAL_AB=<s>:depth_sort: only VICTORY_METAL_MESH_MERGE_DEPTH_SORT turns
+static int ab_depth_buckets_only;
 static u64 ab_t0, ab_presents, ab_gpu0, ab_phase;
 static _Atomic u64 ab_gpu_ns;  // GPU time of the completed title command buffers (gpu_word is read and reset elsewhere)
 // VICTORY_METAL_NOBOUNDS_AB (defined below): ab_present reports its twin counts each phase.
@@ -572,15 +573,16 @@ static int ab_period(void)
         ab_reuse_only = target && !strcmp(target, ":reuse");
         ab_dic_only = target && !strcmp(target, ":dic");
         ab_dsort_only = target && !strcmp(target, ":depth_sort");
+        ab_depth_buckets_only = target && !strcmp(target, ":depth_buckets");
         v = e ? atoi(e) : 0;
         if (v < 0) v = 0;
     }
     return v;
 }
 // Whether an A/B switch keeps the value it was set to now (1) or is off for this phase (0).
-static int ab_keep(void) { return !ab_period() || ab_render_args_only || ab_twins_only || ab_clamp_only || ab_light_only || ab_reuse_only || ab_dic_only || ab_dsort_only || ab_state; }
+static int ab_keep(void) { return !ab_period() || ab_render_args_only || ab_twins_only || ab_clamp_only || ab_light_only || ab_reuse_only || ab_dic_only || ab_dsort_only || ab_depth_buckets_only || ab_state; }
 // The same for the twin switches, which also turn under VICTORY_METAL_AB=<s>:twins (the others keep their values there).
-static int ab_twin_keep(void) { return !ab_period() || ab_render_args_only || ab_clamp_only || ab_light_only || ab_reuse_only || ab_dic_only || ab_dsort_only || ab_state; }
+static int ab_twin_keep(void) { return !ab_period() || ab_render_args_only || ab_clamp_only || ab_light_only || ab_reuse_only || ab_dic_only || ab_dsort_only || ab_depth_buckets_only || ab_state; }
 static void ab_present(void)
 {
     if (!ab_period()) return;
@@ -675,6 +677,18 @@ static int mmg_dsort_env(void)
     return on;
 }
 static int mmg_dsort_now(void) { return mmg_dsort_env() && (!ab_period() || !ab_dsort_only || ab_state); }
+
+// With depth sort, use buckets to narrow the search for matching draws in each stretch.
+// VICTORY_METAL_AB=<s>:depth_buckets compares the two searches with the rest of the render path fixed.
+static int mmg_depth_buckets_now(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("VICTORY_METAL_MESH_MERGE_DEPTH_BUCKETS");
+        on = e && !strcmp(e, "1");
+    }
+    return on && (!ab_period() || !ab_depth_buckets_only || ab_state);
+}
 
 // The translator writes its bitcode with unabbreviated records only, so little is needed to read the module's names.
 struct mmg_bits { const uint8_t *p; u64 at, n; int bad; };
@@ -5957,6 +5971,20 @@ static _Atomic u64 mmg_ds_cands, mmg_ds_segs, mmg_ds_draws, mmg_ds_adj;
 // One draw of a stretch: its index among the indirects, pipeline, depth state, K_MESH_MERGE, mesh and pixel K_ARGS,
 // K_INDIRECT, and the viewport, scissor and raster commands in force (NULL: none since the pass began).
 struct mmg_item { u64 k, pipe, ds; const u64 *pm, *am, *ap, *thr, *vp, *sc, *rs; int adj, used; };
+// A draw can only match another draw with the same pipeline and depth state.
+// Link candidates in the original order. The full state comparison still decides which draws match.
+static void mmg_depth_bucket_links(const struct mmg_item *items, uint16_t n, uint16_t *next)
+{
+    uint16_t head[256];
+    for (unsigned i = 0; i < 256; i++) head[i] = n;
+    for (uint16_t i = n; i > 0;) {
+        --i;
+        u64 key = (items[i].pipe >> 4) ^ (items[i].ds >> 15);
+        unsigned bucket = (unsigned)((key * 11400714819323198485ull) >> 56);
+        next[i] = head[bucket];
+        head[bucket] = i;
+    }
+}
 static int mmg_same_state(const u64 *a, const u64 *b)
 {
     return a == b || (a && b && a[0] == b[0] && !memcmp(a, b, ((a[0] >> 16) & 0xffff) * sizeof(u64)));
@@ -10711,6 +10739,8 @@ static NTSTATUS submit(void *p)
                             enum { MMG_SEG = 1024 };
                             static __thread struct mmg_item *seg;
                             const int dsort = mmg_dsort_now();
+                            const int depth_buckets = dsort && mmg_depth_buckets_now();
+                            uint16_t seg_next[MMG_SEG];
                             if (dsort && !seg) seg = malloc(MMG_SEG * sizeof *seg);
                             u64 seg_n = 0;
                             int seg_dir = 0;
@@ -10779,13 +10809,15 @@ static NTSTATUS submit(void *p)
 #define MMG_SEG_FLUSH() do { \
                                 if (seg_n) { \
                                     u64 near_draws = 0, near_len = 0, made = 0; \
+                                    int bucketed = depth_buckets && seg_n >= 24; \
+                                    if (bucketed) mmg_depth_bucket_links(seg, (uint16_t)seg_n, seg_next); \
                                     for (u64 q = 0; q < seg_n; q++) { \
                                         if (!near_len || near_len >= maxn || !seg[q].adj || !MMG_ITEM_SAME(seg[q], seg[q - near_len])) { near_draws++; near_len = 1; } \
                                         else near_len++; \
                                     } \
                                     for (u64 q = 0; q < seg_n; q++) { \
                                         if (seg[q].used) continue; \
-                                        for (u64 e = q; e < seg_n && run_n < maxn; e++) { \
+                                        for (u64 e = q; e < seg_n && run_n < maxn; e = bucketed ? seg_next[e] : e + 1) { \
                                             if (seg[e].used || (e != q && !MMG_ITEM_SAME(seg[e], seg[q]))) continue; \
                                             if (!run_n) { run_pm = seg[e].pm; run_thr = seg[e].thr; } \
                                             seg[e].used = 1; \
