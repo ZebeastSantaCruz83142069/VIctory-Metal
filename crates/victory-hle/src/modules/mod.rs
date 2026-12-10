@@ -27,6 +27,8 @@ pub mod lifecycle;
 pub mod media;
 #[cfg(windows)]
 pub mod net;
+#[cfg(windows)]
+pub mod frame_waits;
 pub mod read_stats;
 pub mod rpcrt4;
 pub mod speech;
@@ -88,6 +90,11 @@ pub(crate) fn all() -> Vec<HleModule> {
     #[cfg(windows)]
     if fidelityfx::serving() {
         all.push(fidelityfx::module());
+    }
+    // macOS port, diagnostics: the title's waits counted by place (off unless asked for).
+    #[cfg(windows)]
+    if frame_waits::on() {
+        all.push(frame_waits::module());
     }
     all
 }

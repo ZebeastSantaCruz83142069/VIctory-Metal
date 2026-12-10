@@ -12,7 +12,7 @@
 //! Mixed audio leaves through the host's WASAPI, which titles and
 //! middleware reach through COM like on PC. fmod's console build sets up
 //! the coprocessor inside `System_Create` and waits there for its first
-//! command to be acknowledged. Grand Theft Auto VI uses XMA contexts here;
+//! command to be acknowledged. The title uses XMA contexts here;
 //! its Opus audio goes through the decoder in `apu` (`xapu.dll`).
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -795,6 +795,8 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
+                    #[cfg(windows)]
+                    super::apu::promote_audio_thread("xma-decoder");
                     loop {
                         if xma().pump() {
                             // A 256-byte output block lasts 2.7 ms at 48 kHz

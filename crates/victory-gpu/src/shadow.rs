@@ -4,7 +4,7 @@
 //! on first use (system memory shaders may also write), and the ranges each
 //! submission reads (vertex, index and constant data, buffer views) are
 //! brought up to date from title memory before it runs: the 64 KiB pages
-//! the title wrote since they were last copied ([`crate::watch`]: read-only
+//! The title wrote since they were last copied ([`crate::watch`]: read-only
 //! guards and the runtime's reports), all of it where the memory is not the
 //! runtime's. A title GPU address inside the buffer is the same offset
 //! in its copy. Ranges shaders write go back to title memory after the
@@ -76,8 +76,7 @@ pub(crate) struct Shadow {
     /// the runtime's, copied whole each time).
     tracked: Option<crate::watch::Tracked>,
     /// Ranges shaders of a submission not yet copied back may be writing:
-    /// title memory there is older than the copy. mac (from notmytempo
-    /// shadow.rs `Flights::declare`, ryriiiigh): each counted once per
+    /// title memory there is older than the copy. mac: each counted once per
     /// submission that declared it (the count, the last submission), freed
     /// when the last of them is copied back ([`release_pending`]). Only the relay
     /// (`VICTORY_LANDER=2`) numbers submissions; elsewhere every count is 1,
@@ -243,8 +242,8 @@ impl Widened {
     }
 }
 
-/// Snapshot segments (offset, bytes), the pieces compared, and (mac: from
-/// VIctory-macOS #436, `VICTORY_SNAPSHOT_SPANS=1`) the same bytes as spans
+/// Snapshot segments (offset, bytes), the pieces compared, and (mac:
+/// `VICTORY_SNAPSHOT_SPANS=1`) the same bytes as spans
 /// that never copy what an earlier declaration took. A submission's snapshot
 /// uses one form: the one its first capture chose.
 #[derive(Default)]
@@ -255,7 +254,7 @@ struct Snapshot(Vec<(usize, Vec<u8>)>, std::collections::HashSet<usize>, crate::
 type Pending = std::collections::HashMap<(usize, usize), (u32, u64)>;
 
 /// Submission `by` declares `range`: counted once for it, however often it
-/// declares it (from notmytempo shadow.rs `Flights::declare`). `by` 0 (no
+/// declares it. `by` 0 (no
 /// relay) never counts twice: a set, as before.
 fn hold_pending(pending: &mut Pending, range: (usize, usize), by: u64) {
     pending
@@ -270,7 +269,7 @@ fn hold_pending(pending: &mut Pending, range: (usize, usize), by: u64) {
 }
 
 /// One submission that declared `range` is copied back: whether it was
-/// declared (from notmytempo shadow.rs `Flights::done`); freed only when no
+/// declared; freed only when no
 /// other submission still holds it.
 fn release_pending(pending: &mut Pending, range: (usize, usize)) -> bool {
     match pending.get_mut(&range) {
@@ -299,7 +298,7 @@ fn pooled(n: usize) -> Vec<u8> {
     taken.unwrap_or_else(|| Vec::with_capacity(n))
 }
 
-/// From VIctory-macOS #436: a warm buffer with room for `preferred` bytes
+/// A warm buffer with room for `preferred` bytes
 /// (to grow into), else one with room for `required`.
 pub(crate) fn pooled_preferring(required: usize, preferred: usize) -> Option<Vec<u8>> {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -561,7 +560,7 @@ impl Shadow {
             ONCE.call_once(|| {
                 tracing::warn!(
                     page = format_args!("{page:#x}"),
-                    "the title and translated shaders both wrote a page of title memory in one submission: the title's bytes kept (logged once)"
+                    "The title and translated shaders both wrote a page of title memory in one submission: the title's bytes kept (logged once)"
                 )
             });
             return 0;
@@ -912,7 +911,7 @@ impl Shadow {
             // (unguarded, still changed) is taken again now that it is
             // armed: guarded, and copied as it is now. Left so, the
             // copy-back would find it changed with nothing saved and keep
-            // the title's bytes over the shaders' (`prepare_marked`); and a
+            // The title's bytes over the shaders' (`prepare_marked`); and a
             // refresh of the range made before this arming may already be
             // done (refreshes go in batches). `lander::declare` waited for
             // a landing of this copy just before (with `VICTORY_LANDER=2`,
@@ -934,7 +933,7 @@ impl Shadow {
         let host =
             |a: usize, b: usize| unsafe { std::slice::from_raw_parts(self.data.add(a), b - a) };
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
-        // mac: from VIctory-macOS #436 (`VICTORY_SNAPSHOT_SPANS=1`): only the
+        // mac: `VICTORY_SNAPSHOT_SPANS=1`: only the
         // bytes no earlier declaration of the submission took are copied.
         // The form is chosen by the snapshot's first capture and kept until
         // copy-back empties it.
@@ -948,7 +947,7 @@ impl Shadow {
                 SNAPSHOTS[1].fetch_add(moved as u64, Ordering::Relaxed);
                 SNAPSHOTS[2].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
                 SNAPSHOTS[3].fetch_add(1, Ordering::Relaxed);
-                // As #436 counts it: moves on growth are snapshot traffic too.
+                // Moves on growth are snapshot traffic too.
                 #[cfg(feature = "diagnostics")]
                 {
                     crate::copystat::add(crate::copystat::C::SnapshotBytes, (copied + moved) as u64);
@@ -1014,7 +1013,7 @@ impl Shadow {
     /// title's threads write the same buffers while the GPU runs (its
     /// command memory shares the big GPU heap with what shaders write), and
     /// putting back the copy's older bytes there broke the title's own
-    /// records (a fence list read as -1, title+0x4e9b54a). Returns the bytes
+    /// records (a fence list read as -1). Returns the bytes
     /// written.
     pub(crate) fn copy_back(&self, address: usize, len: usize) -> usize {
         self.copy_back_or_not(address, len, true)
@@ -1248,7 +1247,7 @@ impl Shadow {
         // What goes back (address ranges), and the pages equal to title
         // memory once it has: written, then guarded, all at once (each
         // opening and guarding is a Wine call and a guard-lock round trip,
-        // ~1,000 pages a frame in #50's world).
+        // ~1,000 pages a frame in one world measured).
         // mac: with `VICTORY_COPY_BACK_SPLIT=1`, a long list of one copy's
         // pages is looked at, and then written, on several threads
         // ([`copy_back_split`]); else on this one, as before.
@@ -1504,12 +1503,12 @@ impl Shadow {
         self.tracked.as_ref().and_then(crate::watch::Tracked::bit)
     }
 
-    /// From ScarlettMac 4921b7e6: whether [`Shadow::update`] of
+    /// Whether [`Shadow::update`] of
     /// `[address, address + len)` would copy nothing and change nothing
     /// (`VICTORY_SYNC_EPOCH`, `crate::mac_switches::sync_epoch`): the copy is
     /// not aliased, the range is all tracked memory (an untracked part is
     /// copied whole at each use), no list declared that shaders write in it
-    /// (ScarlettMac's rule; `update` copies the same nothing there, kept to
+    /// (`update` copies the same nothing there, kept to
     /// stay strict), and no page of it is in the tracker's changed set
     /// ([`crate::watch::Tracked::unchanged`]), which is all `update` takes
     /// for tracked memory: then its take finds no run to copy, no unmapped
@@ -2116,7 +2115,7 @@ pub(crate) fn native_view_writes(memory: bool) -> Option<u64> {
 /// "Atomic locks") in the bitmaps made so far, after a submission the host
 /// GPU ended: a lane that held a lock when its shader was cut short never
 /// frees it, and every later atomic on that lock would wait out its bound
-/// and go on without it (#240). Returns how many were taken. No submission
+/// and go on without it. Returns how many were taken. No submission
 /// runs then, so no lane holds one.
 pub(crate) fn free_atomic_locks() -> usize {
     let dwords = (victory_shader::emit::VIEW_WRITES_BYTES / 4) as usize;
@@ -2145,7 +2144,7 @@ fn free_locks(words: &mut [u32]) -> usize {
 
 /// After a submission: how many lanes gave up waiting for a 64-bit
 /// atomic's lock since the last call and went on without it, so that their
-/// updates may be lost (`victory_shader::emit`, "Atomic locks"; #240). The
+/// updates may be lost (`victory_shader::emit`, "Atomic locks"). The
 /// counts are cleared.
 pub(crate) fn take_gave_up() -> u64 {
     let dwords = (victory_shader::emit::VIEW_WRITES_BYTES / 4) as usize;
@@ -3469,7 +3468,7 @@ struct Slice {
 /// Shared buffers for the copies of single views ([`exact`]): they are
 /// small (~2 KB on average) and come and go by the hundred a frame, and a
 /// buffer of their own each cost a kernel call to make and one to free on
-/// the title's threads and the submitting one (300-820 a frame), and 64 KiB
+/// The title's threads and the submitting one (300-820 a frame), and 64 KiB
 /// of memory each (~5,000 live).
 #[derive(Default)]
 struct Arena {
@@ -3893,8 +3892,8 @@ pub(crate) mod tests {
 
     /// After a submission the host GPU ended, every lock word of the
     /// emulated 64-bit atomics is free again, and the written pages and read
-    /// marks before them and the give-up count after them stay as they were
-    /// (#240). The count is taken once.
+    /// marks before them and the give-up count after them stay as they were.
+    /// The count is taken once.
     #[test]
     fn freeing_atomic_locks_keeps_pages_and_read_marks() {
         let dwords = (victory_shader::emit::VIEW_WRITES_BYTES / 4) as usize;
@@ -3942,8 +3941,8 @@ pub(crate) mod tests {
         copy.writing(p, len, false);
         // SAFETY: (all title reads and writes below) bytes of our pool.
         unsafe { title(PAGE + 20).write_volatile(0x55) };
-        assert!(copy.update(p + PAGE + 16, 16) > 0, "the title's write is copied");
-        assert_eq!(host(PAGE + 20), 0x55, "the title's constant reaches the copy");
+        assert!(copy.update(p + PAGE + 16, 16) > 0, "The title's write is copied");
+        assert_eq!(host(PAGE + 20), 0x55, "The title's constant reaches the copy");
         // The shaders run: one byte written. The title writes meanwhile.
         copy.write_host((p + 10) as u64, &[0xaa]);
         // SAFETY: a byte of our pool.
@@ -3952,7 +3951,7 @@ pub(crate) mod tests {
         // SAFETY: bytes of our pool.
         unsafe {
             assert_eq!(title(10).read_volatile(), 0xaa, "the shader's write goes back");
-            assert_eq!(title(PAGE + 20).read_volatile(), 0x66, "the title's later write stays");
+            assert_eq!(title(PAGE + 20).read_volatile(), 0x66, "The title's later write stays");
         }
         unregister(p, p as u64);
     }
@@ -4014,7 +4013,7 @@ pub(crate) mod tests {
         // SAFETY: (all title reads and writes below) bytes of our allocation.
         unsafe { title(PAGE + 20).write_volatile(0x55) };
         assert_eq!(copy.update(p + PAGE + 16, 16), 16, "the busy range is copied");
-        assert_eq!(host(PAGE + 20), 0x55, "the title's constant reaches the copy");
+        assert_eq!(host(PAGE + 20), 0x55, "The title's constant reaches the copy");
         copy.write_host((p + 10) as u64, &[0xaa]);
         assert_eq!(copy.copy_back(p, len), PAGE, "the shader's page goes back");
         // SAFETY: bytes of our allocation.
@@ -4031,7 +4030,7 @@ pub(crate) mod tests {
     /// that is not the runtime's): the pool is tracked and guarded; the
     /// plain allocation's bytes are copied at each use and never guarded,
     /// so a value the title keeps there reaches the copy, and again after
-    /// the title changes it.
+    /// The title changes it.
     #[test]
     fn bytes_off_the_runtimes_memory_are_copied_at_each_use() {
         use crate::watch::tests::{MEM_WRITE_WATCH, free};
@@ -4083,7 +4082,7 @@ pub(crate) mod tests {
         // SAFETY: as above.
         unsafe { word.write_volatile(0x5678) };
         copy.update(pool, len);
-        assert_eq!(copy.read_host(word as u64, 1), [0x5678], "the title's change reaches the copy");
+        assert_eq!(copy.read_host(word as u64, 1), [0x5678], "The title's change reaches the copy");
         assert_eq!(protection(pool), PAGE_READONLY, "the pool is guarded");
         assert_eq!(protection(plain), PAGE_READWRITE, "the plain allocation is not");
         unregister(pool, pool as u64);
@@ -4154,7 +4153,7 @@ pub(crate) mod tests {
         assert_eq!(
             copy.read_host(word as u64, 1),
             [0x90ab_cdef],
-            "the title's dword reaches the copy"
+            "The title's dword reaches the copy"
         );
         // SAFETY: as above.
         unsafe { word.write_volatile(0xfedc_ba09) };
@@ -4243,7 +4242,7 @@ pub(crate) mod tests {
         unregister(p, p as u64);
     }
 
-    /// From VIctory-macOS #436 (`VICTORY_SNAPSHOT_SPANS`): the same ranges
+    /// `VICTORY_SNAPSHOT_SPANS`: the same ranges
     /// as spans. No byte is captured twice, a range inside earlier ones
     /// captures nothing, and what the GPU wrote goes back once.
     #[test]
@@ -4284,7 +4283,7 @@ pub(crate) mod tests {
         unregister(p, p as u64);
     }
 
-    /// From VIctory-macOS #436, on untracked memory with spans: a refresh
+    /// On untracked memory with spans: a refresh
     /// that crosses an earlier span updates the baseline of both busy
     /// declarations, so the title's constant is not taken for a GPU write
     /// and a title write after the refresh is not undone.
@@ -4310,7 +4309,7 @@ pub(crate) mod tests {
         // SAFETY: (all title reads and writes below) bytes of our allocation.
         unsafe { title(PAGE + 20).write_volatile(0x55) };
         assert_eq!(copy.update(p + PAGE + 16, 16), 16, "the busy range is copied");
-        assert_eq!(host(PAGE + 20), 0x55, "the title's constant reaches the copy");
+        assert_eq!(host(PAGE + 20), 0x55, "The title's constant reaches the copy");
         copy.write_host((p + 10) as u64, &[0xaa]);
         // SAFETY: as above; the title writes again after the refresh.
         unsafe { title(PAGE + 20).write_volatile(0x66) };
@@ -4326,7 +4325,7 @@ pub(crate) mod tests {
         crate::watch::tests::free(p);
     }
 
-    /// From ScarlettMac 4921b7e6 (`VICTORY_SYNC_EPOCH`): a range is
+    /// `VICTORY_SYNC_EPOCH`: a range is
     /// [`Shadow::synced`] only while [`Shadow::update`] of it would copy
     /// nothing. A page the title wrote, a kernel write under way, and a
     /// range shaders may write each make it due; a refresh or a copy-back
@@ -4367,7 +4366,7 @@ pub(crate) mod tests {
         copy.writing(p, len, false);
         assert!(!copy.synced(p, len), "a range shaders may write");
         copy.copy_back(p, len);
-        assert!(copy.synced(p, len), "the title's again once its shaders are done");
+        assert!(copy.synced(p, len), "The title's again once its shaders are done");
         assert_eq!(copy.update(p, len), 0);
         // Outside the copy, nothing is synced.
         assert!(!copy.synced(p + len, 8));
@@ -4654,7 +4653,7 @@ pub(crate) mod tests {
         Shadow::new(buffer, data, gpu, start, len)
     }
 
-    /// mac (`VICTORY_WIDENED_IN_PLACE=1`, from VIctory-macOS #520): the
+    /// mac (`VICTORY_WIDENED_IN_PLACE=1`): the
     /// world's lists keep tens of thousands of widened writes and meet
     /// hundreds of barriers a frame. In place, each barrier takes the writes
     /// since the last one into the list's history without copying it, and
@@ -4744,7 +4743,7 @@ pub(crate) mod tests {
         assert!(histories[0].contains(&(0x20_0400, 16)) && histories[0].contains(&(0x20_0800, 0x100)));
     }
 
-    /// From VIctory-macOS #586 (f89b086e): a shader writes the copy a
+    /// A shader writes the copy a
     /// widened view is patched from earlier in the same list, a UAV barrier
     /// between. With `VICTORY_WIDENED_COPY_SOURCE` on, the patch's copy out
     /// of that copy takes what the shader wrote. A UAV barrier orders UAV
@@ -4963,7 +4962,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         // SAFETY: a live D3D12 buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let copy = Shadow::new(buffer, data, gpu, start as u64, len as u64);
-        assert!(copy.marked(), "the title allocation is tracked");
+        assert!(copy.marked(), "The title allocation is tracked");
         // SAFETY: a private allocation of four pages, untouched by the GPU.
         unsafe { (base as *mut u8).write_bytes(0x11, 4 * PAGE) };
         copy.update(start, len);
@@ -5005,7 +5004,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         // SAFETY: a live D3D12 buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let copy = Shadow::new(buffer, data, gpu, start as u64, len as u64);
-        assert!(copy.tracker().is_some(), "the title allocation is tracked");
+        assert!(copy.tracker().is_some(), "The title allocation is tracked");
         // Bytes that differ from those 32 bytes on.
         for i in 0..2 * PAGE {
             // SAFETY: a private allocation of two pages, untouched by the GPU.
@@ -5103,7 +5102,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             let before = counts();
             copy.copy_back_marked(&[page(0)]);
             assert_eq!(since(before, counts()), [1, 0, 0, 0, 0, 0, 0, 0, 0, 1], "lost");
-            assert_eq!((peek(page(0) + 30), peek(page(0) + 60)), (0x11, 0xc0), "the title's write is gone");
+            assert_eq!((peek(page(0) + 30), peek(page(0) + 60)), (0x11, 0xc0), "The title's write is gone");
             assert_eq!(peek(page(2) + 30), 0x32, "page 2, not marked again, keeps it");
             assert_eq!(copy.copy_back(base, len), 0, "nothing kept to compare");
             drop(copy);
@@ -5175,7 +5174,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             let before = counts();
             copy.copy_back_marked(&[page(0)]);
             assert_eq!(since(before, counts()), [1, 0, 0, 0, 0, 0, 0, 0, 0, 1], "lost");
-            assert_eq!(peek(page(0) + 30), 0x11, "the title's write is gone");
+            assert_eq!(peek(page(0) + 30), 0x11, "The title's write is gone");
         }
         // Computed addresses.
         copy.write_host((page(3) + 70) as u64, &[0xd0]);
@@ -5197,7 +5196,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             copy.write_host((page(3) + 100) as u64, &[0xe0]);
             assert_eq!(copy.copy_back_page(page(3)), PAGE);
             assert_eq!(since(before, counts()), [0, 0, 0, 0, 0, 0, 1, 0, 0, 1], "lost");
-            assert_eq!(peek(page(3) + 90), 0x11, "the title's write is gone");
+            assert_eq!(peek(page(3) + 90), 0x11, "The title's write is gone");
             copy.write_host((page(2) + 10) as u64, &[0xf0]);
             assert_eq!(copy.copy_back_page(page(2)), PAGE);
             assert_eq!(since(before, counts()), [0, 0, 0, 0, 0, 0, 2, 0, 0, 1], "no race");
@@ -5290,7 +5289,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert_eq!(copy.copy_back(p, len), 0, "the shaders wrote nothing");
         // Idle now: the title's write is taken early, once.
         assert!(copy.idle());
-        assert!(copy.update_early(p, len).is_some_and(|n| n > 0), "the title's page is copied");
+        assert!(copy.update_early(p, len).is_some_and(|n| n > 0), "The title's page is copied");
         assert_eq!(in_copy(20), 0x55);
         assert_eq!(copy.update_early(p, len), Some(0));
         assert_eq!(copy.update(p, len), 0, "the refresh proper finds it done");
@@ -5301,7 +5300,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         unsafe { *bits.add(base / 32) |= 1 << (base % 32) };
         copy_back_marks(&[], false);
         // SAFETY: a byte of our pool.
-        assert_eq!(unsafe { title(10).read_volatile() }, 0, "the title's bytes are kept");
+        assert_eq!(unsafe { title(10).read_volatile() }, 0, "The title's bytes are kept");
         assert!(!copy.clean(), "the copy takes the page again");
         forget_early();
         drop(quiet);

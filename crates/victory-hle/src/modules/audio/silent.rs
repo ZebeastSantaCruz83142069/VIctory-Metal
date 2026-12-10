@@ -5,7 +5,7 @@
 //! endpoint and activates an `ISpatialAudioClient` on it. With no active
 //! endpoint its output setup never allocates buffers and returns holding a
 //! lock, so the audio thread never drains the title's command streams and
-//! the title's audio-thread assert fires. A console always has an output.
+//! The title's audio-thread assert fires. A console always has an output.
 //!
 //! `CoCreateInstance` is ours. Everything but the device enumerator goes to
 //! the host unchanged, and so does an enumerator that reports an active
@@ -73,7 +73,7 @@ const STATIC_OBJECTS: i32 = AudioObjectType_FrontLeft.0
 const DYNAMIC_OBJECTS: u32 = 111;
 
 /// The silent device's id, stable between runs.
-const DEVICE_ID: &str = "{0.0.0.00000000}.{76696374-6f72-7953-696c-656e74000000}";
+const DEVICE_ID: &str = "{0.0.0.00000000}.{77696e6d-6163-5369-6c65-6e7400000000}";
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())

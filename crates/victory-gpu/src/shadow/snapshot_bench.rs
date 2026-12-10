@@ -1,4 +1,4 @@
-//! From VIctory-macOS #436 (82587a26): capture time for repeated
+//! Capture time for repeated
 //! declarations on one 64 MiB shadow, with segments (the default) and with
 //! spans (`VICTORY_SNAPSHOT_SPANS`). Run this test alone, in release, under
 //! Wine, with `--ignored --nocapture --test-threads=1`.

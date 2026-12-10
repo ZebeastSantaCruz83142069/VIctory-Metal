@@ -7,11 +7,16 @@
 //! zero-copy via `MTLResidencySet` / shared `MTLHeap`s, and command lists
 //! stream directly into Metal command buffers and `CAMetalLayer`.
 
-mod bridge;
+pub(crate) mod bridge;
 pub(crate) mod format;
+pub(crate) mod governor;
 pub(crate) mod memory;
+pub(crate) mod mipcard;
 pub(crate) mod pages;
+pub(crate) mod poolheap;
 pub(crate) mod queue;
+// `VICTORY_METAL_RT`: Metal acceleration structures beside the console's.
+pub(crate) mod rt;
 pub(crate) mod stream;
 pub(crate) mod texture;
 #[cfg(test)]
@@ -24,8 +29,8 @@ use std::time::{Duration, Instant};
 #[cfg(all(test, victory_dxc_metal))]
 use bridge::RegionArgs;
 use bridge::{
-    Bridge, Call, InitArgs, LayerArgs, NewBufferArgs, PipelineArgs, PresentArgs, ReleaseArgs, SubmitArgs, WaitArgs,
-    WrapArgs,
+    Bridge, Call, InitArgs, LayerArgs, NewBufferArgs, PanelArgs, PipelineArgs, PresentArgs, ReleaseArgs, SubmitArgs,
+    WaitArgs, ResidentArgs, WrapArgs,
 };
 pub(crate) use bridge::{DepthArgs, SamplerArgs, TextureArgs, VertexInput, ViewArgs, blend_word};
 pub(crate) use stream::{Handle, Stream};
@@ -48,10 +53,16 @@ pub(crate) struct Metal {
     presenting: Mutex<Presenting>,
 }
 
+static METAL: OnceLock<Option<Metal>> = OnceLock::new();
+
+/// The Metal backend if it has been made already (input's mouse look asks without making it).
+pub(crate) fn made() -> Option<&'static Metal> {
+    METAL.get()?.as_ref()
+}
+
 /// The Metal backend, made on first use; `None` when the bridge or the
 /// device is missing (said once, with why).
 pub(crate) fn metal() -> Option<&'static Metal> {
-    static METAL: OnceLock<Option<Metal>> = OnceLock::new();
     METAL
         .get_or_init(|| match make() {
             Ok(metal) => Some(metal),
@@ -190,6 +201,25 @@ impl Metal {
         (a.ok != 0).then_some(Wrapped { handle: a.handle, gpu: a.gpu })
     }
 
+    /// As [`Metal::wrap`], but the buffer is not resident: nothing the GPU
+    /// does may reach it before [`Metal::make_resident`] and the submission
+    /// after it. Its pages are not wired until then.
+    pub(crate) fn wrap_deferred(&self, va: *const u8, len: usize) -> Option<Wrapped> {
+        let mut a = WrapArgs { va: va as u64, len: len as u64, ok: 2, ..Default::default() };
+        // SAFETY: the entry's struct; the memory is the caller's to share.
+        unsafe { self.bridge.call(Call::Wrap, &mut a) };
+        (a.ok != 0).then_some(Wrapped { handle: a.handle, gpu: a.gpu })
+    }
+
+    /// Makes a buffer of [`Metal::wrap_deferred`] resident, and returns
+    /// when it is (the set committed and asked to be resident): work the
+    /// GPU already has may reach it at once. One that is resident stays so.
+    pub(crate) fn make_resident(&self, handle: Handle) {
+        let mut a = ResidentArgs { handle };
+        // SAFETY: the entry's struct; the handle is a live buffer's.
+        unsafe { self.bridge.call(Call::Resident, &mut a) };
+    }
+
     /// Allocates a shared, untracked Metal buffer of `len` zeroed bytes,
     /// resident until released (directly or via its owning heap).
     pub(crate) fn new_buffer(&self, len: usize) -> Option<SharedBuffer> {
@@ -201,6 +231,40 @@ impl Metal {
             gpu: a.gpu,
             cpu: a.cpu as usize,
         })
+    }
+
+    /// As [`Metal::new_buffer`], but the buffer is of its own (in no heap)
+    /// and not resident: nothing the GPU does may reach it before
+    /// [`Metal::make_resident`]. A page of it nothing writes does not exist
+    /// until then (`VICTORY_METAL_ALIAS_LAZY`).
+    pub(crate) fn new_buffer_deferred(&self, len: usize) -> Option<SharedBuffer> {
+        let mut a = NewBufferArgs { len: len as u64, ok: 2, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::NewBuffer, &mut a) };
+        (a.ok != 0 && a.cpu != 0).then_some(SharedBuffer {
+            handle: a.handle,
+            gpu: a.gpu,
+            cpu: a.cpu as usize,
+        })
+    }
+
+    /// `VICTORY_METAL_RT`: the device's sizes of the structures `descs` describe, written into
+    /// them; false on a device with no ray tracing. One call for a title call's structures.
+    pub(crate) fn structure_sizes(&self, descs: &mut [bridge::RtDesc]) -> bool {
+        let mut a = bridge::StructureArgs { op: 0, count: descs.len() as u64, descs: descs.as_mut_ptr() as u64, ..Default::default() };
+        // SAFETY: the entry's struct; the descriptions and the geometry words they name live
+        // through the call.
+        unsafe { self.bridge.call(Call::Structure, &mut a) };
+        a.ok != 0
+    }
+
+    /// `VICTORY_METAL_RT`: a Metal acceleration structure of `size` bytes, resident until
+    /// released; its resource ID is what an indirect instance names it by.
+    pub(crate) fn structure(&self, size: u64) -> Option<Object> {
+        let mut a = bridge::StructureArgs { op: 1, size, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::Structure, &mut a) };
+        (a.ok != 0).then_some(Object { handle: a.handle, resource_id: a.resource_id })
     }
 
     /// Releases a handle the library handed out.
@@ -301,7 +365,9 @@ impl Metal {
         let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, ..Default::default() };
         // SAFETY: the entry's struct; the stream and its argument bytes
         // outlive the call (the library copies arguments as it encodes).
+        let began = Instant::now();
         unsafe { self.bridge.call(Call::Submit, &mut a) };
+        SUBMIT_ALL_NS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if a.ok == 0 { Err(a.bad) } else { Ok(a.serial) }
     }
 
@@ -311,7 +377,9 @@ impl Metal {
         let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, ..Default::default() };
         // SAFETY: the entry's struct; the words and the argument bytes they
         // point at outlive the call.
+        let began = Instant::now();
         unsafe { self.bridge.call(Call::Submit, &mut a) };
+        SUBMIT_ALL_NS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if a.ok == 0 { Err(a.bad) } else { Ok(a.serial) }
     }
 
@@ -399,6 +467,101 @@ struct Presenting {
     cpu_ns: u64,
     since: Option<Instant>,
     size: (u64, u64),
+    /// The frame before's present, the longest frame and the frames longer
+    /// than [`hitch_ms`] since the last report, and what the pipelines made
+    /// and the wraps counted at the frame before (for a long frame's line).
+    last: Option<Instant>,
+    worst_ns: u64,
+    hitches: u32,
+    before: ([u64; 4], usize),
+    /// At the frame before: the guard lock's waits (us), and the bridge's
+    /// submit, the GPU's busy and the uploads' time (ns), all since the start.
+    clocks: [u64; 4],
+    /// The GPU's busy time since the start, summed from [`GPU_NS`] (which
+    /// the frame line resets), and what that showed at the frame before.
+    gpu_all: u64,
+    gpu_seen: u64,
+    /// Frames since the last report done with `VICTORY_METAL_CLEAN_VERIFY`'s fast checks.
+    fast_verify_frames: u64,
+}
+
+/// mac, diagnostics: `VICTORY_METAL_HITCH_MS=<n>` (off unless set) writes a
+/// line for every frame longer than `n` ms, with the pipelines made and the
+/// memory wrapped during it, so that what stands near it in the log (a
+/// shader translated, a texture made again, a storage burst) can be read
+/// against it. The frame line always has the window's longest frame
+/// (`worst_ms`), and with the switch the count of such frames (`hitches`).
+/// The time in the bridge's submit calls, never reset: for a long frame's
+/// line (`VICTORY_METAL_HITCH_MS`) to take the difference of.
+static SUBMIT_ALL_NS: AtomicU64 = AtomicU64::new(0);
+
+/// When the last frame was presented, in nanoseconds since [`epoch`] (0: none yet).
+static LAST_PRESENT_NS: AtomicU64 = AtomicU64::new(0);
+
+fn epoch() -> Instant {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+/// mac, diagnostics: `VICTORY_METAL_HITCH_STACKS=<n>` (off unless set; with
+/// `VICTORY_METAL_HITCH_MS`) has `dump` called while a frame is overdue, at
+/// most `n` times in a run: every thread's stack at the moment the title
+/// stands still, which a line written after the frame cannot give. Only
+/// where frames came at 12 a second or more before it (not while loading).
+/// A stall observer (given the loader's `dump_stacks`) does the same for a
+/// title that stops for good.
+pub(crate) fn watch_hitches(dump: fn()) {
+    let most: u32 = std::env::var("VICTORY_METAL_HITCH_STACKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+    let limit = hitch_ms();
+    if limit == 0 {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("victory hitch watch".into()).spawn(move || {
+        let (mut dumped, mut seen) = (0u32, 0u64);
+        // A title that stops for good (with `VICTORY_METAL_HITCH_MS` alone):
+        // the stacks once when no frame has come for `FROZEN_S` seconds and
+        // once more `FROZEN_S` later, to tell threads that wait for each
+        // other from ones that are slow; at most `FREEZES` such stops a run.
+        const FROZEN_S: u64 = 5;
+        const FREEZES: u32 = 2;
+        let (mut freezes, mut frozen_at, mut frozen_dumps) = (0u32, 0u64, 0u64);
+        loop {
+            std::thread::sleep(Duration::from_millis(10));
+            let last = LAST_PRESENT_NS.load(Ordering::Relaxed);
+            let usual = FRAME_NS.load(Ordering::Relaxed);
+            if last == 0 || usual == 0 || usual > 83_000_000 {
+                continue;
+            }
+            let overdue = (epoch().elapsed().as_nanos() as u64).saturating_sub(last);
+            if frozen_at != last {
+                (frozen_at, frozen_dumps) = (last, 0);
+            }
+            if freezes < FREEZES && frozen_dumps < 2 && overdue >= (frozen_dumps + 1) * FROZEN_S * 1_000_000_000 {
+                frozen_dumps += 1;
+                if frozen_dumps == 2 {
+                    freezes += 1;
+                }
+                eprintln!(
+                    "VIctory: no frame for {} s, dump {frozen_dumps} of 2 (VICTORY_METAL_HITCH_MS); every thread's stack follows",
+                    overdue / 1_000_000_000
+                );
+                dump();
+                eprintln!("VIctory: frozen, dump {frozen_dumps}: stacks done");
+            }
+            if dumped < most && last != seen && overdue >= limit * 1_000_000 {
+                seen = last;
+                dumped += 1;
+                eprintln!("VIctory: hitch {dumped} of {most}: no frame for {} ms (VICTORY_METAL_HITCH_STACKS); every thread's stack follows", overdue / 1_000_000);
+                dump();
+                eprintln!("VIctory: hitch {dumped}: stacks done");
+            }
+        }
+    });
+}
+
+fn hitch_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| std::env::var("VICTORY_METAL_HITCH_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
 /// How often the frame line is written.
@@ -413,6 +576,101 @@ static FRAME_NS: AtomicU64 = AtomicU64::new(0);
 static HAS_LAYER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 impl Metal {
+    /// mac: gives the bridge the layer's own panels that changed
+    /// (`crate::overlay::mac`), drawn for a drawable of `size` (the last
+    /// present's), and the options the settings menu asked for
+    /// (`crate::live`). On the presenting thread, under its lock.
+    fn panels(&self, size: (u64, u64)) {
+        for (slot, value) in crate::live::take() {
+            let mut args = PanelArgs { op: 2, slot, value, ..Default::default() };
+            // SAFETY: the entry's struct.
+            unsafe { self.bridge.call(Call::Panel, &mut args) };
+            crate::live::answered(slot, args.value, args.ok != 0);
+        }
+        for change in crate::overlay::mac::changes(size.0 as u32, size.1 as u32) {
+            let mut args = match &change.picture {
+                Some((width, height, pixels, inset)) => PanelArgs {
+                    op: 0,
+                    slot: change.place,
+                    width: u64::from(*width),
+                    height: u64::from(*height),
+                    pitch: u64::from(*width) * 4,
+                    pixels: pixels.as_ptr() as u64,
+                    place: change.place,
+                    inset: u64::from(*inset),
+                    ..Default::default()
+                },
+                None => PanelArgs { op: 1, slot: change.place, ..Default::default() },
+            };
+            // SAFETY: the entry's struct; the pixels live until the call
+            // returns, and the bridge copies them into its texture.
+            unsafe { self.bridge.call(Call::Panel, &mut args) };
+        }
+    }
+
+    /// The mouse look's input since the last call (`bridge::PollMouseArgs`); `None` until the window's monitor
+    /// is in.
+    pub(crate) fn poll_mouse(&self) -> Option<bridge::PollMouseArgs> {
+        let mut a = bridge::PollMouseArgs::default();
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::PollMouse, &mut a) };
+        (a.ok != 0).then_some(a)
+    }
+
+    /// The device's memory now (`governor`): `target` is what the layer
+    /// aims to stay under, 0 for none; with `detail` the pools are counted.
+    pub(crate) fn memory(&self, target: u64, detail: bool) -> bridge::MemoryArgs {
+        let mut args = bridge::MemoryArgs { target, detail: u64::from(detail), ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::Memory, &mut args) };
+        args
+    }
+
+    /// The size and alignment a private texture of `desc` takes in a heap
+    /// (`poolheap`); `None` for one a heap cannot hold.
+    pub(crate) fn heap_texture_size(&self, desc: &TextureArgs) -> Option<(u64, u64)> {
+        let mut a = Self::placed_args(0, desc);
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::Placed, &mut a) };
+        (a.ok != 0 && a.align != 0).then_some((a.size, a.align))
+    }
+
+    /// A private placement heap of `size` bytes, resident until released
+    /// (`poolheap`): its handle and the size it was made with.
+    pub(crate) fn placement_heap(&self, size: u64) -> Option<(Handle, u64)> {
+        let mut a = bridge::PlacedArgs { op: 1, size, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::Placed, &mut a) };
+        (a.ok != 0).then_some((a.handle, a.size))
+    }
+
+    /// A texture of `desc` in placement heap `heap` at `offset` (on the
+    /// alignment [`Metal::heap_texture_size`] gives, its size inside the
+    /// heap): it shares memory with every texture of the heap its range
+    /// meets.
+    pub(crate) fn placed_texture(&self, heap: Handle, offset: u64, desc: &TextureArgs) -> Option<Object> {
+        let mut a = bridge::PlacedArgs { heap, offset, ..Self::placed_args(2, desc) };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::Placed, &mut a) };
+        (a.ok != 0).then_some(Object { handle: a.handle, resource_id: a.resource_id })
+    }
+
+    fn placed_args(op: u64, d: &TextureArgs) -> bridge::PlacedArgs {
+        bridge::PlacedArgs {
+            op,
+            kind: d.kind,
+            format: d.format,
+            width: d.width,
+            height: d.height,
+            depth: d.depth,
+            layers: d.layers,
+            levels: d.levels,
+            samples: d.samples,
+            usage: d.usage,
+            ..Default::default()
+        }
+    }
+
     /// Whether the window's Metal layer has already been attached.
     pub(crate) fn has_layer(&self) -> bool {
         HAS_LAYER.load(Ordering::Acquire)
@@ -426,13 +684,69 @@ impl Metal {
             return;
         }
         HAS_LAYER.store(true, Ordering::Release);
-        let mut args = PresentArgs { frame, refit: u64::from(frame % REFIT == 0), texture, overlay, ..Default::default() };
+        // The settings menu's panel and what it changed, ahead of the present that shows them.
+        if crate::overlay::mac::wanted() || crate::live::pending() {
+            self.panels(p.size);
+        }
+        // `VICTORY_METAL_RT`: its counters' line, once a second.
+        rt::tick();
+        // `VICTORY_HEAP_PROFILE`: its lines, every ten seconds.
+        crate::heapprof::tick();
+        let mut args = PresentArgs {
+            frame,
+            refit: u64::from(frame % REFIT == 0),
+            texture,
+            overlay,
+            pipes_left: crate::pipeline::making(),
+            pipes_done: crate::pipeline::made_so_far(),
+            ..Default::default()
+        };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Present, &mut args) };
         let now = Instant::now();
+        LAST_PRESENT_NS.store(now.duration_since(epoch()).as_nanos().max(1) as u64, Ordering::Relaxed);
         let since = *p.since.get_or_insert(now);
         p.frames += 1;
         p.cpu_ns += args.cpu_ns;
+        p.fast_verify_frames += u64::from(texture::advance_verify_mode(now).unwrap_or(false));
+        if let Some(last) = p.last.replace(now) {
+            let took = (now - last).as_nanos() as u64;
+            p.worst_ns = p.worst_ns.max(took);
+            let limit = hitch_ms();
+            if limit != 0 {
+                let made = crate::pipeline::metal::made();
+                let wraps = memory::counts().1;
+                let gpu = GPU_NS.load(Ordering::Relaxed);
+                p.gpu_all += if gpu >= p.gpu_seen { gpu - p.gpu_seen } else { gpu };
+                p.gpu_seen = gpu;
+                let clocks = [
+                    crate::watch::guard_waited_us() * 1000,
+                    SUBMIT_ALL_NS.load(Ordering::Relaxed),
+                    p.gpu_all,
+                    queue::upload_all_ns(),
+                ];
+                if took >= limit * 1_000_000 {
+                    p.hitches += 1;
+                    let new: [u64; 4] = std::array::from_fn(|i| made[i].saturating_sub(p.before.0[i]));
+                    let ms = |i: usize| clocks[i].saturating_sub(p.clocks[i]) as f64 / 1e6;
+                    // What stood in the frame: the guard lock's waits are all
+                    // threads' together, so they can pass the frame's length.
+                    tracing::info!(
+                        frame,
+                        ms = format_args!("{:.0}", took as f64 / 1e6),
+                        guard_wait_ms = format_args!("{:.0}", ms(0)),
+                        submit_ms = format_args!("{:.0}", ms(1)),
+                        gpu_ms = format_args!("{:.0}", ms(2)),
+                        upload_ms = format_args!("{:.0}", ms(3)),
+                        new_pipelines = ?new,
+                        new_wraps = wraps as i64 - p.before.1 as i64,
+                        "metal hitch: a frame longer than VICTORY_METAL_HITCH_MS"
+                    );
+                }
+                p.before = (made, wraps);
+                p.clocks = clocks;
+            }
+        }
         if args.ok != 0 {
             p.size = (args.width, args.height);
         }
@@ -442,8 +756,13 @@ impl Metal {
             let seconds = elapsed.as_secs_f64();
             FRAME_NS.store((seconds * 1e9 / frames) as u64, Ordering::Relaxed);
             let gpu_ms = GPU_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+            p.gpu_seen = 0;
             let upload_ms = queue::take_upload_ns() as f64 / 1e6 / frames;
             let (bytes, wraps, ..) = memory::counts();
+            let (pinned, buried, grave) = memory::held();
+            let (physical, physical_bytes) = crate::alias::metal_physical_live();
+            let (shadows, shadow_bytes, shadow_data) = crate::descriptor::metal::shadow_typed_live();
+            let (unmap_waits, unmap_wait_ms) = memory::take_unmap_waits();
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
             tracing::info!(
@@ -456,12 +775,150 @@ impl Metal {
                 drawable = format_args!("{}x{}", p.size.0, p.size.1),
                 wrapped_mib = bytes >> 20,
                 wraps,
+                physical,
+                physical_mib = physical_bytes >> 20,
+                pinned,
+                buried,
+                grave,
+                shadows,
+                shadow_mib = shadow_bytes >> 20,
+                shadow_data_mib = shadow_data >> 20,
+                unmap_waits,
+                unmap_wait_ms = format_args!("{unmap_wait_ms:.0}"),
                 pipelines = ?crate::pipeline::metal::made(),
                 gpu_errors = self.errors(),
                 completed = self.completed(),
+                worst_ms = format_args!("{:.0}", p.worst_ns as f64 / 1e6),
+                hitches = p.hitches,
+                held_poll = queue::take_poll_runs(),
+                skipped = crate::pipeline::take_pending_skips(),
                 "metal frame summary"
             );
+            if let Some(line) = crate::exception_sites::line(frames) {
+                tracing::info!("{line}");
+                // With it, the guard lock's waits and the protection calls a frame, as the D3D12 host's frame line has them.
+                tracing::info!("guards{}", crate::watch::frame_line(frames));
+            }
+            // Slots written from a kept entry a frame (`VICTORY_METAL_VIEW_CACHE`; nothing without it).
+            let (cache_hits, cache_misses) = crate::descriptor::metal::take_view_cache_counts();
+            if cache_hits + cache_misses != 0 {
+                tracing::info!(
+                    hits = format_args!("{:.0}", cache_hits as f64 / frames),
+                    made = format_args!("{:.0}", cache_misses as f64 / frames),
+                    "metal view cache: slots a frame written from a kept entry, and slots that made theirs"
+                );
+            }
+            // Frames with the fast checks, zero pages found by comparison and upload plans skipped
+            // a report (`VICTORY_METAL_CLEAN_VERIFY`; nothing without it).
+            if texture::clean_verify_set() {
+                let (zero_page_hits, clean_plan_skips) = texture::take_verify_hits();
+                tracing::info!(
+                    verify_frames = p.frames,
+                    fast_verify_frames = p.fast_verify_frames,
+                    zero_page_hits,
+                    clean_plan_skips,
+                    "metal clean verify: frames with the fast checks, zero pages compared, upload plans skipped"
+                );
+            }
+            p.fast_verify_frames = 0;
+            // Sweeps of the placed view cache's shards a frame, and their CPU time a frame
+            // (`VICTORY_METAL_PLACED_CACHE`; the time with `VICTORY_METAL_STATS`; nothing without sweeps).
+            let (placed_sweeps, placed_sweep_ns) = crate::descriptor::metal::take_placed_sweeps();
+            if placed_sweeps != 0 {
+                tracing::info!(
+                    sweeps = format_args!("{:.2}", placed_sweeps as f64 / frames),
+                    sweep_ms = format_args!("{:.3}", placed_sweep_ns as f64 / 1e6 / frames),
+                    "metal placed view cache: shard sweeps a frame and their CPU time a frame"
+                );
+            }
+            // Entries the GPU wrote after uploads, and copies bound again whose memory may
+            // have changed (`VICTORY_METAL_LATE_ENTRIES`; nothing without it).
+            if crate::descriptor::metal::late_entries() {
+                tracing::info!(
+                    late_entries = format_args!("{:.1}", crate::descriptor::metal::take_late_writes() as f64 / frames),
+                    stale_binds = format_args!("{:.1}", texture::take_stale_binds() as f64 / frames),
+                    "metal late entries: slot entries a frame written by the GPU after an upload, and copies a frame bound again while changed"
+                );
+            }
+            // mac: streamed chunks final from placement to release (`VICTORY_FINAL_RANGES`), and what the
+            // title's stream pool holds (`VICTORY_STREAM_CENSUS`); nothing without them.
+            crate::streamed::census_line(p.frames.max(1) as u64);
+            crate::pager::line(frames);
+            if let Some(line) = texture::finals_line(frames) {
+                tracing::info!("{line}");
+            }
+            // mac: 4 KiB pages opened beside trackers' bytes (`VICTORY_WATCH_SUBPAGES`; nothing without it).
+            if let Some(line) = crate::watch::subpages_line(frames) {
+                tracing::info!("{line}");
+            }
+            // mac: guarded pages and write faults by what holds the page (`VICTORY_NMT_PAGES`; nothing without it).
+            crate::nmt_pages::log(frames);
+            // mac: the same by the kind of memory the title asked for (`VICTORY_MEMORY_KINDS`; nothing without it).
+            crate::memory_kinds::log(frames);
+            // mac: pages left open for the title's every-frame writes (`VICTORY_HOT_OPEN`; nothing without it).
+            crate::hot_pages::log(frames);
+            memory::zero_scan(frame);
+            {
+                let [calls, read, textures, buffers] = crate::list::metal::barrier_group_counts();
+                if read != 0 {
+                    tracing::info!(
+                        frame,
+                        calls,
+                        read,
+                        textures,
+                        buffers,
+                        "metal barrier groups (VICTORY_METAL_BARRIER_GROUPS): calls, those read as about the textures they name, and their texture and buffer records"
+                    );
+                }
+            }
+            if memory::lazy_residency() {
+                let [steps, used, used_bytes, bytes] = memory::lazy_counts();
+                tracing::info!(
+                    frame,
+                    steps,
+                    used,
+                    mib = bytes >> 20,
+                    resident_mib = used_bytes >> 20,
+                    "metal lazy residency (VICTORY_METAL_LAZY_RESIDENCY): steps of large title commits, and those made resident because something used them"
+                );
+            }
+            if hitch_ms() != 0 {
+                // Each wrap that is a buffer of its own is an allocation the
+                // residency set must take in before the next submission runs.
+                let made = memory::take_wrap_counts();
+                let part = |i: usize| format!("{}/{:.1}", made[i].0, made[i].1 as f64 / 1048576.0);
+                tracing::info!(
+                    frame,
+                    commits = part(0),
+                    mapped_views = part(1),
+                    lists = part(2),
+                    others = part(3),
+                    slices = part(4),
+                    "metal wraps made since the last line (calls/MiB): buffers of their own by who asked, and slices of a section"
+                );
+                let now = memory::wrapped_by_kind();
+                let part = |i: usize| format!("{}/{:.0}", now[i].0, now[i].1 as f64 / 1048576.0);
+                tracing::info!(
+                    frame,
+                    own_buffers = part(0),
+                    slices = part(1),
+                    spans_own = part(2),
+                    spans_shared = part(3),
+                    "metal memory wrapped now (count/MiB): buffers of their own over title memory, slices of a section, spans"
+                );
+                let spans = memory::take_span_counts();
+                let part = |i: usize| format!("{}/{:.1}", spans[i].0, spans[i].1 as f64 / 1048576.0);
+                tracing::info!(
+                    frame,
+                    never = part(0),
+                    within_8_frames = part(1),
+                    within_120 = part(2),
+                    longer_ago = part(3),
+                    "metal spans made as buffers since the last line (calls/MiB), by when the same physical pages were last spanned"
+                );
+            }
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
+            (p.worst_ns, p.hitches) = (0, 0);
         }
     }
 

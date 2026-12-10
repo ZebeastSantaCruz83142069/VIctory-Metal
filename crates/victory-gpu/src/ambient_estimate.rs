@@ -1,6 +1,5 @@
 //! A stand-in for the indirect light the title traces rays for, estimated
-//! from the frame itself: avatarmanz's (`victory-gpu/src/ambient.rs` in
-//! VIctory-7900XTX at 9576c45f, after beloooo's constant). On with
+//! from the frame itself. On with
 //! `VICTORY_AMBIENT=estimate` (or `estimate:<share>`), beside the constant
 //! stand-in of `crate::ambient` (`VICTORY_AMBIENT=1`), which it leaves as it
 //! is; off, nothing here runs.
@@ -11,13 +10,13 @@
 //! lamps by itself:
 //!
 //! - The title keeps the light its visible surfaces send out, for its own
-//!   screen traces (`CS_CacheScreenSpaceRadiance`, an R11G11B10_FLOAT image
+//!   screen traces (an R11G11B10_FLOAT image
 //!   half the picture's size, written near the end of a frame). Right after
 //!   that program, in the same host list, the image is averaged in 64x36
 //!   cells of a buffer of ours ([`keep`]), and a slow mean of all cells is
 //!   moved a share of the way to this frame's.
 //! - Right after the program that resolves the screen probes
-//!   (`CS_ScreenProbes_TemporalResolve_*`, the next frame), the cells are
+//!   (the next frame), the cells are
 //!   placed in space by the depth image the resolve reads; at 160x90 points
 //!   of the picture, the cells' light is summed, each cell weighted by the
 //!   share of the point's surroundings it covers, as a mean and a direction
@@ -26,15 +25,15 @@
 //!   those at its own depth first, turned by its normal, a fifth of it the
 //!   slow mean, darker in creases ([`raise`]).
 //!
-//! - With `VICTORY_AMBIENT_AIR=<multiple>` (from avatarmanz 7da523a9; off
+//! - With `VICTORY_AMBIENT_AIR=<multiple>` (off
 //!   by default), right after the program that adds the lamps' light to
-//!   what the air scatters (`CS_AccumulateLocalLightInscatteringVolume`),
+//!   what the air scatters,
 //!   that volume is bounded by a multiple of the light around ([`air`]):
 //!   without rays the air of a room is lit by the sky's light, a brown veil
 //!   at sunset.
 //!
-//! - `VICTORY_AMBIENT_SETTLE=<ms>[,<jump>[,<fresh s>]]` (from avatarmanz
-//!   b4ba4bbb; unset: 250,3, from 9576c45f): the slow mean follows by a
+//! - `VICTORY_AMBIENT_SETTLE=<ms>[,<jump>[,<fresh s>]]` (unset: 250,3):
+//!   the slow mean follows by a
 //!   time constant, not by 0.04 a frame (`0`; 25 frames: 8 s at this line's
 //!   3 frames a second), and takes a change by more than the jump factor
 //!   at once.
@@ -44,15 +43,13 @@
 //! occlusion but the creases'.
 //! shortcut: stands in for the title's traced probes; gone once rays run.
 //!
-//! What differs from the fork's file, for this line (as `crate::ambient`
-//! differs from Belobug's):
-//! - The mode is chosen by `VICTORY_AMBIENT=estimate[:<share>]`; in the
-//!   fork a number alone is the share and `constant:<level>` the constant.
+//! Notes:
+//! - The mode is chosen by `VICTORY_AMBIENT=estimate[:<share>]`.
 //! - The root signatures are built in code, and the shader keeps to what
 //!   Wine's compiler takes (`crate::ambient_estimate_set::SOURCE`).
 //! - The passes have a view heap of their own, made with other threads'
-//!   submissions held off (`Host::quiet`, VIctory-macOS issue #31), and
-//!   make their own views of the title's images; the fork uses the views
+//!   submissions held off (`Host::quiet`), and
+//!   make their own views of the title's images, not the views
 //!   in the title's heap. The list's heaps, root signature and pipeline
 //!   are set again by the next draw (`State::host_state_lost`).
 //! - The light visible surfaces send out is read as a shader resource: its
@@ -61,22 +58,21 @@
 //! - An image is taken if a view of the format wanted can be made of its
 //!   host texture (one host texture per texture memory, castable).
 //! - What the title's resolve left is replaced unless
-//!   `VICTORY_AMBIENT_LEFT` says how much of it counts (the fork: 4 times
-//!   the estimate, fixed).
+//!   `VICTORY_AMBIENT_LEFT` says how much of it counts.
 //! - Without a depth image of the light's size the slow mean alone is
-//!   written; the fork then leaves the title's output.
-//! - The fork's four fixed numbers of a texel's light (the slow mean's
+//!   written.
+//! - The four numbers of a texel's light (the slow mean's
 //!   part, the normal's turn, the least and the most) can be set
-//!   (`VICTORY_AMBIENT_MIX`); unset they are the fork's.
+//!   (`VICTORY_AMBIENT_MIX`).
 //! - No texel gets less than a floor: a share of the constant stand-in's
 //!   light (`VICTORY_AMBIENT_FLOOR`, 0.3; `set::floor`), worked out once a
 //!   frame from the sky dome at the keeping. Where little light is on
 //!   screen the estimate has nothing to spread (a room lit only by its own
-//!   bounce settles at black); in the fork the title's own resolve is under
-//!   it there, which on this line leaves nothing.
+//!   bounce settles at black); the title's own resolve under
+//!   it there leaves nothing on this line.
 //! - Reflections are held to a part of the light around, as the constant
 //!   stand-in holds them to a part of its level ([`hold`],
-//!   `VICTORY_AMBIENT_REFLECT`); the fork leaves them alone (`0` here).
+//!   `VICTORY_AMBIENT_REFLECT`; `0` leaves them alone).
 //!   `VICTORY_AMBIENT_REFLECT_FLOOR` (off unless set) also holds them to
 //!   no less than a part of it, for metal, whose light comes all from them.
 
@@ -161,7 +157,7 @@ fn frame_ms() -> f32 {
 
 /// The most a reflection may hold, as a part of the light around: the
 /// constant stand-in's `VICTORY_AMBIENT_REFLECT=<part>` (0.5 by default; 0
-/// leaves the title's reflections alone, as the fork does).
+/// leaves the title's reflections alone).
 ///
 /// Without rays the reflections are the sky's, unoccluded, wherever a
 /// surface is glossy (`crate::ambient`): that does not change with how the
@@ -180,7 +176,7 @@ fn reflect_floor() -> f32 {
 }
 
 /// How a texel's light is put together (`VICTORY_AMBIENT_MIX`, `set::mix`;
-/// the fork's fixed numbers unless set).
+/// fixed numbers unless set).
 fn mix() -> [f32; 4] {
     static SET: OnceLock<[f32; 4]> = OnceLock::new();
     *SET.get_or_init(|| set::mix(var("VICTORY_AMBIENT_MIX").as_deref()))
@@ -315,7 +311,7 @@ fn make(host: &Host) -> windows::core::Result<Pass> {
     let (points, points_at) = buffer(set::POINT_BYTES, "ambient estimate: points")?;
     let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     // Under Wine on D3DMetal, lists other threads submit while a view heap
-    // is made can lose their views (VIctory-macOS issue #31).
+    // is made can lose their views.
     let _quiet = host.quiet();
     // SAFETY: plain creations.
     unsafe {

@@ -6,8 +6,7 @@
 //! translation and cannot tell the title's code from ours. A thread of ours
 //! inside the process sees each thread's x86 registers instead.
 //!
-//! Ported from Belobug's sampler of the submitting thread (belobug
-//! ffedb7da, `crates/victory-gpu/src/profile.rs` there) and extended:
+//! A sampler of the submitting thread, extended to
 //! every thread of the process by default (`VICTORY_PROFILE_THREADS` picks
 //! some by name or kind), the instruction pointer and a few return
 //! addresses, sums by module, function, 4 KiB page and 64-byte bucket, the
@@ -19,8 +18,7 @@
 //! resumes it. Between the suspension and the resumption nothing of ours
 //! allocates, takes a lock or calls the loader, any of which the stopped
 //! thread may hold. The copy is walked afterwards by each image's unwind
-//! data, every read checked to stay inside the copy (`walk`, from
-//! hyphennn f85101b). A thread found waiting in its last four samples is
+//! data, every read checked to stay inside the copy (`walk`). A thread found waiting in its last four samples is
 //! looked at only every `VICTORY_PROFILE_IDLE` rounds (16); each sample
 //! stands for the time since that thread's previous one.
 //!

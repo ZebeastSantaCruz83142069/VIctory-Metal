@@ -1858,7 +1858,7 @@ fn sext24(x: u32) -> i64 {
 
 /// A field of `a`: `off` and `width` read from their low five bits, the
 /// shift arithmetic for a signed field (so a field past bit 31 extends from
-/// bit 31; RDNA2 ISA `V_BFE_*`, measured on gfx1036 for issue #2).
+/// bit 31; RDNA2 ISA `V_BFE_*`, measured on gfx1036).
 fn bfe(a: u32, off: u32, width: u32, signed: bool) -> u32 {
     let (off, w) = (off & 31, width & 31);
     if w == 0 {
@@ -3086,7 +3086,7 @@ fn byte_packing_matches_the_hardware() {
 }
 
 /// The other half of a branch: `s_andn2_wrexec_b32` (EXEC = S0 & ~EXEC,
-/// the title's else) after a `v_cmpx`, each side writing its own lanes.
+/// The title's else) after a `v_cmpx`, each side writing its own lanes.
 #[test]
 fn else_lanes_keep_their_registers() {
     let inputs = pairs(U32_EDGES, &U32_EDGES[..8]);

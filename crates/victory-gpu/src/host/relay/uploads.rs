@@ -8,7 +8,7 @@
 //! upload: a submission waits only for the last flight whose uploads took
 //! the slot it takes now, and only for that flight's GPU run (its look),
 //! not its landing (`notes/overlap-stages-design.md` §2 row 1 (a), "two by
-//! parity", widened; `notes/relay.md` "Texture uploads per flight").
+//! parity", widened "Texture uploads per flight").
 //!
 //! Why that is enough: the list's allocator and the slot's staging (chunks
 //! and buffers, `texture::recycle_in`) are used by the GPU only, until the

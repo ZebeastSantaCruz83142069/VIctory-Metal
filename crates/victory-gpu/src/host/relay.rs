@@ -1,9 +1,6 @@
-//! mac: the relay, R2 of `notes/notmytempo-for-serial-path.md` section 8
+//! mac: the relay
 //! (`VICTORY_LANDER=2`; off by default, and `=1` or unset behave as
-//! before). After the relay of notmytempo (ryriiiigh; base `host.rs`
-//! `Flight`, `Line`, `late_blocked`, `blocked_by`, `relay_worker`,
-//! `relay_wait`, `late_most`) and hyphennn 368967f8f (`relay_worker`,
-//! `relay_land`): several title submissions are on the host GPU at once.
+//! before): several title submissions are on the host GPU at once.
 //!
 //! - [`crate::host::Host::run`] gives submission N+1 to the GPU without
 //!   waiting for N. Each submission given joins a line of flights in send
@@ -27,7 +24,7 @@
 //!   where the title wrote under a flight's writes waits (no byte merge).
 //!
 //! Declared writes ([`declare`]): pending ranges are counted per flight
-//! (`crate::shadow::Shadow::writing_by`, from notmytempo `Flights`), so on an
+//! (`crate::shadow::Shadow::writing_by`), so on an
 //! aliased copy several flights in the air may declare writes. On a copy
 //! that is not aliased (a snapshot or armed pages per copy, and a landing
 //! that writes the copy) a declaration still waits for the last flight that
@@ -62,7 +59,6 @@ pub(crate) fn on() -> bool {
 
 /// The cap on host lists in the air (`VICTORY_RELAY_LISTS`, 64): their
 /// upload memory, scratch and dynamic slots are held until they land.
-/// From notmytempo `late_most` (256 there).
 fn cap() -> usize {
     #[cfg(test)]
     if let n @ 1.. = FORCED_CAP.load(Relaxed) {
@@ -359,8 +355,7 @@ fn count_hit(gate: usize, ranges: &[(usize, usize)], hit: impl Fn(&Flight, usize
 }
 
 /// For a queue's head held at `waits` (none holds now) while flights are
-/// in the air: whether to settle. As notmytempo's `late_met` (base
-/// `host.rs`): a bottom-of-pipe write of a flight there holds the head
+/// in the air: whether to settle. A bottom-of-pipe write of a flight there holds the head
 /// until that flight lands (counted as met; of them, those whose value is
 /// known to meet it); else, where a flight may write it some other way
 /// (its shaders, a land, title-memory programs), everything settles; where
@@ -409,8 +404,7 @@ pub(crate) fn value_waits(waits: &[crate::hold::ValueWait]) -> bool {
 /// last bottom-of-pipe write there stores all the bytes, a known value:
 /// `crate::flights::after_writes` over that flight's writes, the first such
 /// flight in send order). Then the work behind the wait goes to the GPU
-/// behind that flight, which is the order the wait asks for (from
-/// notmytempo's `late_met`, base `host.rs`). Only our queues' decision uses
+/// behind that flight, which is the order the wait asks for. Only our queues' decision uses
 /// it: memory is not written early, the title is told by the landing.
 /// Counted, and noted on the flight, whose landing reads the word back
 /// ([`check_ahead`]). Flights whose Signals are told have landed (memory
@@ -454,7 +448,7 @@ fn read_word(at: usize, bytes: usize) -> Option<u64> {
 /// Flight `seq`'s waits met ahead ([`met_ahead`]), read back at its landing:
 /// with `signals` those its Signals' fence words hold (once they are set),
 /// else those of its bottom-of-pipe writes (before the Signals are told, so
-/// the title has not acted on them). Counted where memory holds another
+/// The title has not acted on them). Counted where memory holds another
 /// value (must be none), the first few logged.
 fn check_ahead(seq: u64, signals: bool) {
     let taken: Vec<Ahead> = {
@@ -680,7 +674,7 @@ fn land(seq: u64, work: Box<dyn FnOnce() + Send>) {
 pub(crate) fn tell(seq: u64, mut set: impl FnMut(usize, u64, Instant)) {
     check_ahead(seq, false);
     // mac (`VICTORY_RELAY_READ_AHEAD`): what was read ahead of it, before
-    // the title is told.
+    // The title is told.
     ahead::landed(seq);
     // mac (`VICTORY_RELAY_TEXTURES_AHEAD`): texture refreshes gone ahead of
     // it, made stale where it wrote.
@@ -853,7 +847,7 @@ pub(crate) fn title_copy_from(src: usize, len: usize, fill: bool) {
     let s = (src, src.saturating_add(len));
     if let Some(upto) = last(|f| writes(f, s)) {
         STATS[READ_ONLY].fetch_add(1, Relaxed);
-        // mac (`VICTORY_RELAY_READ_AHEAD`, after notmytempo `fill_ahead`):
+        // mac (`VICTORY_RELAY_READ_AHEAD`):
         // read ahead of the flight, checked at its landing.
         let (kind, n) = {
             let l = line();
@@ -987,8 +981,7 @@ fn heaps_only(f: &Flight, copy: &Shadow) -> bool {
 /// submission lock, the next flight's), for which its pending range is
 /// counted.
 ///
-/// mac (30 November; after notmytempo shadow.rs `Flights::declare`,
-/// ryriiiigh): an aliased copy keeps no bytes for a landing (shaders write
+/// mac: an aliased copy keeps no bytes for a landing (shaders write
 /// title memory itself) and its pending ranges are counted per flight, so a
 /// declaration there does not wait for a flight that writes the copy: the
 /// first flight's landing leaves the range declared for the second's, which

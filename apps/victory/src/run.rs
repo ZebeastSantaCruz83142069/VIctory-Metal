@@ -58,7 +58,7 @@ pub fn run(
         // macOS port: off under Rosetta unless VICTORY_LOW_GUARDS=1. With the guards in
         // place, a later address-limited allocation has made Wine search for free space
         // for minutes while it held its virtual-memory lock (three stalled runs on
-        // 26 November, watchdog at +0x23cf683); the start-up failure the guards fix on
+        // 26 November, the title's watchdog); the start-up failure the guards fix on
         // Windows has not been seen here.
         let low_guards = match std::env::var("VICTORY_LOW_GUARDS").as_deref() {
             Ok("1") => true,
@@ -75,19 +75,24 @@ pub fn run(
     victory_hle::modules::fidelityfx::use_host_dir(cfg.fidelityfx_dir.as_deref());
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = victory_loader::prepare(&original)?;
-    let hash = prepared.original_hash.to_hex();
-    let title_dir = exe.parent().unwrap_or(Path::new("."));
-    let known = victory_game::identify(&hash);
-    match known {
-        Some(build) => {
-            println!("build          {} ({hash})", build.label);
-            if execute {
-                check_startup_archive(&title_dir.join(build.startup_archive))?;
-            }
+    // The user's title profile, checked against this executable before the
+    // image is mapped and any hook placed (victory_core::profile). Nothing
+    // reads it yet.
+    title_profile(&cfg, &prepared);
+    // The defaults of the switches that name the title's shader programs:
+    // the profile's, else built in; before any shader is translated.
+    match crate::tables::shaders(None) {
+        Ok((defaults, origin)) => {
+            println!("shader names   the switches' defaults for the title's programs are {origin}");
+            victory_gpu::title_defaults::give(defaults);
         }
-        None => println!("build          unknown ({hash})"),
+        Err(why) => println!("shader names   {why}: the switches that name programs have no default"),
     }
-    // Rosetta cannot resume these when they fault partway (#14, #50).
+    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    if execute {
+        check_startup_archive(&title_dir.join(crate::tables::startup_archive(None).0))?;
+    }
+    // Rosetta cannot resume these when they fault partway.
     let masked = victory_loader::masked::masked_stores(&prepared.info, &original);
     println!("masked stores  {}", victory_loader::masked::summary(&masked));
     // Under Rosetta, tracking is off unless asked for, and the stores it
@@ -105,17 +110,7 @@ pub fn run(
     // The file's bytes (the exe's size, 114 MB) are kept only to patch the
     // masked stores after the mapping.
     let needs_patch = victory_gpu::stores_need_patching();
-    let mut requested = std::env::var("VICTORY_PATCH_MASKED").ok();
-    // Rosetta can also fault midway through plain 256-bit vector stores in
-    // a few loops (#144). Their offsets are specific to Series 1.0.2.1, so
-    // they are added here only for that build, and an explicit
-    // `VICTORY_PATCH_MASKED` always wins.
-    if needs_patch
-        && requested.is_none()
-        && hash.as_str() == "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93"
-    {
-        requested = Some("all,1e09b31,1e09b37,259509f,25950a5,1e759f0,1e759f7,1e759fe,1e75a05".into());
-    }
+    let requested = std::env::var("VICTORY_PATCH_MASKED").ok();
     let patching = victory_loader::masked::choice(requested, needs_patch);
     let original = patching.is_some().then_some(original);
 
@@ -126,12 +121,20 @@ pub fn run(
     drop(prepared);
     victory_hle::runtime::set_main_image(image.base());
     victory_hle::runtime::set_image_path(image.base(), exe);
+    // mac, diagnostics: every thread's stack while a frame is overdue
+    // (`VICTORY_METAL_HITCH_STACKS` with `VICTORY_METAL_HITCH_MS`; off unless set).
+    victory_gpu::watch_hitches(victory_loader::dump_stacks_now);
+    // More recording threads than the title's five (`crate::subrender`;
+    // off unless `VICTORY_SUBRENDER_WORKERS` asks). Before any other
+    // patch of the title's code: it aims the title's instructions at moved
+    // arrays, and a patch's or a detour's copy of one would not follow.
+    crate::subrender::recording_threads(image.base());
     println!(
         "mapped at      {:#x} (preferred {:#x})",
         image.base(),
         image.info().image_base
     );
-    // clwb faults under Rosetta, an exception per write-back loop (#135).
+    // clwb faults under Rosetta, an exception per write-back loop.
     // Only there, the same check fault tracking uses; `VICTORY_NOP_CLWB=0`
     // turns it off and `1` turns it on elsewhere.
     #[cfg(windows)]
@@ -147,53 +150,46 @@ pub fn run(
     } else {
         println!("clwb loops     left as they are");
     }
+    // The AMD-only instructions Rosetta cannot run, found in the image and translated before the title
+    // starts (victory_loader::amd_sites); any left are emulated by the crash handler where they trap.
     #[cfg(windows)]
-    if std::env::var("VICTORY_NATIVE_CLEAR_LOOPS").as_deref() == Ok("1")
-        && let Some(build) = known
-    {
-        let count = victory_loader::translate_clear_loops(image.base() as usize, image.info(), build.clear_line_loops);
-        println!("clzero loops   {count} translated to ordinary stores");
+    if std::env::var("VICTORY_NATIVE_CLEAR_LOOPS").as_deref() == Ok("1") {
+        let (count, found) = victory_loader::amd_sites::translate_clear_loops_found(image.base() as usize, image.info());
+        println!("clzero loops   {count} of {} found translated to ordinary stores {}", found.len(), sites(&found));
     }
     #[cfg(windows)]
-    if std::env::var("VICTORY_NATIVE_SSE4A").as_deref() == Ok("1")
-        && let Some(build) = known
-    {
-        let count = victory_loader::translate_insertq(image.base() as usize, image.info(), build.insertq_sites);
-        println!("insertq        {count} of {} translated to SSE2", build.insertq_sites.len());
+    if std::env::var("VICTORY_NATIVE_SSE4A").as_deref() == Ok("1") {
+        let (count, found) = victory_loader::amd_sites::translate_insertq_found(image.base() as usize, image.info());
+        println!("insertq        {count} of {} found translated to SSE2 {}", found.len(), sites(&found));
     }
     // The title's hang watchdog off, for world loads from slow storage.
     #[cfg(windows)]
     if std::env::var_os("VICTORY_NO_HANG_WATCHDOG").is_some_and(|v| v != "0") {
-        match known.map(|b| b.hang_watchdog).filter(|p| !p.is_empty()) {
-            Some(patches) => {
-                for p in patches {
-                    if victory_loader::patch_code(
-                        image.base() as u64,
-                        p.rva,
-                        p.original,
-                        p.replacement,
-                    ) {
-                        println!("hang watchdog  off at +{:#x}", p.rva);
-                    } else {
-                        println!("hang watchdog  left on: unexpected bytes at +{:#x}", p.rva);
+        // All of them or none: every site is compared before the first is written.
+        let (patches, origin) = crate::tables::hang_watchdog(None);
+        let size = image.info().size_of_image as usize;
+        let differs = patches.iter().find(|(rva, old, new)| {
+            old.is_empty()
+                || old.len() != new.len()
+                || (*rva as usize).checked_add(old.len()).is_none_or(|end| end > size)
+                // SAFETY: inside the mapped image (checked just before); only read.
+                || unsafe { std::slice::from_raw_parts((image.base() + *rva as usize) as *const u8, old.len()) } != &old[..]
+        });
+        match (patches.is_empty(), differs) {
+            (true, _) => println!("hang watchdog  left on: no patch in the table ({origin})"),
+            (false, Some((rva, ..))) => println!("hang watchdog  left on: unexpected bytes at +{rva:#x} ({origin})"),
+            (false, None) => {
+                for (rva, old, new) in &patches {
+                    if !victory_loader::patch_code(image.base() as u64, *rva, old, new) {
+                        println!("hang watchdog  partly off: +{rva:#x} could not be written ({origin})");
                     }
                 }
+                println!("hang watchdog  off at {} sites ({origin})", patches.len());
             }
-            None => println!("hang watchdog  left on: unknown build"),
         }
     }
-    // The title's output size, render scale and upscaler (`VICTORY_OUTPUT`,
-    // `VICTORY_RENDER_SCALE`/`VICTORY_RENDER_SIZE`, `VICTORY_UPSCALER`,
-    // `VICTORY_UI_SIZE`; each off without it), ported from
-    // avatarmanz/VIctory-7900XTX.
-    #[cfg(windows)]
-    if execute {
-        let size = image.info().size_of_image as usize;
-        // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
-    }
     // Masked stores redone as plain stores Rosetta can resume, so fault
-    // tracking (`VICTORY_FAULT_TRACKING=1`) can run under Rosetta (#50).
+    // tracking (`VICTORY_FAULT_TRACKING=1`) can run under Rosetta.
     if let (Some(which), Some(original)) = (patching, original) {
         let wanted = victory_loader::masked::wanted_from(Some(&which));
         let n =
@@ -215,33 +211,54 @@ pub fn run(
     // victory_gpu::heap_reports); off unless asked for.
     #[cfg(windows)]
     if victory_gpu::heap_reports::wanted() {
-        use victory_loader::descriptor_sites::{MARKS_LEN, SITES, SWITCH, apply};
+        use victory_loader::descriptor_sites::{MARKS_LEN, SWITCH, Site, apply};
         const _: () = assert!(MARKS_LEN == victory_gpu::heap_reports::MARKS_LEN);
         let form = match victory_gpu::heap_reports::mode() {
             victory_gpu::heap_reports::Mode::Check => "check",
             _ => "1",
         };
         let size = image.info().size_of_image as usize;
-        // SAFETY: the image stays mapped, nothing of it has run yet, and
-        // the cells are a static.
-        let done = unsafe { apply(image.base(), size, victory_gpu::heap_reports::marks_address(), &SITES) };
-        match done {
-            Ok(n) => println!(
-                "heap reports   on ({SWITCH}={form}): {n} of {} descriptor record stores of the title tell the layer their slots; its memcpy and memmove are bound to tell too",
-                SITES.len()
-            ),
-            Err(why) => println!(
-                "heap reports   on ({SWITCH}={form}), but the title's descriptor record stores are not patched: {why}; heap syncs look at the written pages as before"
-            ),
-        }
-        victory_gpu::heap_reports::hooked(image.base(), size, done.unwrap_or(0), SITES.len());
+        let (done, wanted) = match crate::tables::descriptor_sites(None) {
+            Ok((owned, origin)) => {
+                let sites: Vec<Site<'_>> = owned
+                    .iter()
+                    .map(|s| Site { window: s.window as usize, store: s.store, len: s.len, bytes: &s.bytes })
+                    .collect();
+                // SAFETY: the image stays mapped, nothing of it has run yet, and
+                // the cells are a static.
+                let done = unsafe { apply(image.base(), size, victory_gpu::heap_reports::marks_address(), &sites) };
+                match done {
+                    Ok(n) => println!(
+                        "heap reports   on ({SWITCH}={form}): {n} of {} descriptor record stores of the title tell the layer their slots ({origin}); its memcpy and memmove are bound to tell too",
+                        sites.len()
+                    ),
+                    Err(why) => println!(
+                        "heap reports   on ({SWITCH}={form}), but the title's descriptor record stores are not patched: {why} ({origin}); heap syncs look at the written pages as before"
+                    ),
+                }
+                (done.unwrap_or(0), sites.len())
+            }
+            Err(why) => {
+                println!(
+                    "heap reports   on ({SWITCH}={form}), but the title's descriptor record stores are not patched: {why}; heap syncs look at the written pages as before"
+                );
+                (0, 0)
+            }
+        };
+        victory_gpu::heap_reports::hooked(image.base(), size, done, wanted);
     }
     // macOS port: a way out of a title lookup that can loop forever
     // (victory_loader::probe_guard); off unless asked for.
     let guard_lookup = std::env::var("VICTORY_GUARD_LOOKUP").as_deref() == Ok("1");
     if guard_lookup {
-        match victory_loader::probe_guard::patch(image.base() as u64) {
-            Ok(()) => println!("lookup guard   on: the lookup at +0x50eb750 gives up when its key is absent"),
+        match crate::tables::probe_guard(None) {
+            Ok((table, origin)) => match victory_loader::probe_guard::patch(image.base() as u64, &table) {
+                Ok(()) => println!(
+                    "lookup guard   on: the lookup whose probe loop ends at +{:#x} gives up when its key is absent ({origin})",
+                    table.site.0
+                ),
+                Err(why) => println!("lookup guard   not applied: {why} ({origin})"),
+            },
             Err(why) => println!("lookup guard   not applied: {why}"),
         }
     }
@@ -249,64 +266,117 @@ pub fn run(
     // larger (victory_loader::map_budget); off unless asked for.
     if let Some(k) = victory_loader::map_budget::wanted(std::env::var(victory_loader::map_budget::SWITCH).ok().as_deref())
     {
-        match victory_loader::map_budget::patch(image.base() as u64, k) {
-            Ok(()) => println!(
-                "map budget     on: {} to {} us a frame for placing map pieces (the title's limits times {k})",
-                250 * k,
-                1250 * k
-            ),
+        match crate::tables::map_budget(None) {
+            Ok((table, origin)) => match victory_loader::map_budget::patch(image.base() as u64, k, &table) {
+                Ok(()) => println!(
+                    "map budget     on: {} to {} us a frame for placing map pieces (the title's limits times {k}; {origin})",
+                    table.lower * k,
+                    table.upper * k
+                ),
+                Err(why) => println!("map budget     not applied: {why} ({origin})"),
+            },
             Err(why) => println!("map budget     not applied: {why}"),
         }
     }
-    // macOS port: the time a frame the title's streaming request list may
-    // spend issuing requests, made larger (victory_loader::srl_slice); off
-    // unless asked for.
-    if let Some(k) = victory_loader::srl_slice::wanted(std::env::var(victory_loader::srl_slice::SWITCH).ok().as_deref())
+    // macOS port: the title's mip streaming replaced, streamed texture levels on the card only, under
+    // handles (crate::mips, victory_gpu::mips); off unless VICTORY_MIPS_ON_CARD asks, and with the native Metal
+    // backend only (the card side is written for it).
+    #[cfg(windows)]
+    if let Some(stage) = std::env::var(crate::mips::SWITCH).ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|&s| s > 0) {
+        if std::env::var("VICTORY_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal")) {
+            match crate::tables::mips(None) {
+                Ok((table, origin)) => match crate::mips::install(image.base(), stage, table) {
+                    Ok(()) => println!(
+                        "mips on card   on: the title's mip streaming is replaced, streamed levels live on the GPU only ({origin})"
+                    ),
+                    Err(why) => println!("mips on card   not applied: {why} ({origin})"),
+                },
+                Err(why) => println!("mips on card   not applied: {why}"),
+            }
+        } else {
+            println!("mips on card   not applied: it needs VICTORY_GPU=metal");
+        }
+    }
+    // macOS port: the layer's allocator in the title's pager's place, an arena and no pool
+    // (crate::pager, victory_gpu::pager); off unless VICTORY_PAGER_ARENA asks, and only with the mip streaming
+    // replaced above. With it the stream budget's own detour of the pager's init below is not placed: the
+    // allocator lowers the budgets itself.
+    #[cfg(windows)]
+    let arena = crate::pager::asked() && {
+        let budget = victory_loader::stream_budget::wanted(std::env::var(victory_loader::stream_budget::SWITCH).ok().as_deref());
+        match crate::tables::pager(None).and_then(|(table, origin)| {
+            crate::pager::install(image.base(), budget, table).map(|()| origin).map_err(|why| format!("{why} ({origin})"))
+        }) {
+            Ok(origin) => {
+                println!("pager arena    on: the title's stream pool is not made; its pager hands out an arena committed in steps of 32 MiB ({origin})");
+                // The arena changes the Metal residency set while the game is played (steps come and go), and macOS
+                // then takes the set's memory out for seconds, the picture black meanwhile, unless residency is asked
+                // for again: the bridge does so every so many ms with VICTORY_METAL_RESIDENCY_KEEP (it reads it itself).
+                if !std::env::var("VICTORY_METAL_RESIDENCY_KEEP").is_ok_and(|v| v.trim().parse::<u32>().is_ok_and(|ms| ms > 1)) {
+                    println!("pager arena    WARNING: set VICTORY_METAL_RESIDENCY_KEEP=250 with it; without, the picture goes black for seconds at a time");
+                }
+                true
+            }
+            Err(why) => {
+                println!("pager arena    not applied: {why}");
+                false
+            }
+        }
+    };
+    #[cfg(not(windows))]
+    let arena = false;
+    // macOS port: the title's budget for streamed memory, made smaller
+    // (victory_loader::stream_budget); off unless asked for.
+    if let Some(bytes) =
+        victory_loader::stream_budget::wanted(std::env::var(victory_loader::stream_budget::SWITCH).ok().as_deref()).filter(|_| !arena)
     {
-        match victory_loader::srl_slice::patch(image.base() as u64, k) {
-            Ok(us) => println!(
-                "request slice  on: {us} us a frame for a time-sliced request list (the title's 500; asked for times {k}, took times {})",
-                us / 500
-            ),
-            Err(why) => println!("request slice  not applied: {why}"),
+        // With VICTORY_STREAM_POOL=1 the title's pager makes its pool for the lowered budget too.
+        let smaller_pool = std::env::var_os(victory_loader::stream_budget::POOL_SWITCH).is_some_and(|v| v != "0");
+        match crate::tables::stream_budget(None) {
+            Ok((table, origin)) => match victory_loader::stream_budget::patch(image.base() as u64, bytes, smaller_pool, &table) {
+                Ok(()) => println!(
+                    "stream budget  on: the title's budget for streamed textures and geometry becomes {} MB where its own is higher, set when its graphics start{} ({origin})",
+                    bytes >> 20,
+                    if smaller_pool { "; its pager's pool is made for that budget (VICTORY_STREAM_POOL)" } else { "" }
+                ),
+                Err(why) => println!("stream budget  not applied: {why} ({origin})"),
+            },
+            Err(why) => println!("stream budget  not applied: {why}"),
         }
     }
     // macOS port: the longest step the title's clamped timers take in a
     // frame, made longer (victory_loader::time_step); off unless asked for.
-    if let Some(seconds) =
-        victory_loader::time_step::wanted(std::env::var(victory_loader::time_step::SWITCH).ok().as_deref())
-    {
-        match victory_loader::time_step::patch(image.base() as u64, seconds) {
-            Ok(step) => println!(
-                "time step      on: the title's clamped timers step up to {step} s a frame (the title's 1/15 s; asked for {seconds})"
-            ),
+    if let Ok(asked) = std::env::var(victory_loader::time_step::SWITCH) {
+        match crate::tables::time_step(None) {
+            Ok((table, origin)) => {
+                if let Some(seconds) = victory_loader::time_step::wanted(Some(&asked), &table) {
+                    match victory_loader::time_step::patch(image.base() as u64, seconds, &table) {
+                        Ok(step) => println!(
+                            "time step      on: the title's clamped timers step up to {step} s a frame (the title's 1/15 s; asked for {seconds}; {origin})"
+                        ),
+                        Err(why) => println!("time step      not applied: {why} ({origin})"),
+                    }
+                }
+            }
             Err(why) => println!("time step      not applied: {why}"),
         }
     }
-    // macOS port: map pieces nobody asks for any more are put out when the
-    // title's pool of buildings fills up (victory_loader::map_evict); off
-    // unless asked for.
-    if victory_loader::map_evict::wanted(std::env::var(victory_loader::map_evict::SWITCH).ok().as_deref()) {
-        match victory_loader::map_evict::patch(image.base() as u64) {
-            Ok(()) => println!(
-                "map evict      on: pieces let go of, 1.5 km from the player for 10 s, go while the building pool is half full"
-            ),
-            Err(why) => println!("map evict      not applied: {why}"),
+    // The title's output size, one of its display modes (victory_loader::resolution); off unless asked
+    // for.
+    if let Ok(asked) = std::env::var(victory_loader::resolution::SWITCH) {
+        let series_s = matches!(console, Console::SeriesS);
+        match crate::tables::resolution(None) {
+            Ok((table, origin)) => match victory_loader::resolution::wanted(&asked, &table, series_s)
+                .and_then(|(w, h)| victory_loader::resolution::patch(image.base() as u64, w, h, &table).map(|()| (w, h)))
+            {
+                Ok((w, h)) => println!(
+                    "resolution     on: the title's output is {w}x{h} ({}); it renders two thirds of it a side ({origin})",
+                    victory_loader::resolution::SWITCH
+                ),
+                Err(why) => println!("resolution     not applied: {why} ({origin})"),
+            },
+            Err(why) => println!("resolution     not applied: {why}"),
         }
-    }
-    // macOS port: on a Series S the title's upscaler choice returns its own
-    // upscaler (type 6), not FSR 4, whose passes show nothing here
-    // (victory_loader::upscaler_patch); `VICTORY_UPSCALER_PATCH=0` leaves it.
-    if let Some(line) = victory_loader::upscaler_patch::at_start(
-        matches!(console, Console::SeriesS),
-        std::env::var(victory_loader::upscaler_patch::SWITCH).ok().as_deref(),
-        &hash,
-        // In the registry only when the host's FidelityFX serves.
-        victory_hle::registry().iter().any(|m| m.serves("amd_fidelityfx_loader_xbox.dll")),
-        image.base() as u64,
-        image.info().size_of_image,
-    ) {
-        println!("upscaler       {line}");
     }
     let resolver = HleResolver::new(if strict {
         HostPolicy::none()
@@ -330,6 +400,16 @@ pub fn run(
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     victory_hle::modules::files::mount_at('T', &temp);
     victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
+    // The layer's settings and the menu over the game (F10; `victory_hle::settings`), off unless
+    // `VICTORY_SETTINGS_MENU` asks.
+    if std::env::var("VICTORY_SETTINGS_MENU").is_ok_and(|v| !v.is_empty() && v != "0") {
+        // The native Metal backend draws the menu; on the D3D12 host the file alone sets the options.
+        let metal = std::env::var("VICTORY_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal"));
+        if !metal {
+            println!("settings       no menu in this run (it is drawn by VICTORY_GPU=metal): the settings file is read");
+        }
+        victory_hle::settings::load(victory_hle::runtime::title().settings_file(), metal);
+    }
     victory_hle::console::set(match console {
         Console::SeriesX => victory_hle::console::Console::SeriesX,
         Console::SeriesS => victory_hle::console::Console::SeriesS,
@@ -359,11 +439,11 @@ pub fn run(
         );
         println!("missing dlls   {message}");
         // None of their imports can be bound, so the title stops at its first
-        // call into one (Grand Theft Auto VI 1.0.2.1 at +0x2237178 during
-        // System Init, #930) with nothing saying why. Stubs only if asked for.
+        // call into one (the title, during
+        // System Init) with nothing saying why. Stubs only if asked for.
         if execute && matches!(unimplemented, Unimplemented::Trap) {
             anyhow::bail!(
-                "the title's own DLLs are missing: {message} (`--unimplemented zero` runs it anyway)"
+                "The title's own DLLs are missing: {message} (`--unimplemented zero` runs it anyway)"
             );
         }
     }
@@ -397,21 +477,21 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(0);
     }
+    // mac (`VICTORY_METAL_RT=1`): the title's calls into its ray-tracing structure
+    // builder are observed.
+    if victory_hle::bvh::wanted() {
+        bvh_builder(&image)?;
+        crate::hooks::bvh_failures(image.base());
+        // mac (`VICTORY_METAL_RT_FREE=1`): the title's frees of structure memory are observed.
+        if victory_hle::bvh::frees_wanted() {
+            crate::hooks::bvh_memory(image.base());
+        }
+    }
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
     if guard_lookup {
         victory_loader::probe_guard::watch();
-    }
-    // macOS port: the title's pools of buildings and objects in the log
-    // (victory_loader::pool_watch); off unless asked for.
-    if victory_loader::pool_watch::watch_wanted(
-        std::env::var(victory_loader::pool_watch::WATCH_SWITCH).ok().as_deref(),
-    ) {
-        match victory_loader::pool_watch::watch(image.base() as u64) {
-            Ok(()) => println!("pool watch     on: buildings and objects are logged every 5 s"),
-            Err(why) => println!("pool watch     not started: {why}"),
-        }
     }
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
@@ -427,7 +507,7 @@ pub fn run(
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
     // macOS port: a sampling profile of the process's threads
-    // (victory_gpu::profile); off unless VICTORY_PROFILE names a file.
+    // (victory_gpu::profile); off unless VICTORY_TITLE_PROFILE names a file.
     let titled = std::iter::once((exe_name.as_ref(), image.base(), image.info().size_of_image as usize)).chain(
         dlls.iter().map(|(name, dll)| (name.as_str(), dll.base(), dll.info().size_of_image as usize)),
     );
@@ -447,8 +527,12 @@ pub fn run(
 fn check_startup_archive(path: &Path) -> Result<()> {
     use std::io::Read;
 
+    // Another title has no such archive: nothing to check.
+    if !path.exists() && nested_package(path).is_none() {
+        return Ok(());
+    }
     // Some copies keep each package in a folder of its own name
-    // (`appdata0/appdata0.rpf`); the title finds nothing there (#24).
+    // (`appdata0/appdata0.rpf`); the title finds nothing there.
     if !path.exists()
         && let Some(nested) = nested_package(path)
     {
@@ -474,6 +558,35 @@ fn check_startup_archive(path: &Path) -> Result<()> {
         path.display()
     );
     Ok(())
+}
+
+/// Finds the user's title profile for this executable, checks it, keeps it
+/// for the run (`victory_core::profile::get`) and says what came of it. A
+/// profile that cannot be used leaves the title without hooks of its code;
+/// it never stops the run.
+#[cfg(windows)]
+fn title_profile(cfg: &victory_core::Config, prepared: &victory_loader::PreparedImage) {
+    use victory_core::profile::{self, ImageLayout, Outcome, SECTION_EXECUTE, SectionSpan};
+    let layout = ImageLayout {
+        size_of_image: prepared.info.size_of_image,
+        sections: prepared
+            .info
+            .sections
+            .iter()
+            .map(|s| SectionSpan {
+                rva: s.rva,
+                size: s.virtual_size.max(s.file_size),
+                executable: s.characteristics & SECTION_EXECUTE != 0,
+            })
+            .collect(),
+    };
+    let switch = std::env::var_os(profile::SWITCH);
+    let source = profile::source(switch, cfg.title_profile.as_deref(), &cfg.data_dir);
+    let outcome = profile::find(&source, prepared.original_hash.to_hex().as_str(), &layout);
+    println!("title profile  {outcome}");
+    if let Outcome::Loaded(found) = outcome {
+        profile::install(found);
+    }
 }
 
 /// `dir/<stem>/<name>` for `dir/<name>`, where a copy that keeps each
@@ -544,7 +657,7 @@ fn watch(base: usize, size: usize) {
 
 /// Debugging aid: `VICTORY_POKE=<rva>:<byte>,...` (hex) writes the byte at
 /// each title+rva twice a second. A title that ends itself when its main
-/// loop has not ticked for a while (Grand Theft Auto VI: 30 s) runs on
+/// loop has not ticked for a while (the title: 30 s) runs on
 /// through slower frames with its tick flag poked. The address must be
 /// writable title data.
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -596,7 +709,7 @@ fn absent_title_dlls(
 }
 
 /// Title DLLs the title loads itself (`LoadLibrary`) that nothing imports,
-/// e.g. Grand Theft Auto VI's upscaler behind its FidelityFX loader.
+/// e.g. The title's upscaler behind its FidelityFX loader.
 #[cfg(windows)]
 struct LateDlls {
     host: victory_hle::HostPolicy,
@@ -724,6 +837,38 @@ impl LoaderLock {
     }
 }
 
+/// mac (`VICTORY_METAL_RT=1`): the title's calls into the console's
+/// ray-tracing structure builder (`XboxBvhBuilder.dll`) go through `victory_gpu::bvh`, which
+/// calls the DLL's own function and reads the same description for a Metal structure. The
+/// DLL's functions still run, and the title's structure memory's two functions
+/// are not detoured. Only if all four imports are there and bound; else no import is touched.
+#[cfg(windows)]
+fn bvh_builder(image: &victory_loader::LoadedImage) -> Result<()> {
+    use victory_hle::bvh;
+    const DLL: &str = "xboxbvhbuilder";
+    let imports = [
+        ("?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@", bvh::prebuild as *const () as usize),
+        ("?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@", bvh::build as *const () as usize),
+        ("?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@", bvh::rehydrate as *const () as usize),
+        ("?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@", bvh::copy as *const () as usize),
+    ];
+    // All four first: one missing, or bound to nothing (every hook calls on), leaves every
+    // slot as it was.
+    let bound = |symbol: &str| image.bound_import(DLL, symbol).is_some_and(|(_, at)| at != 0);
+    if let Some((missing, _)) = imports.iter().find(|(symbol, _)| !bound(symbol)) {
+        tracing::warn!("hook: none for the ray-tracing structure builder: no bound import {missing}");
+        return Ok(());
+    }
+    let mut console = [0usize; 4];
+    for (slot, (symbol, entry)) in console.iter_mut().zip(imports) {
+        *slot = image.hook_import(DLL, symbol, entry)?.unwrap_or(0);
+        tracing::debug!("hook: {symbol} (Metal structures beside the console's)");
+    }
+    bvh::now_hooked(console);
+    println!("metal rt       the structure builder's four calls are observed (VICTORY_METAL_RT=1)");
+    Ok(())
+}
+
 #[cfg(test)]
 mod absent_tests {
     use super::absent_title_dlls;
@@ -731,7 +876,7 @@ mod absent_tests {
     #[test]
     fn title_dlls_missing_from_the_folder_are_named_once() {
         // The host provides kernel32, our runtime d3d12_xs; the rest are the
-        // title's own (#930: the four DLLs beside the executable missing).
+        // title's own (the four DLLs beside the executable, when missing).
         let wanted = |dll: &str| {
             !["KERNEL32.dll", "d3d12_xs.dll"]
                 .iter()
@@ -837,4 +982,11 @@ mod cpu_check_tests {
 #[cfg(not(windows))]
 pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<u32> {
     anyhow::bail!("running titles requires Windows")
+}
+
+/// RVAs for the log, as `[+0x..., ...]`.
+#[cfg(windows)]
+fn sites(rvas: &[u32]) -> String {
+    let list: Vec<String> = rvas.iter().map(|r| format!("+{r:#x}")).collect();
+    format!("[{}]", list.join(", "))
 }

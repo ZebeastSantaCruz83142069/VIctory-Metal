@@ -1,12 +1,12 @@
 //! LDS that a group of one console wave shares round after round of a
 //! loop, with lanes that leave on the way (`lower::lds_rounds`,
-//! `Options::lds_rounds`; `notes/replay-determinism.md`, "HairOnly, 27
+//! `Options::lds_rounds`, "HairOnly, 27
 //! November"). The translation tests and the model run on any host. The
 //! GPU test (Windows) runs the programs in halves on every hardware adapter
 //! and compares with the console's values.
 //!
-//! The programs have the shape of the title's hair shadow-mask program
-//! (`0a5ecfee6b79e13b`): lanes leave by an early-out, the others go round a
+//! The programs have the shape of a hair shadow-mask program: lanes leave by
+//! an early-out, the others go round a
 //! loop whose count every lane reads from a value the whole group holds
 //! alike, and in each round thread 0 alone writes an LDS dword that every
 //! lane reads right after.

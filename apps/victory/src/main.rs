@@ -4,12 +4,23 @@
 //! the user's cache directory (outside the repository).
 
 mod census;
+#[cfg(windows)]
+mod hooks;
 mod inspect;
+// The title's mip streaming replaced whole (`VICTORY_MIPS_ON_CARD`).
+#[cfg(windows)]
+mod mips;
 #[cfg(windows)]
 mod prebuild;
 mod replay;
 mod run;
 mod shader;
+#[cfg(windows)]
+mod pager;
+#[cfg(windows)]
+mod subrender;
+// Where each patch of the title's code takes its table from: the profile, else built in.
+mod tables;
 #[cfg(windows)]
 mod translate;
 
@@ -155,14 +166,32 @@ enum Console {
 #[global_allocator]
 static ALLOC: victory_gpu::CountingAlloc = victory_gpu::CountingAlloc;
 
+/// mac (`VICTORY_HEAP_PROFILE=1`, a diagnostic): the system allocator, counted and its call sites
+/// sampled while the switch is on (`victory_gpu::heapprof`); one relaxed load a call when off.
+#[cfg(all(windows, not(feature = "diagnostics")))]
+#[global_allocator]
+static ALLOC: victory_gpu::heapprof::HeapProfile = victory_gpu::heapprof::HeapProfile;
+
 fn main() -> Result<()> {
     victory_core::logging::init("info");
+    victory_gpu::heapprof::init();
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if victory_hle::modules::audio::capture::child() {
         return Ok(());
     }
     let cli = Cli::parse();
+    // Every command but `run` (which reads and checks the title profile
+    // first) takes the defaults of the switches that name the title's shader
+    // programs from the profile named, else the built-in ones, so that a
+    // cache warmed by `translate` keys as a run's.
+    if !matches!(cli.command, Command::Run { .. }) {
+        let defaults = match victory_core::Config::load() {
+            Ok(cfg) => crate::tables::shaders_for_tools(&cfg),
+            Err(_) => victory_gpu::title_defaults::built_in(),
+        };
+        victory_gpu::title_defaults::give(defaults);
+    }
     match cli.command {
         Command::Inspect {
             file,

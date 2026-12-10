@@ -1,7 +1,5 @@
 //! The walk of a stopped thread's stack, in a copy taken while it stood
-//! still (`super::sampler`), from hyphennn f85101b
-//! (`crates/victory-gpu/src/profile.rs` there: `Sampler::walk`,
-//! `frame_fits`, `epilogue_fits`), cut to what the sampler here needs.
+//! still (`super::sampler`), cut to what the sampler here needs.
 //!
 //! The thread runs again while its copy is walked, so every read goes to
 //! the copy: the stack pointer, and every saved register that points into

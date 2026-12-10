@@ -1,7 +1,6 @@
-//! mac: the lander, R1 of `notes/notmytempo-for-serial-path.md` section 8
+//! mac: the lander
 //! (`VICTORY_LANDER=1`, or `=verify`; off by default, and nothing changes
-//! without it). After hyphennn 368967f8f (`relay_worker`, `relay_land`,
-//! `relay_wait`, `blocked_by` in `host.rs`): a thread of its own lands a
+//! without it): a thread of its own lands a
 //! submission the GPU has run, in the order its finish always had, while
 //! the submitting thread prepares the next; who could see what it owes
 //! waits for the landing. Our own code: still one submission in the air
@@ -20,7 +19,7 @@
 //! 2. the landing, on the lander's thread (`Host::finish_land`): the
 //!    marked pages' copy-back, the declared ranges', the textures the title
 //!    reads, the lists' work for after, then the bottom-of-pipe writes, then
-//!    the title's fence signals behind N ([`tell`]), then N's lists given
+//!    The title's fence signals behind N ([`tell`]), then N's lists given
 //!    back and its count (`unwaited::finished`).
 //!
 //! The title is never told of N's completion (fence, bottom-of-pipe word)
@@ -304,7 +303,6 @@ fn state() -> MutexGuard<'static, State> {
 }
 
 /// Whether `[from, to)` touches one of `ranges` (in order, joined).
-/// From hyphennn 368967f8f `touches`.
 pub(crate) fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
     if from >= to {
         return false;
@@ -314,7 +312,6 @@ pub(crate) fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool
 }
 
 /// `ranges` with `more`, in order, joined where they overlap or touch.
-/// From hyphennn 368967f8f `join_ranges`.
 pub(crate) fn join(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
     ranges.sort_unstable();
@@ -810,7 +807,7 @@ struct Found {
 
 /// Verify, at the landing's end on the lander's thread, before the title
 /// is told: the marked pages it wrote back must equal title memory where
-/// the title has not written them (its digests kept for the hand-over).
+/// The title has not written them (its digests kept for the hand-over).
 pub(crate) fn verify_at_end() {
     if mode() != Mode::Verify {
         return;

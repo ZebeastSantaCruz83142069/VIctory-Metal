@@ -1115,8 +1115,8 @@ impl<'a> Tracer<'a> {
         }
         // Only the lanes that reach and run the access read the descriptor:
         // at a join, lanes whose EXEC bit is clear came by an edge where it
-        // may never have been made (cool_fox fork, after its own analysis
-        // dropped a program that way).
+        // may never have been made (an analysis without this check dropped a
+        // program that way).
         let mut known = Vec::new();
         if let Some(l) = self.lanes {
             known.push((l.reach[at.0], true));
@@ -1292,7 +1292,7 @@ impl<'a> Tracer<'a> {
     /// lanes failing a test skip (with `s_cbranch_execz` when none is left)
     /// and uses it after the join, where those lanes' EXEC bits are clear
     /// (the access's guard). None at loop headers and without the lanes'
-    /// paths. After the cool_fox fork's `only_edge`.
+    /// paths.
     fn only_edge(&self, block: usize, known: &mut Known) -> Option<usize> {
         let lanes = self.lanes?;
         let preds = &self.p.blocks[block].preds;
@@ -3191,7 +3191,7 @@ pub(crate) mod tests {
         0xBF81_0000, // s_endpgm
     ];
 
-    /// The console compiler's waterfall (Grand Theft Auto VI's ray-tracing
+    /// The console compiler's waterfall (the title's ray-tracing
     /// resolve and others): each lane holds its entry's byte offset in the
     /// table at s0 (v7 = (lane & 1) * 32); the loop reads the first active
     /// lane's offset, narrows EXEC to the lanes with the same one
@@ -3579,8 +3579,7 @@ pub(crate) mod tests {
     #[test]
     fn a_compare_that_does_not_mask_the_access_is_no_waterfall() {
         // The compares are all there, but their result never narrows EXEC:
-        // every lane samples with the first lane's descriptor (reported by
-        // ifBars on upstream PR #566).
+        // every lane samples with the first lane's descriptor.
         let mut words = WATERFALL_JOINED_WAVE32.to_vec();
         let save = word_at(&words, 0xBE95_3C15);
         words[save] = 0xBE95_037E; // s_mov_b32 s21, exec_lo

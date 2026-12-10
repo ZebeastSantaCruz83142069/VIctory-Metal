@@ -2,7 +2,7 @@
 //! to begin. Ours is a clock started by the first interval set, ticking
 //! once per interval; the token is the frame number. Each event kind
 //! (origin, vblank, flip) happens once per tick, so two waits for the same
-//! kind never end on the same tick: Grand Theft Auto VI polls the origin
+//! kind never end on the same tick: the title polls the origin
 //! with "token on time-out" (starting its next frame at once) and is paced
 //! by a blocking wait for the flip before each present.
 //!
@@ -48,7 +48,9 @@ pub(crate) fn timing_tests() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-#[cfg(any(feature = "diagnostics", test))]
+/// `VICTORY_FRAME_HZ=<n>` gives the frame clock
+/// `n` ticks a second whatever interval the title asks for, in every build
+/// (it was the diagnostics build's alone). Unset, the title's interval.
 fn test_interval(requested: Duration, hz: Option<&str>) -> Duration {
     hz.and_then(|hz| hz.parse::<u32>().ok())
         .and_then(|hz| Duration::from_secs(1).checked_div(hz))
@@ -70,10 +72,7 @@ pub(crate) extern "system" fn set_interval(
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    #[cfg(feature = "diagnostics")]
     let interval = test_interval(requested, std::env::var("VICTORY_FRAME_HZ").ok().as_deref());
-    #[cfg(not(feature = "diagnostics"))]
-    let interval = requested;
     if interval != requested {
         tracing::info!(?interval, ?requested, "frame interval override");
     } else {
@@ -107,6 +106,12 @@ pub(crate) extern "system" fn schedule(
 /// Frames begun so far (frame waits that ended).
 pub(crate) fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
+}
+
+/// The next frame, for a test of what counts by frames.
+#[cfg(test)]
+pub(crate) fn advance_for_test() {
+    FRAME.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Per event kind (origin, vblank, flip and later kinds): the last tick a
@@ -148,7 +153,7 @@ fn next_tick(kind: u32, limit: Duration) -> (u64, Duration) {
 
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
-/// the title passes. Ticks are absolute (start plus whole intervals), so
+/// The title passes. Ticks are absolute (start plus whole intervals), so
 /// lateness never accumulates.
 pub(crate) extern "system" fn wait(
     _: This,

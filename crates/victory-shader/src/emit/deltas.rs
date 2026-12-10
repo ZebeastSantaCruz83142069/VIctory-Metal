@@ -1,4 +1,4 @@
-//! Non-provoking vertex values on the host (#203). The console keeps each
+//! Non-provoking vertex values on the host. The console keeps each
 //! interpolated attribute of a triangle as its value at the first vertex P0
 //! and the differences P10 = P1 - P0 and P20 = P2 - P0, and a pixel
 //! program can read any of the three (`v_interp_mov_f32`). P0 is a flat

@@ -1,5 +1,5 @@
 //! mac: `VICTORY_HOT_PAGES=1` (off by default): what leaving the pages
-//! the title writes at every take unguarded would save and cost. Each take
+//! The title writes at every take unguarded would save and cost. Each take
 //! of a tracked page ([`crate::watch`]) finds it changed since the last
 //! take or not; a page found changed at `k` takes in a row is "hot" (for
 //! `k` of 2, 4 and 8). Left open, a hot page would need no protection call

@@ -1,4 +1,4 @@
-//! mac: from VIctory-macOS #419 e678253e (`VICTORY_COALESCE_PIECES=1`):
+//! mac: `VICTORY_COALESCE_PIECES=1`:
 //! the host's side of pieces joined across queues (`crate::hold::joined`).
 //! What a list's bottom-of-pipe writes leave where a wait reads, what it
 //! does on the CPU, the barrier lists put before a segment that joined
@@ -164,7 +164,7 @@ mod tests {
     use crate::hold::joined::JoinFlags;
     use crate::queue::Written;
 
-    /// Upstream's `host_list_will_write_and_batch_flags_reflect_deferred_steps`,
+    /// A list's writes and batch flags reflect its deferred steps,
     /// for `leaves` (the last write that reaches the wait decides) and our
     /// steps; then the two lists run as one piece with a barrier between.
     #[test]

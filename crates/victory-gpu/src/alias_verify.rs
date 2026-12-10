@@ -1,5 +1,5 @@
 //! mac: stage 2's verify mode (`VICTORY_ALIAS_PHYSICAL=verify`, and
-//! `=verify-tiles` for I4's order; `notes/alias-physical-debug.md`).
+//! `=verify-tiles` for I4's order).
 //!
 //! Everything is drawn from host copies, as with the switch off (the heaps
 //! back the title's pages as with `=cpu`, and the GPU side's pieces and tile

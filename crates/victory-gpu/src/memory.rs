@@ -1046,7 +1046,7 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
         }
         // What shaders computed from memory with no copy (read as zeros) is
         // not the console's: it does not go into title memory, where it broke
-        // the title's own data (garbage pointers in title threads, run c1),
+        // The title's own data (garbage pointers in title threads, run c1),
         // nor while any list using title memory misses ([`withholding`]).
         // mac (`VICTORY_LANDER=verify2`): the pages its programs wrote,
         // checked against the relay's plan of them (`relay::verify_landed`).

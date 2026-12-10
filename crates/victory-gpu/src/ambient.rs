@@ -1,10 +1,9 @@
 //! A least amount of indirect light: a stand-in for the title's ray-traced
-//! one, from Belobug's fork (`victory-gpu/src/ambient.rs` at 4f62c2a). Off
-//! unless `VICTORY_AMBIENT=1`.
+//! one. Off unless `VICTORY_AMBIENT=1`.
 //!
-//! Grand Theft Auto VI's indirect diffuse light comes from probes it fills
+//! The title's indirect diffuse light comes from probes it fills
 //! by tracing rays. Where those do not run, or run on nothing, its program
-//! that resolves them (`CS_ScreenProbes_TemporalResolve_*`) leaves next to
+//! that resolves them (the screen probes' temporal resolve) leaves next to
 //! nothing, and whatever the sun does not reach directly is black. Right
 //! after that program, its output is replaced by a constant (it used to be
 //! a floor under what the program wrote, but that is garbage: see the
@@ -16,8 +15,8 @@
 //!
 //! shortcut: the same light everywhere, from everywhere; gone once rays run.
 //!
-//! What differs from the fork's file, for this line (Wine's HLSL compiler
-//! and D3DMetal; one host texture per texture memory):
+//! Notes for this line (Wine's HLSL compiler and D3DMetal; one host
+//! texture per texture memory):
 //! - Off by default, behind `VICTORY_AMBIENT=1`; the level is
 //!   `VICTORY_AMBIENT_LEVEL` (0.6 by default). Off, nothing here runs: the
 //!   title's containers are not searched for names and no pass is made.
@@ -28,10 +27,10 @@
 //!   flags on every shader container.
 //! - An image is taken if a 32-bit integer view can be made of its host
 //!   texture: on this line a texture memory's host texture has the format
-//!   of the first title texture there and is castable to the others, where
-//!   the fork made such textures `R32_UINT`.
+//!   of the first title texture there and is castable to the others, rather
+//!   than such textures being made `R32_UINT`.
 //! - Its view heap is made with other threads' submissions held off
-//!   (`Host::quiet`, VIctory-macOS issue #31).
+//!   (`Host::quiet`).
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -131,8 +130,8 @@ static LIVE: Mutex<Option<(f32, [f32; 3])>> = Mutex::new(None);
 ///
 /// Without rays the reflections are the sky's, unoccluded, wherever a
 /// surface is glossy: indoors a wooden floor, a counter and glass tops wore
-/// a white glaze five to ten times brighter than anything in the room (the
-/// fork's run ciel1, 2026-11-25; it did not move with the ambient level).
+/// a white glaze five to ten times brighter than anything in the room (a
+/// run of 2026-11-25; it did not move with the ambient level).
 /// They are held to a part of the light around, after the program that
 /// writes them for the last time in a frame (`set::REFLECTED`); the
 /// lighting programs read that image next.
@@ -159,8 +158,7 @@ static LEAST: Mutex<f32> = Mutex::new(0.0);
 /// The program draws twice a frame, on two lists recorded at once: the dome
 /// (128x128, R16G16B16A16_FLOAT) and another image of the sky (R11G11B10).
 /// Following whichever was recorded last made the light jump between the
-/// two, three times apart, from frame to frame (the fork's run don1,
-/// 2026-11-25).
+/// two, three times apart, from frame to frame (a run of 2026-11-25).
 static SKY_IMAGE: Mutex<Option<std::sync::Arc<HostTexture>>> = Mutex::new(None);
 
 /// The sky program draws into the title texture `image`.
@@ -196,7 +194,7 @@ pub(crate) fn light_settings() -> (f32, [f32; 3], Option<[f32; 3]>) {
 
 /// The light follows the sky: its level and colour are the sky image's mean
 /// times a gain, over a least bluish level. Hand-set levels that looked
-/// right in the fork were 0.07 at night, 0.3 at dusk and 1.4 at noon (runs
+/// right were 0.07 at night, 0.3 at dusk and 1.4 at noon (runs
 /// lum1, pr1, av1, 2026-11-25), with sky means of 0.001 at night and 0.65
 /// at dawn; one level for all hours either drowned the title's own shadows
 /// or left what the sun does not reach black. On unless
@@ -320,7 +318,7 @@ fn make(host: &Host) -> windows::core::Result<Pass> {
     let (root, pso) = crate::compute::pipeline(set::SOURCE, s!("ambient"), 0, &params)?;
     let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     // Under Wine on D3DMetal, lists other threads submit while a view heap
-    // is made can lose their views (VIctory-macOS issue #31).
+    // is made can lose their views.
     let _quiet = host.quiet();
     // SAFETY: plain creations.
     unsafe {

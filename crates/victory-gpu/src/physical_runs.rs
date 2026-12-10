@@ -853,7 +853,7 @@ mod tests {
     }
 
     /// The counts kept by the replay below: none, as first merged
-    /// (901f2697: a vector of every address's page before a call and
+    /// (a vector of every address's page before a call and
     /// another after it), or as now.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Counts {

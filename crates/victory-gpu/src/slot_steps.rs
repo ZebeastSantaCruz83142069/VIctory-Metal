@@ -1,7 +1,7 @@
 //! mac: the lists' slot steps at submission (`Step::Slot` in
 //! `crate::host`'s `HostList::run_deferred`), counted on a line every five
 //! seconds, and with `VICTORY_SLOT_STEPS` made with fewer census lock takes
-//! and clock reads (`notes/slot-steps.md`).
+//! and clock reads.
 //!
 //! A slot step brings the buffer range of the view now in a table slot that
 //! a draw read up to date: the title may have written the slot again

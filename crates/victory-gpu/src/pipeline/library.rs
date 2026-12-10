@@ -250,8 +250,8 @@ fn unseal(mut file: Vec<u8>) -> Option<Vec<u8>> {
 /// through a mapping of the file it is saved to (on by default;
 /// `VICTORY_LIBRARY_MAP=0`: read and serialised in memory, as before).
 ///
-/// The library is hundreds of megabytes (1.3-1.5 GB measured on Windows by
-/// codec-d/cool_fox, whose `VICTORY_LIBRARY_MAP` this follows; about 1.7 GB
+/// The library is hundreds of megabytes (1.3-1.5 GB measured on Windows
+/// with `VICTORY_LIBRARY_MAP`; about 1.7 GB
 /// on NVIDIA, see [`zeroed`]), and the host reads it for as long as it
 /// lives. Read into memory it was the process's own memory for the whole
 /// run, and while it was read a buffer that grew to up to twice its size.
@@ -267,7 +267,7 @@ fn mapped() -> bool {
 }
 
 /// A whole file mapped into memory, read-only or writable, with the file
-/// held open until the view is unmapped (as codec-d/cool_fox does: on
+/// held open until the view is unmapped (on
 /// Windows a mapping whose file was closed and renamed over read zeros as
 /// its pages left memory). Unmapped when dropped.
 struct Mapped {
@@ -426,9 +426,8 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
         // blob, even at length zero, and refuses it, so the fallback that
         // starts an empty library fails too and a run is left with no host
         // pipeline library at all. The method's blob is optional, so an empty
-        // library is made through the vtable with a null pointer. (Found by
-        // nickorlabs in #28; measured here on an M5 Pro with CrossOver 26.3's
-        // D3DMetal 3.0.)
+        // library is made through the vtable with a null pointer. (Measured on
+        // an M5 Pro with CrossOver 26.3's D3DMetal 3.0.)
         let data = if bytes.is_empty() {
             core::ptr::null()
         } else {

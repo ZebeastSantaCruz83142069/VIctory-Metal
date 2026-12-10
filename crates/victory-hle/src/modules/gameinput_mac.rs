@@ -1,5 +1,5 @@
 //! macOS port: input switches for play at a few frames a second, all off by
-//! default. A child of `gameinput`, so that file keeps its upstream shape.
+//! default. A child of `gameinput`, so that file keeps its shape.
 //!
 //! `VICTORY_INPUT_LATCH=1`: the title takes a pad's current reading once a
 //! frame, 250 to 500 ms apart here, and a press and release between two of
@@ -76,7 +76,7 @@
 //! Wine's hint (`SDL_hints.c:58`) and keeps a pad switched on afresh out of
 //! that mode (a pad already in it stays there until switched off).
 //!
-//! `VICTORY_ONE_PAD=1` (from trustno1 e878a2dd1): the title sees one pad that
+//! `VICTORY_ONE_PAD=1`: the title sees one pad that
 //! is always there, the keyboard's stand-in, fed by the keyboard, the scripted
 //! keys and every host pad: the buttons of all, and of each stick axis and
 //! trigger the one pushed furthest. The host slots stay empty. The title keeps

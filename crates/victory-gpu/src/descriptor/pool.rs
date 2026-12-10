@@ -7,7 +7,7 @@
 //! that submits. With the heap's one slot lock, more threads only stood in
 //! line for it (tried on 26 November: four threads, no gain). With locks of
 //! their own (`VICTORY_HEAP_LOCKS=1`) the slots of a pass can be made side
-//! by side: the idea is avatarmanz's (6c17ce9, `VICTORY_VIEW_THREADS`).
+//! by side (`VICTORY_VIEW_THREADS`).
 //!
 //! The threads are kept: a pass is one 64 KiB page of the title's heap, a
 //! few hundred of them a frame, and a thread started for each would cost

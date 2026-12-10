@@ -179,6 +179,21 @@ struct Named {
     len: u64,
     /// True once at least one page owned by this wrap was exposed in a page table.
     exposed: bool,
+    /// mac: the wrap's buffer while it is not resident
+    /// (`super::memory::lazy_residency`): made so when a page of it is
+    /// exposed, the moment a shader can reach it by an address it computes.
+    lazy: Option<Handle>,
+}
+
+impl Named {
+    /// A page of this wrap is named in the page tables.
+    fn expose(&mut self) {
+        self.exposed = true;
+        if let Some(handle) = self.lazy.take() {
+            super::memory::section_pages_used(handle, self.gpu, self.len as usize);
+            super::memory::resident_now(handle, 1);
+        }
+    }
 }
 
 /// One block's pages past the null block: who holds each, and how many
@@ -323,7 +338,7 @@ impl Owners {
         if let Some((id, _)) = named
             && let Some(Some(n)) = self.ids.get_mut(id as usize)
         {
-            n.exposed = true;
+            n.expose();
         }
         for t in self.live() {
             t.name(entry, named);
@@ -352,7 +367,7 @@ impl Owners {
                 if let Some((id, _)) = named
                     && let Some(Some(n)) = self.ids.get_mut(id as usize)
                 {
-                    n.exposed = true;
+                    n.expose();
                 }
                 for t in self.live() {
                     t.name(entry, named);
@@ -404,7 +419,7 @@ pub(crate) fn name_holding(address: u64, len: u64) {
 /// A wrap of `len` bytes of title memory at `va`, GPU address `gpu`: its
 /// id (none: past [`IDS`]); it takes the pages it holds more of than their
 /// owners.
-pub(crate) fn added(va: u64, len: u64, gpu: u64) -> Option<u32> {
+pub(crate) fn added(va: u64, len: u64, gpu: u64, lazy: Option<Handle>) -> Option<u32> {
     let mut o = owners();
     let id = match o.free.pop_front() {
         Some(id) => id,
@@ -414,7 +429,7 @@ pub(crate) fn added(va: u64, len: u64, gpu: u64) -> Option<u32> {
         }
         None => return None,
     };
-    o.ids[id as usize] = Some(Named { va, gpu, len, exposed: false });
+    o.ids[id as usize] = Some(Named { va, gpu, len, exposed: false, lazy });
     for t in o.live() {
         t.pair(id, gpu, len);
     }
@@ -467,7 +482,7 @@ pub(crate) fn add_pair(gpu: u64, len: u64) -> Option<u32> {
         }
         None => return None,
     };
-    o.ids[id as usize] = Some(Named { va: 0, gpu, len, exposed: true });
+    o.ids[id as usize] = Some(Named { va: 0, gpu, len, exposed: true, lazy: None });
     for t in o.live() {
         t.pair(id, gpu, len);
     }
@@ -512,7 +527,7 @@ pub(crate) fn table(entries: *mut Entry, first: u32) -> Option<Arc<Table>> {
         t.set(region, block);
     }
     for (id, named) in o.ids.iter().enumerate() {
-        let n = named.unwrap_or(Named { va: 0, gpu: 0, len: 0, exposed: false });
+        let n = named.unwrap_or(Named { va: 0, gpu: 0, len: 0, exposed: false, lazy: None });
         t.pair(id as u32, n.gpu, n.len);
     }
     for b in 0..o.blocks.len() {
@@ -520,7 +535,7 @@ pub(crate) fn table(entries: *mut Entry, first: u32) -> Option<Arc<Table>> {
             let entry = (b + 1) * BLOCK + page;
             if let Some(named) = o.named(entry) {
                 if let Some(Some(n)) = o.ids.get_mut(named.0 as usize) {
-                    n.exposed = true;
+                    n.expose();
                 }
                 t.name(entry, Some(named));
             }
@@ -632,8 +647,18 @@ pub(crate) fn no_memory(unordered: bool) -> Option<u64> {
 /// at submission (`memory::resolve`): 1 MiB of ours, its handle and GPU
 /// address; reads find what earlier such writes left.
 pub(crate) fn scratch() -> Option<(Handle, u64)> {
+    scratch_buffer().map(|s| (s.handle(), s.gpu))
+}
+
+fn scratch_buffer() -> Option<&'static Ours> {
     static SCRATCH: OnceLock<Option<Ours>> = OnceLock::new();
-    SCRATCH.get_or_init(|| Ours::new(1 << 20)).as_ref().map(|s| (s.handle(), s.gpu))
+    SCRATCH.get_or_init(|| Ours::new(1 << 20)).as_ref()
+}
+
+/// [`scratch`]'s 1 MiB on the CPU, for a test that fills it.
+#[cfg(test)]
+pub(crate) fn scratch_cpu() -> Option<*mut u8> {
+    scratch_buffer().map(|s| s.at)
 }
 
 /// A view heap twin's view marks (the root SRV `VIEW_MARKS`): two dwords

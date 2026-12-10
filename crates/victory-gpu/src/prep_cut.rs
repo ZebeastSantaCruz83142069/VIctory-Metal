@@ -1,4 +1,4 @@
-//! mac: three cuts of the submitting thread's preparing (`notes/prep-cut.md`),
+//! mac: three cuts of the submitting thread's preparing,
 //! aimed at its three largest parts at the prison cell, each behind its own
 //! switch, all off by default, and one line beside the `serial path` one
 //! that counts what they did.
@@ -19,7 +19,7 @@
 //!   being made null, until a view record comes there again (made then as
 //!   ever), a draw reads it through a table (made null there, as before) or
 //!   its texture is given up. No shader reads such a slot as a descriptor:
-//!   the title wrote none there. Slots whose view marks shader writes are
+//!   The title wrote none there. Slots whose view marks shader writes are
 //!   made null as before, so no write set changes. `verify`: the same, and
 //!   every such slot a shader reads through the heap afterwards is counted
 //!   (texture views: the read marks; 0 if the rule holds).

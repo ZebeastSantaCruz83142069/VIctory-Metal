@@ -1,5 +1,5 @@
-//! Typed buffers as Metal texture buffers (`VICTORY_METAL_TYPED=1`,
-//! ottco-dev#29): the pure part, shared by both sides.
+//! Typed buffers as Metal texture buffers (`VICTORY_METAL_TYPED=1`):
+//! the pure part, shared by both sides.
 //!
 //! Metal Shader Converter reads a typed buffer view (`Buffer<T>`,
 //! `RWBuffer<T>`) through an `MTLTextureTypeTextureBuffer` view of the

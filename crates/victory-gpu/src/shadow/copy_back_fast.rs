@@ -1,6 +1,6 @@
 //! mac: fast marked and snapshot copy-back (`VICTORY_COPY_BACK_SPANS=1`).
 //!
-//! Kept in its own file so upstream changes to `shadow.rs` apply cleanly.
+//! Kept in its own file, apart from `shadow.rs`.
 
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;

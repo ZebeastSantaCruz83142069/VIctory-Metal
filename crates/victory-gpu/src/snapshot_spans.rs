@@ -1,5 +1,4 @@
-//! From VIctory-macOS #436 (82587a26, Yumaste's Marvisak/VIctory#3211 as
-//! ported by Michael McCrimmons), behind `VICTORY_SNAPSHOT_SPANS=1`: a
+//! Behind `VICTORY_SNAPSHOT_SPANS=1`: a
 //! write snapshot that saves only the bytes each declared GPU write newly
 //! covers. Spans keep their title-address order; the bytes behind them stay
 //! in capture order in one pooled buffer. Off, `Shadow::writing` keeps

@@ -1,5 +1,5 @@
 //! Draws on the host GPU (decision 0007, step 3). A list keeps the state
-//! the title sets for its draws (pipeline, descriptor heaps, root
+//! The title sets for its draws (pipeline, descriptor heaps, root
 //! arguments, vertex and index buffers, targets); each draw then brings the
 //! host list up to date: the host pipeline and our root signature, the
 //! user data the translated shaders read, the host copies of the buffers
@@ -118,8 +118,8 @@ pub(crate) struct State {
     /// The run of indirect draws being recorded whose clamps go to the host
     /// list before (`crate::indirect::hoisting_at`).
     hoist: Option<Hoist>,
-    /// mac: table entries prepared in this list (`VICTORY_TABLE_MEMO`, from
-    /// VIctory-macOS #462; empty without it).
+    /// mac: table entries prepared in this list (`VICTORY_TABLE_MEMO`; empty
+    /// without it).
     memo: table_memo::Memo,
     /// mac: draws by viewport and target size (`VICTORY_RENDER_SIZE_LOG=1`,
     /// `crate::render_size`; empty without it).
@@ -943,7 +943,7 @@ impl State {
         }
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them. Title memory's views need a view heap: ours where
-        // the title binds none (the BVH builder's dispatches may not).
+        // The title binds none (the BVH builder's dispatches may not).
         let memory_heap = self.heaps[0] == 0
             && p.stages.iter().any(|s| s.memory.is_some() || has_root_views(&s.translated().host));
         self.bind_heaps(list, memory_heap);
@@ -1032,7 +1032,7 @@ impl State {
                     if writes {
                         list.mark_widened_heap(&host.viewed);
                     }
-                    // VIctory-macOS #417: the background uploader looks at
+                    // The background uploader looks at
                     // the heap once a frame (`VICTORY_HEAP_WORKER=1`).
                     if crate::heap_worker::on() {
                         static KICKED_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -1658,7 +1658,7 @@ impl State {
             if want[1] == SAMPLERS_OURS {
                 match crate::descriptor::fallback_samplers() {
                     Some(h) => {
-                        tracing::debug!("the title binds no sampler heap: binding ours");
+                        tracing::debug!("The title binds no sampler heap: binding ours");
                         heaps.push(Some(h.heap.clone()));
                     }
                     None => {
@@ -1901,7 +1901,7 @@ impl State {
     }
 
     /// After a dispatch: the stand-in for ray-traced indirect light
-    /// (`crate::ambient`, `VICTORY_AMBIENT=1`; from Belobug 0603123), if the
+    /// (`crate::ambient`, `VICTORY_AMBIENT=1`), if the
     /// program is one it follows. Its pass sets a view heap, a compute root
     /// signature and a pipeline of its own: the title's are set again by the
     /// next draw or dispatch.
@@ -1944,8 +1944,7 @@ impl State {
             (texture != 0).then_some((pin, texture as This))
         };
         let recorded = if crate::ambient_estimate::on() {
-            // The estimate in the constant's place (`VICTORY_AMBIENT=estimate`,
-            // from avatarmanz 82ca1347).
+            // The estimate in the constant's place (`VICTORY_AMBIENT=estimate`).
             use crate::ambient_estimate as estimate;
             if role & estimate::KEEPS != 0 {
                 match &image(ResourceType::Uav, estimate::RADIANCE) {
@@ -2258,7 +2257,7 @@ impl State {
                 // Without its fresh table the shader would read the title's
                 // slots, which for constant buffer tables hold no constant
                 // view: a texture or null descriptor read as a buffer gives
-                // a wild address on AMD and the device is removed (#59).
+                // a wild address on AMD and the device is removed.
                 // The draw or dispatch is dropped instead.
                 self.table_failed = true;
                 continue;
@@ -2805,7 +2804,7 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
         // A call with no host pipeline cannot run, and that is the common
-        // case while the world builds its pipelines: #400 measures 1 400-1 750
+        // case while the world builds its pipelines: measured, 1 400-1 750
         // indirect calls a frame dropped this way. Drop it here, before the
         // argument refresh and the clamp dispatch, which would otherwise copy
         // the arguments and dispatch a compute shader for records nothing
@@ -3285,9 +3284,8 @@ fn mesh_indirect_geometry(record: u64) -> victory_metal_proto::native::Geometry 
 }
 
 /// `DispatchX`'s flag that the counts are threads, not groups: the console's
-/// dispatch initiator bit `USE_THREAD_DIMENSIONS` (DexNom/VIctory bc3cd4b0,
-/// VIctory-macOS #527, LakshanSivakumar/Native-Victory-macOS 0ae6cfcd,
-/// where it was measured on the BVH builder's box unpackers).
+/// dispatch initiator bit `USE_THREAD_DIMENSIONS` (measured on the BVH
+/// builder's box unpackers).
 const THREAD_COUNTS: u32 = 0x20;
 
 /// Logs each pipeline's first dispatch counted in threads that runs from
@@ -3355,7 +3353,7 @@ const QUAD_STRIP: u32 = 20;
 
 #[cfg(test)]
 mod tests {
-    // mac: `VICTORY_TABLE_MEMO` (VIctory-macOS #462).
+    // mac: `VICTORY_TABLE_MEMO`.
     mod table_memo;
     mod tracked_rows;
 
@@ -4012,7 +4010,7 @@ void main() {
     /// pass an EQUAL depth test against a square (two triangles, as the
     /// title's rectangles become) drawn over pixel `k - 1` (row by row) with
     /// z = k times the title's 1/65535 (`0x37800080`), the depth
-    /// `VS_TiledLighting` gives draw k: entry `k - 1`.
+    /// the tiled lighting's vertex program gives draw k: entry `k - 1`.
     fn equal_test_passes(depth: This, texture: &ID3D12Resource) -> Vec<bool> {
         use windows::Win32::Graphics::Direct3D::{Fxc::D3DCompile, ID3DBlob};
         use windows::Win32::Graphics::Dxgi::Common::*;
@@ -5132,7 +5130,7 @@ void main(uint3 id : SV_DispatchThreadID) { target[id.xy] = float4(1, 0, 1, 1); 
     /// keep what the host texture held.
     #[test]
     fn a_write_into_one_page_uploads_its_rows_alone() {
-        // mac: #416's path is behind `VICTORY_DIRTY_ROWS`.
+        // mac: the dirty rows' path is behind `VICTORY_DIRTY_ROWS`.
         crate::texture::ROWS_IN_TEST.set(true);
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
@@ -5931,7 +5929,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 
     /// A texture written through an unordered view and copied into a title
     /// buffer (a read back) reaches the buffer's title memory once the
-    /// submission has run (#50: the title waited on such a copy).
+    /// submission has run (the title waited on such a copy).
     #[test]
     fn a_texture_copied_to_a_buffer_reaches_title_memory() {
         let Some(host) = crate::host::host() else {

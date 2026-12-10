@@ -1,634 +1,292 @@
-//! The title's output size and render scale (`VICTORY_OUTPUT`,
-//! `VICTORY_RENDER_SCALE`, `VICTORY_RENDER_SIZE`, `VICTORY_UPSCALER`,
-//! `VICTORY_UI_SIZE`; each off
-//! without it): places in the title's code and data changed at load, each
-//! compared byte for byte first and left alone, said so, if it differs
-//! (another build of the title).
+//! The title's output size, set by the layer: `VICTORY_OUTPUT=<w>x<h>`, one of
+//! the title's display modes. Off unless set. Its places in the title's code
+//! come from the title profile's `[resolution]` (`victory_game::profile::Resolution`),
+//! else from [`built_in`]; every place is compared before anything is written.
 //!
-//! What the title does (game_scarlett_master.exe 1.0.2.1, image offsets):
+//! The title reads its output size from its saved settings and hands it to its
+//! screen size in one block of code (`output`): it compares the saved width
+//! with the screen's, and either calls the screen size's setter with the saved
+//! size, or, when the size changed, calls the setter and then a function that
+//! answers a change of height. On the Series S profile the saved size does not
+//! decide the output (a smaller one saved stayed 1920x1080), so that block is
+//! rewritten: write the size asked for into the settings, then the title's own
+//! path for a changed size (the setter, and the height's function if the
+//! height differs). Everything that reads the settings after it sees the same
+//! size, and the title renders two thirds of it a side as before.
 //!
-//! - **Output size.** Its settings (`settings.xml` in its storage,
-//!   `video/resolutionFullscreen`, 3840x2160 as a Series X wrote it; read
-//!   into the live settings at +0x204/+0x208, the defaults' 1920x1080 at
-//!   +0x5b37a20 overwritten) are applied by +0x22434a0: from +0x224352b it
-//!   hands them to +0x2478130, the one writer of the screen size
-//!   (+0xa9438cc/+0xa9438d0), and when the height changes calls +0xd8c3a0.
-//!   The back buffers (+0x247ad10, by +0x501f4a0 and +0xcc2780) take that
-//!   size through the copy +0x5eb24f0 makes (+0x75e6fe0). The display mode
-//!   list it matches against is its own (+0x5a38910: 1280x720, 1664x936,
-//!   1920x1080, 2560x1440, 3840x2160 at 60 Hz, table +0x615c0c0), not the
-//!   DXGI output's, which is why `VICTORY_DISPLAY_MODE` changes nothing.
-//!   Here that block becomes: write the size asked for into the settings
-//!   (+0x204/+0x208), then the title's own else-path (screen size set,
-//!   +0xd8c3a0 if the height changed). Everything that reads the settings
-//!   after it (the device parameters +0x1e0fb30, the render size +0x7b4e10)
-//!   sees the same size. The back buffers' pool (64 MB on Series X) is
-//!   checked to be used up but for 2 MB (+0x247af25, an `int3`); for another
-//!   size that check is jumped over.
-//! - **Render scale.** The upscaler the title picks (+0x7e93f0: 6, its own,
-//!   except on Series S with a flag, 7, AMD FidelityFX) gives the render
-//!   size from the output size (+0x7e92f0 → the upscaler's +0x50 method):
-//!   its own (+0x7e9440) multiplies by a scale at +0x90 of it, set to 2/3 at
-//!   +0x28f1e78 (so 2560x1440 for 4K, 1280x720 for 1080p);
-//!   `VICTORY_RENDER_SCALE` replaces that constant (Series X; run res-4 at
-//!   1.0). Right after it (+0x28f1e87) the largest render size (+0x94, what
-//!   the render targets are made for) is max(2/3, scale); with the switch
-//!   that `vmaxss` becomes a `vmovss`, so it is the scale asked for (by
-//!   shortside, halfwave50 issue #1, cell frame 273 to 254 ms at 0.5 on
-//!   4K). The render size method (+0x7e9440, vtable +0x6300c40 slot 0x50)
-//!   clamps the scale to 0.2..1.0 (`vminss` with the 1.0 at +0x5fc6ed8);
-//!   the largest render size method (+0x7e9380, slot 0x58) reads +0x94
-//!   unclamped. Both are called once, from +0x1de4105, with the output
-//!   size; nothing there caps the render size at the output. A scale above
-//!   1.0 (a render size larger than the output, `VICTORY_RENDER_SIZE`)
-//!   turns that `vminss` into a `vmovaps` too, so both sizes are the scale
-//!   asked for. FidelityFX's (+0x28ef680, Series S) multiplies by 1.0 on Series X,
-//!   2/3 on Series S. The fork also changes that one (`VICTORY_FFX_SCALE`),
-//!   but it is left out here: at 0.5 on Series S FidelityFX's jitter phase
-//!   count came back 0 and the title divided by it (+0x28f03e8).
-//! - **Upscaler.** `VICTORY_UPSCALER=<kind>` makes the picker return
-//!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX.
-//! - **Interface size.** With `VICTORY_OUTPUT` alone the interface (button
-//!   prompts, subtitles, HUD) is laid out for 3840x2160 and drawn into the
-//!   smaller output from its top left corner: at 1920x1080 every box is
-//!   twice as large and twice as far from the corner (runs 2026-11-27
-//!   03:23:57 against 03:28:13). The screen size the output patch sets is
-//!   not where the 3840x2160 comes from: by DexNom (`native_1440p.rs`, which
-//!   writes 2560x1440 there) the interface surface follows the largest
-//!   entry of the title's own display mode list (+0x615c100, 3840x2160 at
-//!   60 Hz, read only by the list's builder +0x5a38910), the console's
-//!   display. A second size pair next to the screen size (+0xa9438ec, the
-//!   interface surfaces of +0x5eb2590 and the settings menu's preview at
-//!   +0x58048d4 read it) has no direct writer; DexNom finds it stays at
-//!   3840x2160. `VICTORY_UI_SIZE=<w>x<h>` writes that mode entry. Not yet
-//!   traced: which reader of the list sizes the interface (a game run
-//!   decides).
-// Ported from avatarmanz/VIctory-7900XTX (crates/victory-loader/src/resolution.rs,
-// commit e151e71 and its follow-up for the back buffer pool check), GPL-3.0-or-later.
+//! Two more places change with it, all three written together or none:
+//! - `pool_check`: after the back buffers are made in their pool the title
+//!   stops (`int3`) unless less than 2 MB of the pool is left over; a smaller
+//!   output leaves more, so the check's `jbe` becomes a `jmp` over it.
+//! - `divide`: an upscaler's divide by a count that a smaller output can make
+//!   zero (an integer divide by zero stops the title). It becomes a call to a
+//!   guard written into unused `int3` padding (`padding`): the same divide,
+//!   by 1 where the count is 0. The caller uses the remainder only; the guard
+//!   uses `ecx`, which the caller does not read after the divide.
+//!
+//! Nothing here is a constant of the title's: the settings' fields and the
+//! called functions are read from the block's own bytes, after its
+//! instructions are checked to be the ones this is written for ([`fits`]),
+//! and every site is compared with the image before anything is written.
 
-/// What became of a site.
+/// The switch.
+pub const SWITCH: &str = "VICTORY_OUTPUT";
+
+/// The places in the title's code (offsets in its image and the bytes found
+/// there) and its display modes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Table {
+    pub output: (u32, Vec<u8>),
+    pub pool_check: (u32, Vec<u8>),
+    pub divide: (u32, Vec<u8>),
+    pub padding: (u32, Vec<u8>),
+    pub modes: Vec<(u32, u32)>,
+}
+
+/// The table of the build this was written for, which the title profile's
+/// `[resolution]` takes the place of (`apps/victory` `tables.rs`): the output
+/// block, the back buffers' pool check, the divide and the padding for its
+/// guard, each with the bytes there, and the title's display modes.
+pub fn built_in() -> Table {
+    Table {
+        output: (
+            0x0224_352b,
+            vec![
+                0x8b, 0x0d, 0x9b, 0x03, 0x70, 0x08, 0x8b, 0x86, 0x04, 0x02, 0x00, 0x00, 0x39, 0xc1, 0x75, 0x0d, 0x8b,
+                0x96, 0x08, 0x02, 0x00, 0x00, 0xe8, 0xea, 0x4b, 0x23, 0x00, 0xeb, 0x20, 0x8b, 0xbe, 0x08, 0x02, 0x00,
+                0x00, 0x8b, 0x2d, 0x7c, 0x03, 0x70, 0x08, 0x89, 0xc1, 0x89, 0xfa, 0xe8, 0xd3, 0x4b, 0x23, 0x00, 0x39,
+                0xfd, 0x74, 0x07, 0xb1, 0x01, 0xe8, 0x38, 0x8e, 0xb4, 0xfe,
+            ],
+        ),
+        pool_check: (0x0247_af25, vec![0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0x76, 0x01, 0xcc]),
+        divide: (0x028f_03e8, vec![0xf7, 0xb7, 0x0c, 0x01, 0x00, 0x00]),
+        padding: (0x05f4_0966, vec![0xcc; 16]),
+        modes: vec![(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)],
+    }
+}
+
+/// The length of the output block.
+const OUTPUT_LEN: usize = 61;
+/// The guard's length.
+const GUARD_LEN: usize = 15;
+
+/// What the output block's bytes say: the settings' width and height fields
+/// (offsets from `rsi`) and the image offsets of the screen size's setter,
+/// the screen's height and the function that answers a change of height.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Patched {
-    Done,
-    /// Its bytes are not the ones expected: left alone.
-    Differs,
-    Failed(&'static str),
+struct Block {
+    width_field: u32,
+    height_field: u32,
+    setter: u32,
+    screen_height: u32,
+    height_changed: u32,
 }
 
-/// Sizes the title has a display mode for (its own list, +0x615c0c0).
-pub const MODES: [(u32, u32); 5] = [
-    (1280, 720),
-    (1664, 936),
-    (1920, 1080),
-    (2560, 1440),
-    (3840, 2160),
-];
+fn le32(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(b[at..at + 4].try_into().expect("four bytes"))
+}
 
-/// `VICTORY_OUTPUT=<w>x<h>`: one of [`MODES`]. `None` if unset or not one
-/// (said why).
-pub fn asked_output() -> Option<(u32, u32)> {
-    let spec = std::env::var("VICTORY_OUTPUT").ok()?;
-    let size = parse_output(&spec);
-    if size.is_none() {
-        eprintln!(
-            "VIctory: VICTORY_OUTPUT={spec}: expected one of the title's modes: 1920x1080, 2560x1440, 1280x720, 1664x936, 3840x2160"
-        );
+/// The image offset a `rel32` ending at `end` of the block at `rva` leads to.
+fn target(rva: u32, b: &[u8], end: usize) -> u32 {
+    rva.wrapping_add(end as u32).wrapping_add(le32(b, end - 4))
+}
+
+/// The `rel32` from the end of an instruction at image offset `next` to `to`.
+fn rel(to: u32, next: u32) -> [u8; 4] {
+    to.wrapping_sub(next).to_le_bytes()
+}
+
+/// Reads the output block, if it holds the instructions this is written for:
+/// ```text
+///  0 mov ecx, [rip+d]        ; the screen's width
+///  6 mov eax, [rsi+width]
+/// 12 cmp ecx, eax ; jne 29
+/// 16 mov edx, [rsi+height]
+/// 22 call setter ; jmp 61
+/// 29 mov edi, [rsi+height]
+/// 35 mov ebp, [rip+d]        ; the screen's height, right after its width
+/// 41 mov ecx, eax ; mov edx, edi
+/// 45 call setter
+/// 50 cmp ebp, edi ; je 61
+/// 54 mov cl, 1 ; call height_changed
+/// ```
+fn block(rva: u32, b: &[u8]) -> Result<Block, &'static str> {
+    let shape = b.len() == OUTPUT_LEN
+        && b[0..2] == [0x8b, 0x0d]
+        && b[6..8] == [0x8b, 0x86]
+        && b[12..14] == [0x39, 0xc1]
+        && (b[14], 16 + b[15] as usize) == (0x75, 29)
+        && b[16..18] == [0x8b, 0x96]
+        && b[22] == 0xe8
+        && (b[27], 29 + b[28] as usize) == (0xeb, OUTPUT_LEN)
+        && b[29..31] == [0x8b, 0xbe]
+        && b[35..37] == [0x8b, 0x2d]
+        && b[41..45] == [0x89, 0xc1, 0x89, 0xfa]
+        && b[45] == 0xe8
+        && b[50..52] == [0x39, 0xfd]
+        && (b[52], 54 + b[53] as usize) == (0x74, OUTPUT_LEN)
+        && b[54..57] == [0xb1, 0x01, 0xe8];
+    if !shape {
+        return Err("the output block is not the instructions it is written for");
     }
-    size
-}
-
-/// `VICTORY_UI_SIZE=<w>x<h>`: one of [`MODES`], the size the title's
-/// largest display mode is given ([`DISPLAY_MODE`]). `None` if unset or not
-/// one (said why).
-pub fn asked_ui_size() -> Option<(u32, u32)> {
-    let spec = std::env::var("VICTORY_UI_SIZE").ok()?;
-    let size = parse_output(&spec);
-    if size.is_none() {
-        eprintln!(
-            "VIctory: VICTORY_UI_SIZE={spec}: expected one of the title's modes: 1920x1080, 2560x1440, 1280x720, 1664x936, 3840x2160"
-        );
+    let block = Block {
+        width_field: le32(b, 8),
+        height_field: le32(b, 18),
+        setter: target(rva, b, 27),
+        screen_height: target(rva, b, 41),
+        height_changed: target(rva, b, OUTPUT_LEN),
+    };
+    if le32(b, 31) != block.height_field || target(rva, b, 50) != block.setter {
+        return Err("the output block's two paths read different fields or call different setters");
     }
-    size
-}
-
-pub fn parse_output(spec: &str) -> Option<(u32, u32)> {
-    let (w, h) = spec.trim().split_once(['x', 'X'])?;
-    let size = (w.trim().parse().ok()?, h.trim().parse().ok()?);
-    MODES.contains(&size).then_some(size)
-}
-
-/// The largest render size a scale may give: the largest one tested
-/// (3840x2160, run res-4 at scale 1.0 on a 4K output).
-pub const MAX_RENDER: (u32, u32) = (3840, 2160);
-
-/// The output size the title has when `VICTORY_OUTPUT` is not set: its
-/// settings' 3840x2160 (as a Series X wrote them).
-pub const SETTINGS_OUTPUT: (u32, u32) = (3840, 2160);
-
-/// The render size the title's own upscaler gives for `output` at `scale`
-/// (+0x7e9440 without its clamp: the output times the scale in `f32`,
-/// truncated).
-pub fn render_size(output: (u32, u32), scale: f32) -> (u32, u32) {
-    (
-        (output.0 as f32 * scale) as u32,
-        (output.1 as f32 * scale) as u32,
-    )
-}
-
-/// The render scale asked for: `VICTORY_RENDER_SIZE=<w>x<h>` (it needs
-/// `VICTORY_OUTPUT`, and wins over the scale if both are set) or
-/// `VICTORY_RENDER_SCALE=<s>`, with the output size it is for. `None` if
-/// neither is set or the one set is refused (said why).
-pub fn asked_render_scale(output: Option<(u32, u32)>) -> Option<f32> {
-    let size = std::env::var("VICTORY_RENDER_SIZE").ok();
-    let scale = std::env::var("VICTORY_RENDER_SCALE").ok();
-    match (size, scale) {
-        (Some(spec), other) => {
-            if other.is_some() {
-                eprintln!(
-                    "VIctory: VICTORY_RENDER_SIZE and VICTORY_RENDER_SCALE both set: VICTORY_RENDER_SIZE={spec} is used"
-                );
-            }
-            let Some(output) = output else {
-                eprintln!(
-                    "VIctory: VICTORY_RENDER_SIZE={spec}: needs VICTORY_OUTPUT (the scale is the render size over the output)"
-                );
-                return None;
-            };
-            let s = parse_render_size(&spec, output);
-            if s.is_none() {
-                eprintln!(
-                    "VIctory: VICTORY_RENDER_SIZE={spec}: expected <w>x<h> of the output's shape ({}x{}) at 0.5 to 2.0 of it, at most {}x{}",
-                    output.0, output.1, MAX_RENDER.0, MAX_RENDER.1
-                );
-            }
-            s
-        }
-        (None, Some(spec)) => {
-            let output = output.unwrap_or(SETTINGS_OUTPUT);
-            let s = parse_render_scale(&spec).filter(|&s| fits(output, s));
-            if s.is_none() {
-                eprintln!(
-                    "VIctory: VICTORY_RENDER_SCALE={spec}: expected 0.5 to 2.0, a render size of at most {}x{} for the output {}x{}",
-                    MAX_RENDER.0, MAX_RENDER.1, output.0, output.1
-                );
-            }
-            s
-        }
-        (None, None) => None,
+    if target(rva, b, 6) != block.screen_height.wrapping_sub(4) {
+        return Err("the output block's screen width is not right before its height");
     }
+    Ok(block)
 }
 
-/// A render size no larger than [`MAX_RENDER`].
-fn fits(output: (u32, u32), scale: f32) -> bool {
-    let (w, h) = render_size(output, scale);
-    w <= MAX_RENDER.0 && h <= MAX_RENDER.1
+/// Whether `table` is what this is written for (the image itself is compared
+/// when the patch is placed).
+pub fn fits(table: &Table) -> Result<(), &'static str> {
+    block(table.output.0, &table.output.1)?;
+    let p = &table.pool_check.1;
+    if !(p.len() == 9 && p[0..2] == [0x48, 0x3d] && p[6..9] == [0x76, 0x01, 0xcc]) {
+        return Err("the pool check is not `cmp rax, imm32 ; jbe +1 ; int3`");
+    }
+    let d = &table.divide.1;
+    if !(d.len() == 6 && d[0..2] == [0xf7, 0xb7]) {
+        return Err("the divide is not `div dword [rdi + disp32]`");
+    }
+    let pad = &table.padding.1;
+    if pad.len() < GUARD_LEN || pad.iter().any(|&b| b != 0xcc) {
+        return Err("the padding is not 15 or more int3 bytes");
+    }
+    if table.modes.is_empty() {
+        return Err("no display mode");
+    }
+    Ok(())
 }
 
-/// 0.5 to 2.0 (0.5: half the output's width and height; above 1.0 a
-/// render size larger than the output). The title's own clamp is 0.2 to
-/// 1.0; above 1.0 [`OWN_SCALE_CLAMP`] is lifted with it.
-pub fn parse_render_scale(spec: &str) -> Option<f32> {
-    spec.trim()
-        .parse::<f32>()
-        .ok()
-        .filter(|s| (0.5..=2.0).contains(s))
-}
-
-/// `<w>x<h>` for `output`: the scale whose [`render_size`] is exactly that
-/// (the title has one scale for both sides, so the size must have the
-/// output's shape), 0.5 to 2.0, within [`MAX_RENDER`].
-pub fn parse_render_size(spec: &str, output: (u32, u32)) -> Option<f32> {
-    let (w, h) = spec.trim().split_once(['x', 'X'])?;
-    let size: (u32, u32) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
-    let first = size.0 as f32 / output.0 as f32;
-    // Truncation can land one short; the next float up then reaches it.
-    [first, first.next_up()]
-        .into_iter()
-        .find(|&s| render_size(output, s) == size)
-        .filter(|&s| (0.5..=2.0).contains(&s) && fits(output, s))
-}
-
-/// `VICTORY_UPSCALER=<kind>`: 6 (the title's own) or 7 (FidelityFX).
-pub fn asked_upscaler() -> Option<u32> {
-    let spec = std::env::var("VICTORY_UPSCALER").ok()?;
-    let kind = spec
+/// The size the switch's value asks for: `<w>x<h>`, one of the title's modes,
+/// and on the Series S profile at most 1920x1080 (its back buffers hold no
+/// more). Says why where it is refused.
+pub fn wanted(value: &str, table: &Table, series_s: bool) -> Result<(u32, u32), String> {
+    let modes = || table.modes.iter().map(|(w, h)| format!("{w}x{h}")).collect::<Vec<_>>().join(", ");
+    let size = value
         .trim()
-        .parse::<u32>()
-        .ok()
-        .filter(|k| matches!(k, 6 | 7));
-    if kind.is_none() {
-        eprintln!(
-            "VIctory: VICTORY_UPSCALER={spec}: expected 6 (the title's own) or 7 (FidelityFX)"
-        );
+        .split_once(['x', 'X'])
+        .and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?)))
+        .filter(|size| table.modes.contains(size))
+        .ok_or_else(|| format!("{SWITCH}={value}: not one of the title's display modes ({})", modes()))?;
+    if series_s && size.0 * size.1 > 1920 * 1080 {
+        return Err(format!("{SWITCH}={value}: the Series S profile's back buffers hold 1920x1080 at most"));
     }
-    kind
+    Ok(size)
 }
 
-/// A place to change: its offset in the image and the bytes there
-/// (compared first; the replacement is at most as long).
-pub struct Site {
-    pub at: usize,
-    pub what: &'static str,
-    pub bytes: &'static [u8],
-}
-
-/// The screen size setter, its screen height, and what +0x22434a0 calls when
-/// the height changed.
-pub const SET_SCREEN_SIZE: usize = 0x2478130;
-pub const SCREEN_HEIGHT: usize = 0xa9438d0;
-pub const HEIGHT_CHANGED: usize = 0xd8c3a0;
-
-/// +0x22434a0 from +0x224352b to +0x2243568: the settings' size handed to
-/// the screen size.
-pub const OUTPUT: Site = Site {
-    at: 0x224352b,
-    what: "settings' output size applied",
-    bytes: &[
-        0x8b, 0x0d, 0x9b, 0x03, 0x70, 0x08, // mov ecx, [+0xa9438cc]
-        0x8b, 0x86, 0x04, 0x02, 0x00, 0x00, // mov eax, [rsi+204h]
-        0x39, 0xc1, 0x75, 0x0d, // cmp ecx, eax ; jne
-        0x8b, 0x96, 0x08, 0x02, 0x00, 0x00, // mov edx, [rsi+208h]
-        0xe8, 0xea, 0x4b, 0x23, 0x00, 0xeb, 0x20, // call +0x2478130 ; jmp +0x2243568
-        0x8b, 0xbe, 0x08, 0x02, 0x00, 0x00, // mov edi, [rsi+208h]
-        0x8b, 0x2d, 0x7c, 0x03, 0x70, 0x08, // mov ebp, [+0xa9438d0]
-        0x89, 0xc1, 0x89, 0xfa, // mov ecx, eax ; mov edx, edi
-        0xe8, 0xd3, 0x4b, 0x23, 0x00, // call +0x2478130
-        0x39, 0xfd, 0x74, 0x07, 0xb1, 0x01, // cmp ebp, edi ; je ; mov cl, 1
-        0xe8, 0x38, 0x8e, 0xb4, 0xfe, // call +0xd8c3a0
-    ],
-};
-
-/// +0x247ad10, after the back buffers are made in their pool (64 MB on
-/// Series X, 82 MB on Series S, from +0x247ad45): `int3` unless less than
-/// 2 MB of the pool is left over. Sized for 3840x2160; at 1920x1080 49 MB
-/// are left (run res-1 stopped here). With another output size the check
-/// becomes a jump over the `int3`; the pool stays as large.
-pub const POOL_CHECK: Site = Site {
-    at: 0x247af25,
-    what: "back buffer pool's left-over check",
-    bytes: &[0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0x76, 0x01, 0xcc], // cmp rax, 1FFFFFh ; jbe +1 ; int3
-};
-
-/// What goes at [`POOL_CHECK`]: `jmp +1` in place of `jbe +1`.
-pub fn pool_check_code() -> Vec<u8> {
-    let mut c = POOL_CHECK.bytes[..8].to_vec();
-    c[6] = 0xeb;
-    c
-}
-
-/// The title's own upscaler, its method +0x28f1e70: `mov dword [rcx+90h],
-/// 2/3` (the scale +0x7e9440 renders at).
-pub const OWN_SCALE: Site = Site {
-    at: 0x28f1e78,
-    what: "the title's own upscaler's render scale",
-    bytes: &[0xc7, 0x81, 0x90, 0x00, 0x00, 0x00, 0xab, 0xaa, 0x2a, 0x3f],
-};
-
-/// Right after [`OWN_SCALE`] in the same method: `vmaxss xmm0, xmm0,
-/// [rsi+90h]`, the largest render size (+0x94, what the render targets are
-/// made for) as max(2/3, the scale). By shortside (halfwave50 issue #1);
-/// these bytes are the instruction's encoding as they gave it, not checked
-/// against the title here (the load-time compare does that).
-pub const OWN_SCALE_MAX: Site = Site {
-    at: 0x28f1e87,
-    what: "the title's own upscaler's largest render size",
-    bytes: &[0xc5, 0xfa, 0x5f, 0x86, 0x90, 0x00, 0x00, 0x00], // vmaxss xmm0, xmm0, [rsi+90h]
-};
-
-/// What goes at [`OWN_SCALE_MAX`]: `vmovss xmm0, [rsi+90h]`, the scale
-/// alone (the same operands, the opcode 0x10 for 0x5f).
-pub fn own_scale_max_code() -> Vec<u8> {
-    let mut c = OWN_SCALE_MAX.bytes.to_vec();
-    c[2] = 0x10;
-    c
-}
-
-/// The title's own upscaler's render size method, +0x7e9440: `vminss
-/// xmm1, xmm1, xmm0`, the scale clamped to at most 1.0 (xmm1 holds the 1.0
-/// of +0x5fc6ed8, a constant other code reads too, so the instruction is
-/// changed, not the constant).
-pub const OWN_SCALE_CLAMP: Site = Site {
-    at: 0x7e9459,
-    what: "the title's own upscaler's render scale clamp to 1.0",
-    bytes: &[0xc5, 0xf2, 0x5d, 0xc8], // vminss xmm1, xmm1, xmm0
-};
-
-/// What goes at [`OWN_SCALE_CLAMP`]: `vmovaps xmm1, xmm0`, the scale
-/// unclamped (its lower clamp, 0.2, stays).
-pub fn own_scale_clamp_code() -> Vec<u8> {
-    vec![0xc5, 0xf8, 0x28, 0xc8]
-}
-
-/// The upscaler's `divl 0x10c(%rdi)` (a round-robin distributor's divisor),
-/// +0x28f03e8. When the resolution patch shrinks the output the divisor can
-/// be zero, which traps (0xc0000094); the patch redirects it to a trampoline
-/// that clamps the divisor to 1.
-pub const DIV_ZERO: Site = Site {
-    at: 0x28f03e8,
-    what: "the upscaler's divide by the bucket count",
-    bytes: &[0xf7, 0xb7, 0x0c, 0x01, 0x00, 0x00],
-};
-
-/// Padding at the end of `.text` that holds the divide-clamp trampoline.
-pub const DIV_TRAMP: Site = Site {
-    at: 0x5f40966,
-    what: "padding for the divide-clamp trampoline",
-    bytes: &[0xcc; 16],
-};
-
-/// The upscaler picker, +0x7e93f0, to its first `ret`.
-pub const PICKER: Site = Site {
-    at: 0x7e93f0,
-    what: "upscaler picker",
-    bytes: &[
-        0x48, 0x83, 0xec, 0x28, 0x80, 0x3d, 0x6d, 0xf0, 0x3a, 0x07, 0x00, 0x75, 0x09, 0x83, 0x3d,
-        0x68, 0xf0, 0x3a, 0x07, 0x00, 0x74, 0x28, 0xe8, 0x35, 0xbd, 0x88, 0xff, 0x8a, 0x0d, 0x5b,
-        0xf0, 0x3a, 0x07, 0x80, 0xe1, 0x40, 0x80, 0xf9, 0x01, 0xb9, 0x07, 0x00, 0x00, 0x00, 0x83,
-        0xd9, 0x00, 0x84, 0xc0, 0xb8, 0x06, 0x00, 0x00, 0x00, 0x0f, 0x45, 0xc1, 0x48, 0x83, 0xc4,
-        0x28, 0xc3,
-    ],
-};
-
-/// The last entry of the title's display mode list (+0x615c0c0, five of
-/// 16 bytes: width, height, refresh rate as a fraction), 3840x2160 at 60/1.
-/// Data, not code; only the list's builder +0x5a38910 reads it.
-pub const DISPLAY_MODE: Site = Site {
-    at: 0x615c100,
-    what: "the title's largest display mode (its interface size)",
-    bytes: &[
-        0x00, 0x0f, 0x00, 0x00, 0x70, 0x08, 0x00, 0x00, // 3840, 2160
-        0x3c, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, // 60 / 1
-    ],
-};
-
-/// What goes at [`DISPLAY_MODE`] for `width` x `height` (the refresh rate
-/// kept).
-pub fn display_mode_code(width: u32, height: u32) -> Vec<u8> {
-    let mut c = Vec::with_capacity(DISPLAY_MODE.bytes.len());
-    c.extend(width.to_le_bytes());
-    c.extend(height.to_le_bytes());
-    c.extend(&DISPLAY_MODE.bytes[8..]);
-    c
-}
-
-/// `rel32` from the end of an instruction at image offset `next` to `to`.
-fn rel(to: usize, next: usize) -> [u8; 4] {
-    ((to as i64 - next as i64) as i32).to_le_bytes()
-}
-
-/// What goes at [`OUTPUT`] for `width` x `height` (the same length).
-pub fn output_code(width: u32, height: u32) -> Vec<u8> {
-    let at = OUTPUT.at;
-    let mut c = Vec::with_capacity(OUTPUT.bytes.len());
+/// What goes at the output block for `width` x `height`: the size written
+/// into the settings, then the title's own changed-size path.
+fn output_code(rva: u32, b: Block, width: u32, height: u32) -> Vec<u8> {
+    let mut c = Vec::with_capacity(OUTPUT_LEN);
     c.push(0xb8); // mov eax, width
     c.extend(width.to_le_bytes());
-    c.extend([0x89, 0x86, 0x04, 0x02, 0x00, 0x00]); // mov [rsi+204h], eax
+    c.extend([0x89, 0x86]); // mov [rsi+width], eax
+    c.extend(b.width_field.to_le_bytes());
     c.push(0xbf); // mov edi, height
     c.extend(height.to_le_bytes());
-    c.extend([0x89, 0xbe, 0x08, 0x02, 0x00, 0x00]); // mov [rsi+208h], edi
-    c.extend([0x8b, 0x2d]); // mov ebp, [screen height]
-    c.extend(rel(SCREEN_HEIGHT, at + c.len() + 4));
+    c.extend([0x89, 0xbe]); // mov [rsi+height], edi
+    c.extend(b.height_field.to_le_bytes());
+    c.extend([0x8b, 0x2d]); // mov ebp, [the screen's height]
+    c.extend(rel(b.screen_height, rva + c.len() as u32 + 4));
     c.extend([0x89, 0xc1, 0x89, 0xfa]); // mov ecx, eax ; mov edx, edi
-    c.push(0xe8); // call the setter
-    c.extend(rel(SET_SCREEN_SIZE, at + c.len() + 4));
-    let end = OUTPUT.bytes.len();
-    c.extend([0x39, 0xfd, 0x74, (end - (c.len() + 4)) as u8]); // cmp ebp, edi ; je end
-    c.extend([0xb1, 0x01, 0xe8]); // mov cl, 1 ; call
-    c.extend(rel(HEIGHT_CHANGED, at + c.len() + 4));
-    c.extend([0xeb, (end - (c.len() + 2)) as u8]); // jmp end
-    c.resize(end, 0xcc);
+    c.push(0xe8); // call setter
+    c.extend(rel(b.setter, rva + c.len() as u32 + 4));
+    c.extend([0x39, 0xfd, 0x74, (OUTPUT_LEN - (c.len() + 4)) as u8]); // cmp ebp, edi ; je end
+    c.extend([0xb1, 0x01, 0xe8]); // mov cl, 1 ; call height_changed
+    c.extend(rel(b.height_changed, rva + c.len() as u32 + 4));
+    c.extend([0xeb, (OUTPUT_LEN - (c.len() + 2)) as u8]); // jmp end
+    c.resize(OUTPUT_LEN, 0xcc);
     c
 }
 
-/// What goes at [`OWN_SCALE`] for `scale`.
-pub fn own_scale_code(scale: f32) -> Vec<u8> {
-    let mut c = OWN_SCALE.bytes[..6].to_vec();
-    c.extend(scale.to_le_bytes());
+/// The guard written into the padding: the divide, by 1 where the count is 0.
+fn guard_code(divide: &[u8]) -> Vec<u8> {
+    let mut c = vec![0x8b, 0x8f]; // mov ecx, [rdi+disp32]
+    c.extend(&divide[2..6]);
+    c.extend([0x85, 0xc9, 0x75, 0x02, 0xb1, 0x01]); // test ecx, ecx ; jnz +2 ; mov cl, 1
+    c.extend([0xf7, 0xf1, 0xc3]); // div ecx ; ret
     c
 }
 
-/// The trampoline written at [`DIV_TRAMP`]: divides `edx:eax` by the
-/// divisor in `[rdi+0x10c]`, clamped to 1 when it is zero (the quotient in
-/// `eax` is discarded by the caller; only the remainder in `edx` matters).
-pub fn div_trampoline_code() -> Vec<u8> {
-    vec![
-        0x8b, 0x8f, 0x0c, 0x01, 0x00, 0x00, // mov ecx, [rdi+0x10c]
-        0x85, 0xc9, // test ecx, ecx
-        0x75, 0x02, // jnz +2
-        0xb1, 0x01, // mov cl, 1
-        0xf7, 0xf1, // div ecx
-        0xc3, // ret
-    ]
+/// A place to write: its offset, the bytes compared there and the bytes
+/// written over them (as long).
+pub type Site = (u32, Vec<u8>, Vec<u8>);
+
+/// Every site with the bytes to write over it, for `width` x `height`.
+pub fn sites(table: &Table, width: u32, height: u32) -> Result<Vec<Site>, &'static str> {
+    fits(table)?;
+    let (orva, obytes) = &table.output;
+    let output = output_code(*orva, block(*orva, obytes)?, width, height);
+    let mut pool = table.pool_check.1.clone();
+    pool[6] = 0xeb; // jbe +1 -> jmp +1
+    let (drva, dbytes) = &table.divide;
+    let mut call = vec![0xe8];
+    call.extend(rel(table.padding.0, drva + 5));
+    call.push(0x90);
+    let mut guard = guard_code(dbytes);
+    guard.resize(table.padding.1.len(), 0xcc);
+    Ok(vec![
+        (*orva, obytes.clone(), output),
+        (table.pool_check.0, table.pool_check.1.clone(), pool),
+        (table.padding.0, table.padding.1.clone(), guard),
+        (*drva, dbytes.clone(), call),
+    ])
 }
 
-/// What goes at [`DIV_ZERO`]: a 5-byte `call` to the trampoline and a NOP.
-pub fn div_call_code() -> Vec<u8> {
-    let mut c = vec![0xe8];
-    c.extend(rel(DIV_TRAMP.at, DIV_ZERO.at + 5));
-    c.push(0x90);
-    c
-}
-
-/// `mov eax, kind ; ret`.
-pub fn picker_code(kind: u32) -> Vec<u8> {
-    let mut c = vec![0xb8];
-    c.extend(kind.to_le_bytes());
-    c.push(0xc3);
-    c
-}
-
-/// Compares `site`'s bytes in the image of `size` bytes at `base`.
-///
-/// # Safety
-/// The image is mapped.
-pub unsafe fn matches(base: usize, size: usize, site: &Site) -> Patched {
-    if site
-        .at
-        .checked_add(site.bytes.len())
-        .is_none_or(|end| end > size)
-    {
-        return Patched::Failed("outside the image");
-    }
-    // SAFETY: inside the mapped image (checked above).
-    let there =
-        unsafe { std::slice::from_raw_parts((base + site.at) as *const u8, site.bytes.len()) };
-    if there == site.bytes {
-        Patched::Done
-    } else {
-        Patched::Differs
-    }
-}
-
-/// Writes `code` over `site` if its bytes are the expected ones.
-///
-/// # Safety
-/// The image stays mapped and no thread runs its code yet.
+/// Sets the output size of the image mapped at `base` to `width` x `height`,
+/// every site or none, before any title thread runs. Says why if nothing
+/// was written.
 #[cfg(windows)]
-pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patched {
-    // SAFETY: the caller's promise.
-    unsafe { write_together(base, size, &[(site, code)]) }
-}
-
-/// Writes each code over its site, all of them or none: every site's bytes
-/// are compared and every range made writable before any is copied, so a
-/// mismatch or a refusal at one site leaves the others as they were too.
-///
-/// # Safety
-/// The image stays mapped and no thread runs its code yet.
-#[cfg(windows)]
-pub unsafe fn write_together(base: usize, size: usize, parts: &[(&Site, &[u8])]) -> Patched {
+pub fn patch(base: u64, width: u32, height: u32, table: &Table) -> Result<(), String> {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    for (site, code) in parts {
-        if code.len() > site.bytes.len() {
-            return Patched::Failed("replacement longer than the bytes compared");
-        }
-        // SAFETY: the caller's promise.
-        let found = unsafe { matches(base, size, site) };
-        if found != Patched::Done {
-            return found;
+    let sites = sites(table, width, height)?;
+    let at = |rva: u32| (base + u64::from(rva)) as *mut u8;
+    for (rva, old, _) in &sites {
+        // SAFETY: the image is mapped and the sites are in its code (the
+        // profile's offsets, read before anything is written).
+        let now = unsafe { std::slice::from_raw_parts(at(*rva), old.len()) };
+        if now != &old[..] {
+            return Err(format!("not the build the profile names (the bytes at {rva:#x} differ)"));
         }
     }
-    // (address, length, protection before)
-    let mut opened: Vec<(usize, usize, u32)> = Vec::with_capacity(parts.len());
-    // SAFETY: inside the image (checked); made writable for this and put
-    // back, the last opened first (two sites may share a page); nothing
-    // runs it yet.
+    // Every site is made writable before any is written, so a refusal leaves
+    // the title as it was.
+    let mut prot = vec![0u32; sites.len()];
+    for (i, (rva, old, _)) in sites.iter().enumerate() {
+        // SAFETY: the title's code; only its protection changes.
+        if unsafe { VirtualProtect(at(*rva) as *const _, old.len(), PAGE_EXECUTE_READWRITE, &mut prot[i]) } == 0 {
+            for j in (0..i).rev() {
+                // SAFETY: as above; put back.
+                unsafe { VirtualProtect(at(sites[j].0) as *const _, sites[j].1.len(), prot[j], &mut prot[j]) };
+            }
+            return Err("the title's code could not be made writable".into());
+        }
+    }
+    // SAFETY: the sites are writable code of the title and no title thread
+    // runs yet. Protections go back in reverse order (two sites may share a
+    // page).
     unsafe {
-        for (site, code) in parts {
-            let at = base + site.at;
-            let mut old = 0;
-            if VirtualProtect(at as *const _, code.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-                for &(at, len, old) in opened.iter().rev() {
-                    let mut was = 0;
-                    VirtualProtect(at as *const _, len, old, &mut was);
-                }
-                return Patched::Failed("Windows would not make it writable");
-            }
-            opened.push((at, code.len(), old));
+        for (rva, _, new) in &sites {
+            std::ptr::copy_nonoverlapping(new.as_ptr(), at(*rva), new.len());
         }
-        for (site, code) in parts {
-            std::ptr::copy_nonoverlapping(code.as_ptr(), (base + site.at) as *mut u8, code.len());
+        for (i, (rva, old, _)) in sites.iter().enumerate().rev() {
+            VirtualProtect(at(*rva) as *const _, old.len(), prot[i], &mut prot[i]);
         }
-        for &(at, len, old) in opened.iter().rev() {
-            let mut was = 0;
-            VirtualProtect(at as *const _, len, old, &mut was);
-            FlushInstructionCache(GetCurrentProcess(), at as *const _, len);
-        }
+        FlushInstructionCache(GetCurrentProcess(), std::ptr::null(), 0);
     }
-    Patched::Done
-}
-
-/// Sites written together, each with its replacement.
-#[cfg(windows)]
-type Group = Vec<(&'static Site, Vec<u8>)>;
-
-/// Applies what the switches ask for; a line each in the log and on
-/// standard output.
-///
-/// # Safety
-/// The image of `size` bytes at `base` stays mapped and no thread runs its
-/// code yet.
-#[cfg(windows)]
-pub unsafe fn apply_asked(base: usize, size: usize) {
-    // Sites that only make sense together go in one group, written all or
-    // none: a smaller output with the pool check left in stops the title,
-    // and the check gone without a smaller output is pointless.
-    let mut asked: Vec<(Group, String)> = Vec::new();
-    let output = asked_output();
-    if let Some((w, h)) = output {
-        let mut group = vec![(&OUTPUT, output_code(w, h))];
-        if (w, h) != (3840, 2160) {
-            group.push((&POOL_CHECK, pool_check_code()));
-        }
-        asked.push((group, format!("{w}x{h}")));
-    }
-    if let Some((w, h)) = asked_ui_size() {
-        asked.push((
-            vec![(&DISPLAY_MODE, display_mode_code(w, h))],
-            format!("{w}x{h}"),
-        ));
-    }
-    let scale = asked_render_scale(output);
-    {
-        // One line on what the render scale is.
-        let out = output.unwrap_or(SETTINGS_OUTPUT);
-        let assumed = if output.is_none() {
-            " (the settings' size assumed)"
-        } else {
-            ""
-        };
-        let line = match scale {
-            Some(s) => {
-                let (w, h) = render_size(out, s);
-                format!(
-                    "resolution: render scale {s} asked: {w}x{h} render and largest render size for the {}x{} output{assumed} (written if the title's bytes match, lines below)",
-                    out.0, out.1
-                )
-            }
-            None => {
-                let (w, h) = render_size(out, 2.0 / 3.0);
-                format!(
-                    "resolution: render scale the title's own 2/3: {w}x{h} render for the {}x{} output{assumed}",
-                    out.0, out.1
-                )
-            }
-        };
-        tracing::info!("{line}");
-        println!("{line}");
-    }
-    if let Some(s) = scale {
-        // The scale and the largest render size follow it together; above
-        // 1.0 the render size method's clamp goes with them.
-        let mut group = vec![
-            (&OWN_SCALE, own_scale_code(s)),
-            (&OWN_SCALE_MAX, own_scale_max_code()),
-        ];
-        if s > 1.0 {
-            group.push((&OWN_SCALE_CLAMP, own_scale_clamp_code()));
-        }
-        asked.push((group, format!("{s}")));
-    }
-    if let Some(kind) = asked_upscaler() {
-        asked.push((
-            vec![(&PICKER, picker_code(kind))],
-            format!("returns {kind}"),
-        ));
-    }
-    // The divide-clamp: always on, so a small output that zeroes the
-    // distributor's divisor does not trap with 0xc0000094.
-    asked.push((
-        vec![
-            (&DIV_TRAMP, div_trampoline_code()),
-            (&DIV_ZERO, div_call_code()),
-        ],
-        "div-by-zero clamp".into(),
-    ));
-    for (group, value) in asked {
-        let parts: Vec<(&Site, &[u8])> = group.iter().map(|(s, c)| (*s, c.as_slice())).collect();
-        // SAFETY: the caller's promise.
-        let done = unsafe { write_together(base, size, &parts) };
-        for (site, _) in &parts {
-            let offset = format!("{:#x}", site.at);
-            match done {
-                Patched::Done => {
-                    tracing::info!(site = %offset, what = site.what, value, "resolution: patched")
-                }
-                Patched::Differs => {
-                    tracing::warn!(site = %offset, what = site.what, "resolution: not patched, the title's bytes at one of the sites written together are not the ones expected (another build?)")
-                }
-                Patched::Failed(why) => {
-                    tracing::warn!(site = %offset, what = site.what, why, "resolution: not patched")
-                }
-            }
-            println!(
-                "resolution: {} ({value}) at title+{offset}: {done:?}",
-                site.what
-            );
-        }
-    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -636,435 +294,118 @@ mod tests {
     use super::*;
 
     #[test]
-    fn switches_parse() {
-        assert_eq!(parse_output("1920x1080"), Some((1920, 1080)));
-        assert_eq!(parse_output(" 2560X1440 "), Some((2560, 1440)));
-        assert_eq!(parse_output("1600x900"), None);
-        assert_eq!(parse_output("1080p"), None);
-        assert_eq!(parse_render_scale("0.67"), Some(0.67));
-        assert_eq!(parse_render_scale("0.5"), Some(0.5));
-        assert_eq!(parse_render_scale("1"), Some(1.0));
-        assert_eq!(parse_render_scale("0.4"), None);
-        assert_eq!(parse_render_scale("1.5"), Some(1.5));
-        assert_eq!(parse_render_scale("2.5"), None);
+    fn the_built_in_table_fits() {
+        assert_eq!(fits(&built_in()), Ok(()));
     }
 
-    /// `VICTORY_RENDER_SIZE`: 2560x1440 for the 1920x1080 output (the
-    /// notmytempo comparison), exactly as the title truncates it; sizes of
-    /// another shape, outside 0.5 to 2.0 or past the largest tested one
-    /// are refused.
-    #[test]
-    fn render_sizes_parse() {
-        let s = parse_render_size("2560x1440", (1920, 1080)).unwrap();
-        assert!(s > 1.0);
-        assert_eq!(render_size((1920, 1080), s), (2560, 1440));
-        let own = parse_render_size("2560x1440", (3840, 2160)).unwrap();
-        assert_eq!(own, 2.0 / 3.0, "the title's own 2/3 at 4K");
-        assert_eq!(render_size((3840, 2160), own), (2560, 1440));
-        assert_eq!(render_size((1920, 1080), 2.0 / 3.0), (1280, 720));
-        assert_eq!(parse_render_size("2560x1080", (1920, 1080)), None);
-        assert_eq!(parse_render_size("800x450", (1920, 1080)), None);
-        assert_eq!(parse_render_size("3840x2160", (1280, 720)), None);
-        assert_eq!(parse_render_size("2560", (1920, 1080)), None);
-        // Every one of the title's sizes for every output it can reach.
-        for out in MODES {
-            for want in MODES {
-                let ratio = want.0 as f32 / out.0 as f32;
-                let got = parse_render_size(&format!("{}x{}", want.0, want.1), out);
-                if (0.5..=2.0).contains(&ratio) && want.0 <= MAX_RENDER.0 {
-                    let s = got.unwrap_or_else(|| panic!("{want:?} for {out:?}"));
-                    assert_eq!(render_size(out, s), want, "{want:?} for {out:?}");
-                } else {
-                    assert_eq!(got, None, "{want:?} for {out:?}");
-                }
-            }
+    /// A made-up title: the block at 0x1000 with fields 0x30 and 0x34, the
+    /// setter at 0x5000, the screen's width and height at 0x9000 and 0x9004,
+    /// the height's function at 0x6000.
+    fn table() -> Table {
+        let rva = 0x1000u32;
+        let mut b = vec![0x8b, 0x0d];
+        b.extend(rel(0x9000, rva + 6));
+        b.extend([0x8b, 0x86, 0x30, 0, 0, 0, 0x39, 0xc1, 0x75, 0x0d, 0x8b, 0x96, 0x34, 0, 0, 0, 0xe8]);
+        b.extend(rel(0x5000, rva + 27));
+        b.extend([0xeb, 0x20, 0x8b, 0xbe, 0x34, 0, 0, 0, 0x8b, 0x2d]);
+        b.extend(rel(0x9004, rva + 41));
+        b.extend([0x89, 0xc1, 0x89, 0xfa, 0xe8]);
+        b.extend(rel(0x5000, rva + 50));
+        b.extend([0x39, 0xfd, 0x74, 0x07, 0xb1, 0x01, 0xe8]);
+        b.extend(rel(0x6000, rva + 61));
+        Table {
+            output: (rva, b),
+            pool_check: (0x2000, vec![0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0x76, 0x01, 0xcc]),
+            divide: (0x3000, vec![0xf7, 0xb7, 0x0c, 0x01, 0x00, 0x00]),
+            padding: (0x4000, vec![0xcc; 16]),
+            modes: vec![(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)],
         }
-        // Other ratios (the later upscale tests): 1.5 and 1.25 at 1080p.
-        let s = parse_render_size("2880x1620", (1920, 1080)).unwrap();
-        assert_eq!(render_size((1920, 1080), s), (2880, 1620));
-        let s = parse_render_size("2400x1350", (1920, 1080)).unwrap();
-        assert_eq!(render_size((1920, 1080), s), (2400, 1350));
-        // A scale above what fits at 4K output.
-        assert!(!fits((3840, 2160), 1.5));
-        assert!(fits((1920, 1080), 2.0));
     }
 
     #[test]
-    fn the_clamp_code() {
-        let c = own_scale_clamp_code();
-        assert_eq!(c.len(), OWN_SCALE_CLAMP.bytes.len());
-        // The same register operands (ModRM 0xc8: xmm1, xmm0), vminss
-        // (F3 0F 5D, VEX vvvv xmm1) to vmovaps (0F 28, no vvvv).
-        assert_eq!(OWN_SCALE_CLAMP.bytes[3], c[3]);
-        assert_eq!((OWN_SCALE_CLAMP.bytes[2], c[2]), (0x5d, 0x28));
-    }
-
-    /// The calls and loads in the bytes compared are the ones the
-    /// replacement keeps.
-    #[test]
-    fn the_output_block_is_the_titles() {
-        let b = OUTPUT.bytes;
-        assert_eq!(b.len(), 61);
-        let target = |op_end: usize| {
-            (OUTPUT.at + op_end) as i64
-                + i64::from(i32::from_le_bytes(
-                    b[op_end - 4..op_end].try_into().unwrap(),
-                ))
-        };
-        assert_eq!(target(27), SET_SCREEN_SIZE as i64);
-        assert_eq!(target(50), SET_SCREEN_SIZE as i64);
-        assert_eq!(target(61), HEIGHT_CHANGED as i64);
-        assert_eq!(target(41), SCREEN_HEIGHT as i64);
-        assert_eq!(target(6), (SCREEN_HEIGHT - 4) as i64, "the width before it");
-        // jne to the else path at 29; jmp +0x20 and je +7 both land at the end.
-        assert_eq!((b[14], 16 + b[15] as usize), (0x75, 29));
-        assert_eq!((b[27], 29 + b[28] as usize), (0xeb, 61));
-        assert_eq!((b[52], 54 + b[53] as usize), (0x74, 61));
+    fn the_block_is_read_from_its_bytes() {
+        let t = table();
+        let b = block(t.output.0, &t.output.1).unwrap();
+        let want =
+            Block { width_field: 0x30, height_field: 0x34, setter: 0x5000, screen_height: 0x9004, height_changed: 0x6000 };
+        assert_eq!(b, want);
+        assert_eq!(fits(&t), Ok(()));
     }
 
     #[test]
-    fn the_output_code_keeps_the_titles_else_path() {
-        let c = output_code(1920, 1080);
-        assert_eq!(c.len(), OUTPUT.bytes.len());
+    fn other_instructions_are_refused() {
+        let mut t = table();
+        t.output.1[22] = 0x90;
+        assert!(fits(&t).is_err());
+        let mut t = table();
+        t.output.1[31] = 0x38; // the else path reads another field
+        assert!(fits(&t).is_err());
+        let mut t = table();
+        t.pool_check.1[8] = 0x90;
+        assert!(fits(&t).is_err());
+        let mut t = table();
+        t.divide.1[1] = 0xb6;
+        assert!(fits(&t).is_err());
+        let mut t = table();
+        t.padding.1.truncate(14);
+        assert!(fits(&t).is_err());
+    }
+
+    #[test]
+    fn the_new_block_writes_the_size_and_keeps_the_titles_path() {
+        let t = table();
+        let rva = t.output.0;
+        let s = sites(&t, 1280, 720).unwrap();
+        let (_, old, c) = &s[0];
+        assert_eq!(c.len(), old.len());
         assert_eq!(c[0], 0xb8);
-        assert_eq!(c[1..5], 1920u32.to_le_bytes());
-        assert_eq!(c[5..11], [0x89, 0x86, 0x04, 0x02, 0x00, 0x00]);
-        assert_eq!(c[12..16], 1080u32.to_le_bytes());
-        assert_eq!(c[16..22], [0x89, 0xbe, 0x08, 0x02, 0x00, 0x00]);
-        let target = |op_end: usize| {
-            (OUTPUT.at + op_end) as i64
-                + i64::from(i32::from_le_bytes(
-                    c[op_end - 4..op_end].try_into().unwrap(),
-                ))
-        };
+        assert_eq!(le32(c, 1), 1280);
+        assert_eq!(c[5..7], [0x89, 0x86]);
+        assert_eq!(le32(c, 7), 0x30);
+        assert_eq!(c[11], 0xbf);
+        assert_eq!(le32(c, 12), 720);
+        assert_eq!(c[16..18], [0x89, 0xbe]);
+        assert_eq!(le32(c, 18), 0x34);
         assert_eq!(c[22..24], [0x8b, 0x2d]);
-        assert_eq!(target(28), SCREEN_HEIGHT as i64);
+        assert_eq!(target(rva, c, 28), 0x9004);
         assert_eq!(c[32], 0xe8);
-        assert_eq!(target(37), SET_SCREEN_SIZE as i64);
+        assert_eq!(target(rva, c, 37), 0x5000);
         assert_eq!(c[37..40], [0x39, 0xfd, 0x74]);
-        assert_eq!(41 + c[40] as usize, 61, "je lands at the end");
-        assert_eq!(c[43], 0xe8);
-        assert_eq!(target(48), HEIGHT_CHANGED as i64);
-        assert_eq!(c[48], 0xeb);
-        assert_eq!(50 + c[49] as usize, 61, "jmp lands at the end");
-        assert!(c[50..].iter().all(|&x| x == 0xcc));
-    }
-
-    /// The display mode entry is the last of the title's five modes, the
-    /// 3840x2160 one; the replacement keeps its refresh rate.
-    #[test]
-    fn the_display_mode_code() {
-        let b = DISPLAY_MODE.bytes;
-        assert_eq!(b.len(), 16);
-        let word = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
-        assert_eq!((word(0), word(4)), MODES[4]);
-        assert_eq!((word(8), word(12)), (60, 1));
-        let c = display_mode_code(1920, 1080);
-        assert_eq!(c.len(), b.len());
-        assert_eq!(c[..4], 1920u32.to_le_bytes());
-        assert_eq!(c[4..8], 1080u32.to_le_bytes());
-        assert_eq!(c[8..], b[8..]);
-        assert_eq!(display_mode_code(3840, 2160), b);
+        assert_eq!(41 + c[40] as usize, OUTPUT_LEN, "je lands at the end");
+        assert_eq!(c[41..44], [0xb1, 0x01, 0xe8]);
+        assert_eq!(target(rva, c, 48), 0x6000);
+        assert_eq!((c[48], 50 + c[49] as usize), (0xeb, OUTPUT_LEN), "jmp lands at the end");
+        assert!(c[50..].iter().all(|&b| b == 0xcc));
     }
 
     #[test]
-    fn the_scale_codes() {
-        let own = own_scale_code(0.5);
-        assert_eq!(own[..6], OWN_SCALE.bytes[..6]);
-        assert_eq!(own[6..], 0.5f32.to_le_bytes());
-        assert_eq!(OWN_SCALE.bytes[6..], (2.0f32 / 3.0).to_le_bytes());
-        // vmaxss to vmovss: only the opcode byte changes, the same length;
-        // the site starts after the scale's (no overlap).
-        let max = own_scale_max_code();
-        assert_eq!(max, [0xc5, 0xfa, 0x10, 0x86, 0x90, 0x00, 0x00, 0x00]);
-        assert_eq!(max.len(), OWN_SCALE_MAX.bytes.len());
-        assert_eq!(OWN_SCALE_MAX.bytes[2], 0x5f);
-        assert_eq!(max[3..], OWN_SCALE_MAX.bytes[3..]);
-        assert!(OWN_SCALE_MAX.at >= OWN_SCALE.at + OWN_SCALE.bytes.len());
-        assert_eq!(picker_code(7), [0xb8, 7, 0, 0, 0, 0xc3]);
-        assert_eq!(
-            pool_check_code(),
-            [0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0xeb, 0x01]
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_site_is_written_only_over_its_bytes() {
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, VirtualAlloc, VirtualFree,
-        };
-        // SAFETY: fresh memory of our own, read-only to code as the image's is.
-        unsafe {
-            let place =
-                VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, 0x40) as *mut u8;
-            assert!(!place.is_null());
-            let site = Site {
-                at: 0x100,
-                what: "test",
-                bytes: OWN_SCALE.bytes,
-            };
-            std::ptr::copy_nonoverlapping(site.bytes.as_ptr(), place.add(0x100), site.bytes.len());
-            let mut old = 0;
-            windows_sys::Win32::System::Memory::VirtualProtect(
-                place.cast(),
-                0x1000,
-                PAGE_EXECUTE_READ,
-                &mut old,
-            );
-            assert_eq!(
-                write(place as usize, 0x1000, &site, &own_scale_code(0.5)),
-                Patched::Done
-            );
-            assert_eq!(
-                std::slice::from_raw_parts(place.add(0x106), 4),
-                0.5f32.to_le_bytes()
-            );
-            // Already changed: its bytes differ now, nothing is written again.
-            assert_eq!(
-                write(place as usize, 0x1000, &site, &own_scale_code(0.75)),
-                Patched::Differs
-            );
-            assert_eq!(
-                std::slice::from_raw_parts(place.add(0x106), 4),
-                0.5f32.to_le_bytes()
-            );
-            let far = Site {
-                at: 0xffa,
-                what: "test",
-                bytes: OWN_SCALE.bytes,
-            };
-            assert!(matches!(
-                write(place as usize, 0x1000, &far, &own_scale_code(0.5)),
-                Patched::Failed(_)
-            ));
-            // Written together: the second site's bytes differ, so the
-            // first one is left as it was too.
-            let first = Site {
-                at: 0x200,
-                what: "test",
-                bytes: OWN_SCALE.bytes,
-            };
-            let second = Site {
-                at: 0x300,
-                what: "test",
-                bytes: POOL_CHECK.bytes,
-            };
-            let mut old = 0;
-            windows_sys::Win32::System::Memory::VirtualProtect(
-                place.cast(),
-                0x1000,
-                0x40,
-                &mut old,
-            );
-            std::ptr::copy_nonoverlapping(
-                first.bytes.as_ptr(),
-                place.add(0x200),
-                first.bytes.len(),
-            );
-            std::ptr::write_bytes(place.add(0x300), 0x90, second.bytes.len());
-            windows_sys::Win32::System::Memory::VirtualProtect(
-                place.cast(),
-                0x1000,
-                PAGE_EXECUTE_READ,
-                &mut old,
-            );
-            let scale = own_scale_code(0.5);
-            let check = pool_check_code();
-            assert_eq!(
-                write_together(
-                    place as usize,
-                    0x1000,
-                    &[(&first, &scale), (&second, &check)]
-                ),
-                Patched::Differs
-            );
-            assert_eq!(
-                std::slice::from_raw_parts(place.add(0x200), first.bytes.len()),
-                first.bytes
-            );
-            // With both as expected, both are written.
-            windows_sys::Win32::System::Memory::VirtualProtect(
-                place.cast(),
-                0x1000,
-                0x40,
-                &mut old,
-            );
-            std::ptr::copy_nonoverlapping(
-                second.bytes.as_ptr(),
-                place.add(0x300),
-                second.bytes.len(),
-            );
-            windows_sys::Win32::System::Memory::VirtualProtect(
-                place.cast(),
-                0x1000,
-                PAGE_EXECUTE_READ,
-                &mut old,
-            );
-            assert_eq!(
-                write_together(
-                    place as usize,
-                    0x1000,
-                    &[(&first, &scale), (&second, &check)]
-                ),
-                Patched::Done
-            );
-            assert_eq!(
-                std::slice::from_raw_parts(place.add(0x200), scale.len()),
-                scale.as_slice()
-            );
-            assert_eq!(
-                std::slice::from_raw_parts(place.add(0x300), check.len()),
-                check.as_slice()
-            );
-            // The render scale's two sites, as close as in the title (one
-            // page): both written.
-            let gap = OWN_SCALE_MAX.at - OWN_SCALE.at;
-            let scale_at = Site {
-                at: 0x400,
-                what: "test",
-                bytes: OWN_SCALE.bytes,
-            };
-            let max_at = Site {
-                at: 0x400 + gap,
-                what: "test",
-                bytes: OWN_SCALE_MAX.bytes,
-            };
-            windows_sys::Win32::System::Memory::VirtualProtect(
-                place.cast(),
-                0x1000,
-                0x40,
-                &mut old,
-            );
-            std::ptr::copy_nonoverlapping(
-                OWN_SCALE.bytes.as_ptr(),
-                place.add(scale_at.at),
-                OWN_SCALE.bytes.len(),
-            );
-            std::ptr::copy_nonoverlapping(
-                OWN_SCALE_MAX.bytes.as_ptr(),
-                place.add(max_at.at),
-                OWN_SCALE_MAX.bytes.len(),
-            );
-            windows_sys::Win32::System::Memory::VirtualProtect(
-                place.cast(),
-                0x1000,
-                PAGE_EXECUTE_READ,
-                &mut old,
-            );
-            let max = own_scale_max_code();
-            assert_eq!(
-                write_together(
-                    place as usize,
-                    0x1000,
-                    &[(&scale_at, &scale), (&max_at, &max)]
-                ),
-                Patched::Done
-            );
-            assert_eq!(
-                std::slice::from_raw_parts(place.add(scale_at.at), scale.len()),
-                scale.as_slice()
-            );
-            assert_eq!(
-                std::slice::from_raw_parts(place.add(max_at.at), max.len()),
-                max.as_slice()
-            );
-            VirtualFree(place.cast(), 0, MEM_RELEASE);
+    fn the_check_jumps_and_the_divide_calls_its_guard() {
+        let t = table();
+        let s = sites(&t, 1280, 720).unwrap();
+        assert_eq!(s[1].2, [0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0xeb, 0x01, 0xcc]);
+        let guard = &s[2].2;
+        assert_eq!(guard.len(), 16);
+        let want = [0x8b, 0x8f, 0x0c, 0x01, 0, 0, 0x85, 0xc9, 0x75, 0x02, 0xb1, 0x01, 0xf7, 0xf1, 0xc3];
+        assert_eq!(guard[..GUARD_LEN], want);
+        assert_eq!(guard[GUARD_LEN], 0xcc);
+        let call = &s[3].2;
+        assert_eq!(call.len(), 6);
+        assert_eq!(call[0], 0xe8);
+        assert_eq!(target(0x3000, call, 5), 0x4000);
+        assert_eq!(call[5], 0x90);
+        for (_, old, new) in &s {
+            assert_eq!(old.len(), new.len());
         }
     }
 
-    /// Windows refuses to make the second site writable (a read-only view
-    /// of a section): `write_together` reports it, and both sites keep
-    /// their bytes and protection. evan-kolberg's way of making the refusal
-    /// happen under Wine (#278).
-    #[cfg(windows)]
     #[test]
-    fn a_refused_site_leaves_the_group_as_it_was() {
-        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-        use windows_sys::Win32::System::Memory::{
-            CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEM_COMMIT, MEM_RELEASE,
-            MEM_RESERVE, MEMORY_BASIC_INFORMATION, MapViewOfFile, PAGE_READONLY, PAGE_READWRITE,
-            UnmapViewOfFile, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
-        };
-        let protection = |at: usize| {
-            // SAFETY: plain data.
-            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-            // SAFETY: a valid out pointer of the given size.
-            let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
-            assert_ne!(n, 0);
-            info.Protect
-        };
-        // SAFETY: memory of our own, released at the end.
-        unsafe {
-            // The first site: a private page, read-only as the image's code.
-            let first = VirtualAlloc(
-                std::ptr::null(),
-                0x1000,
-                MEM_COMMIT | MEM_RESERVE,
-                PAGE_READWRITE,
-            ) as *mut u8;
-            assert!(!first.is_null());
-            std::ptr::copy_nonoverlapping(OWN_SCALE.bytes.as_ptr(), first, OWN_SCALE.bytes.len());
-            let mut old = 0;
-            assert_ne!(
-                VirtualProtect(first.cast(), 0x1000, PAGE_READONLY, &mut old),
-                0
-            );
-            // The second: a section seeded through a writable view, then seen
-            // through a read-only one, which cannot be made writable.
-            let section = CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
-                std::ptr::null(),
-                PAGE_READWRITE,
-                0,
-                0x1000,
-                std::ptr::null(),
-            );
-            assert!(!section.is_null());
-            let writer = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 0x1000);
-            assert!(!writer.Value.is_null());
-            std::ptr::copy_nonoverlapping(
-                POOL_CHECK.bytes.as_ptr(),
-                writer.Value.cast::<u8>(),
-                POOL_CHECK.bytes.len(),
-            );
-            UnmapViewOfFile(writer);
-            let reader = MapViewOfFile(section, FILE_MAP_READ, 0, 0, 0x1000);
-            let second = reader.Value as *mut u8;
-            assert!(!second.is_null());
-
-            // One "image" from the lower of the two to past the higher.
-            let base = (first as usize).min(second as usize);
-            let size = (first as usize).max(second as usize) + 0x1000 - base;
-            let a = Site {
-                at: first as usize - base,
-                what: "test",
-                bytes: OWN_SCALE.bytes,
-            };
-            let b = Site {
-                at: second as usize - base,
-                what: "test",
-                bytes: POOL_CHECK.bytes,
-            };
-            let (scale, check) = (own_scale_code(0.5), pool_check_code());
-            assert!(matches!(
-                write_together(base, size, &[(&a, &scale), (&b, &check)]),
-                Patched::Failed(_)
-            ));
-            assert_eq!(
-                std::slice::from_raw_parts(first, OWN_SCALE.bytes.len()),
-                OWN_SCALE.bytes
-            );
-            assert_eq!(
-                std::slice::from_raw_parts(second, POOL_CHECK.bytes.len()),
-                POOL_CHECK.bytes
-            );
-            assert_eq!(protection(first as usize), PAGE_READONLY);
-            assert_eq!(protection(second as usize), PAGE_READONLY);
-
-            UnmapViewOfFile(reader);
-            CloseHandle(section);
-            VirtualFree(first.cast(), 0, MEM_RELEASE);
-        }
+    fn the_switch_takes_a_display_mode() {
+        let t = table();
+        assert_eq!(wanted("1280x720", &t, true), Ok((1280, 720)));
+        assert_eq!(wanted(" 1664X936 ", &t, true), Ok((1664, 936)));
+        assert!(wanted("1600x900", &t, true).is_err());
+        assert!(wanted("720p", &t, true).is_err());
+        assert!(wanted("2560x1440", &t, true).is_err(), "more than a Series S holds");
+        assert_eq!(wanted("2560x1440", &t, false), Ok((2560, 1440)));
     }
 }

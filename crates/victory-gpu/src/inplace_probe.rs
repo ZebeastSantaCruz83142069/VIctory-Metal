@@ -4,12 +4,10 @@
 //! `OpenExistingHeapFromFileMapping`), and whether a buffer placed on such
 //! a heap really is that memory: what the CPU writes the GPU copies out,
 //! and what the GPU copies in the CPU reads, with no map or readback.
-//! That decides whether the "title memory in place" path of the Windows
-//! forks can work under Wine and D3DMetal.
+//! That decides whether a "title memory in place" path can work under
+//! Wine and D3DMetal.
 //!
-//! Adapted from the avatarmanz fork's `crates/victory-gpu/src/inplace.rs`
-//! (its `probe`, `Rig`, `private` and `section`), GPL-3.0 like this
-//! repository. This version uses only copies (no `D3DCompile`), tries
+//! This version uses only copies (no `D3DCompile`), tries
 //! three sizes and times the openings.
 //!
 //! The probes are ignored by default. The heap-opening probes print the
@@ -165,7 +163,7 @@ fn place(
     (last, "any flags")
 }
 
-/// A queue, list and fence of the probe's own (adapted from the fork's `Rig`).
+/// A queue, list and fence of the probe's own.
 struct Rig {
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
@@ -519,7 +517,7 @@ fn private(device: &ID3D12Device, explicit: bool) {
             }
         }
     }
-    // A part inside a bigger allocation (what the fork uses in place of
+    // A part inside a bigger allocation (in place of
     // whole allocations): 16 pages from the 16th of 64.
     if explicit {
         // SAFETY: as above.

@@ -15,7 +15,8 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
@@ -36,29 +37,46 @@ macro_rules! host {
 }
 pub(crate) use host;
 
-/// Mounted drives: upper-case letter and host root (UTF-16, no trailing
-/// separator, no NUL).
-static DRIVES: Mutex<Vec<(u16, Vec<u16>)>> = Mutex::new(Vec::new());
+/// Mounted drives by `letter - 'A'`: the host root (UTF-16, no trailing
+/// separator, no NUL). A lock many threads read at once,
+/// where it was one mutex every file call of every thread took.
+static DRIVES: RwLock<[Option<Vec<u16>>; 26]> = RwLock::new([const { None }; 26]);
+/// The mounted letters (`1 << (letter - 'A')`), read without a lock, so a
+/// path on a host drive (`C:\..`) takes no lock and no code page decoding.
+static MOUNTED: AtomicU32 = AtomicU32::new(0);
 
-fn drives() -> MutexGuard<'static, Vec<(u16, Vec<u16>)>> {
-    DRIVES.lock().unwrap_or_else(|e| e.into_inner())
+fn drives_read() -> RwLockReadGuard<'static, [Option<Vec<u16>>; 26]> {
+    DRIVES.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn drives_write() -> RwLockWriteGuard<'static, [Option<Vec<u16>>; 26]> {
+    DRIVES.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A drive letter's place in [`DRIVES`], any case.
+fn drive_index(letter: u8) -> Option<usize> {
+    letter.is_ascii_alphabetic().then(|| usize::from(letter.to_ascii_uppercase() - b'A'))
+}
+
+fn is_mounted(index: usize) -> bool {
+    MOUNTED.load(Ordering::Acquire) & (1 << index) != 0
 }
 
 /// Gives the host folder `root` a drive letter (the same one if it already
 /// has one): the highest letter neither the host nor another mount uses.
 pub fn mount(root: &Path) -> Option<char> {
     let wide = root_wide(root);
-    let mut drives = drives();
-    if let Some(&(letter, _)) = drives.iter().find(|(_, r)| *r == wide) {
-        return char::from_u32(letter.into());
+    let mut drives = drives_write();
+    if let Some(index) = drives.iter().position(|r| r.as_ref() == Some(&wide)) {
+        return Some(char::from(b'A' + index as u8));
     }
     // SAFETY: no arguments.
     let host = unsafe { GetLogicalDrives() };
-    let letter = (b'D'..=b'Z').rev().find(|&l| {
-        host >> (l - b'A') & 1 == 0 && !drives.iter().any(|(m, _)| *m == u16::from(l))
-    })?;
+    let letter = (b'D'..=b'Z').rev().find(|&l| host >> (l - b'A') & 1 == 0 && drives[usize::from(l - b'A')].is_none())?;
     tracing::info!(drive = %char::from(letter), root = %root.display(), "virtual drive");
-    drives.push((letter.into(), wide));
+    let index = usize::from(letter - b'A');
+    drives[index] = Some(wide);
+    MOUNTED.fetch_or(1 << index, Ordering::Release);
     Some(letter.into())
 }
 
@@ -76,15 +94,15 @@ pub fn mount_at(letter: char, root: &Path) {
     // SAFETY: no arguments.
     let hides_host_drive = unsafe { GetLogicalDrives() } >> index & 1 != 0;
     tracing::info!(drive = %letter, root = %root.display(), hides_host_drive, "virtual drive");
-    let mut drives = drives();
-    drives.retain(|(l, _)| u32::from(*l) != u32::from(letter));
-    drives.push((letter as u16, root_wide(root)));
+    let mut drives = drives_write();
+    drives[index as usize] = Some(root_wide(root));
+    MOUNTED.fetch_or(1 << index, Ordering::Release);
 }
 
 /// `root` as UTF-16, absolute, without trailing separators (a drive root
 /// keeps its own). An empty root is the current directory, as it is to a
 /// path joined to it: it is the title's folder when the title is run by its
-/// file name alone (`victory run GTA6.exe`).
+/// file name alone (`victory run title.exe`).
 fn root_wide(root: &Path) -> Vec<u16> {
     let root = if root.as_os_str().is_empty() {
         Path::new(".")
@@ -154,10 +172,12 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     if colon != u16::from(b':') {
         return None;
     }
-    let letter = u8::try_from(letter).ok().filter(u8::is_ascii_alphabetic)?;
-    let letter = u16::from(letter.to_ascii_uppercase());
-    let drives = drives();
-    let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
+    let index = u8::try_from(letter).ok().and_then(drive_index)?;
+    if !is_mounted(index) {
+        return None;
+    }
+    let drives = drives_read();
+    let root = drives[index].as_ref()?;
     let tail = &rest[2..];
     if prefix.is_empty() && root.len() + tail.len() >= LONG {
         let mut out = verbatim(root, tail);
@@ -183,7 +203,7 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
 }
 
 /// A title's wide path: the host path when it is on a virtual drive, else
-/// the title's own pointer.
+/// The title's own pointer.
 struct Wide(*const u16, Option<Vec<u16>>);
 
 impl Wide {
@@ -223,9 +243,10 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
     }
     // SAFETY: the title passes a NUL-terminated path.
     let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
-    // The drive part is ASCII in every code page; decode only candidates.
+    // The drive part is ASCII in every code page; decode only paths on a
+    // mounted drive.
     match bytes.strip_prefix(br"\\?\").unwrap_or(bytes) {
-        [letter, b':', ..] if letter.is_ascii_alphabetic() => {}
+        [letter, b':', ..] if drive_index(*letter).is_some_and(is_mounted) => {}
         _ => {
             tracing::debug!(path = %String::from_utf8_lossy(bytes), "title path");
             return None;
@@ -522,8 +543,8 @@ pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> Fi
 
 // Kernel reads into title memory. The GPU side leaves blocks of title GPU
 // buffers read-only to see the title's next write, and the kernel's writes
-// fail there instead of faulting into its handler; Grand Theft Auto VI's
-// synchronous reads (title+0x313fc0) read straight into 4 KiB-aligned
+// fail there instead of faulting into its handler; the title's
+// synchronous reads read straight into 4 KiB-aligned
 // destinations and retry a failed `ReadFile` forever. So the destination
 // is opened first.
 
@@ -547,7 +568,7 @@ pub extern "system" fn ReadFile(
     // An overlapped read can still be writing the destination after the
     // call returns, when the blocks are guarded again, and a kernel write
     // into a guarded block under Wine on Rosetta stops the process for
-    // good (#50). With tracking on, the read is waited for before the
+    // good. With tracking on, the read is waited for before the
     // destination is guarded again; the title still sees the pending
     // result, and its event or completion port is signalled as before.
     if done == 0 && error == ERROR_IO_PENDING && !overlapped.is_null() && victory_gpu::fault_tracking() {
@@ -852,6 +873,23 @@ mod tests {
 
     fn text(v: &[u16]) -> String {
         String::from_utf16_lossy(&v[..v.len() - 1])
+    }
+
+    /// A letter is known mounted without the lock, and
+    /// a narrow path on a letter not mounted is passed on undecoded.
+    #[test]
+    fn the_mask_says_which_letters_are_mounted() {
+        let dir = tempfile::tempdir().unwrap();
+        mount_at('Q', dir.path());
+        assert!(is_mounted(drive_index(b'q').unwrap()));
+        assert_eq!(drive_index(b'1'), None);
+        let on = std::ffi::CString::new(r"Q:\data\pack.rpf").unwrap();
+        assert_eq!(narrow(on.as_ptr()).map(|v| text(&v)), Some(format!(r"{}\data\pack.rpf", dir.path().display())));
+        if !is_mounted(drive_index(b'A').unwrap()) {
+            let off = std::ffi::CString::new(r"A:\windows\win.ini").unwrap();
+            assert_eq!(narrow(off.as_ptr()), None);
+            assert_eq!(translate(&w(r"A:\windows\win.ini")[..18]), None);
+        }
     }
 
     #[test]

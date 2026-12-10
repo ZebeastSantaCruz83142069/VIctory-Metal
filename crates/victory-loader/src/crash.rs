@@ -53,17 +53,10 @@ static LOG_FIRST_CHANCE_BREAKPOINTS: AtomicBool = AtomicBool::new(false);
 
 /// Diagnostics: title `int3` asserts to step over and resume, the way a
 /// debugger continues past one, to see how far init gets. Their RVAs in
-/// the title image, from `VICTORY_SKIP_TITLE_INT3=1dac734,...` (#24).
+/// The title image, from `VICTORY_SKIP_TITLE_INT3=1dac734,...`.
 /// Every other assert still stops the run.
 #[cfg(feature = "diagnostics")]
 static SKIP_TITLE_INT3: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
-
-/// Diagnostics: on the first title `int3`, write the title's subsystem-registry
-/// state to files in this directory, so an assert that checks the registry can
-/// be read after the fact (the singleton, its tables, and their raw memory).
-/// From `VICTORY_DUMP_REGISTRY=<dir>` (#24).
-#[cfg(feature = "diagnostics")]
-static DUMP_REGISTRY: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 /// The RVAs in a `VICTORY_SKIP_TITLE_INT3` list (hex, `0x` optional,
 /// comma-separated); entries that do not parse are left out.
@@ -234,10 +227,9 @@ fn windows_version() -> String {
 ///
 /// The title asserts with `int3`, which ends it without a debugger. Some of
 /// those traps sit on a function's own way out: the allocate of a
-/// fixed-size pool that is full traps and then returns NULL (retail
-/// 1.0.2.1: `5149aec` and `63966f`, the instance lists' pool, which fills
-/// about six minutes into the opening when frames take seconds; reported
-/// in Marvisak/VIctory#698). Stepping over that one byte lets the caller
+/// fixed-size pool that is full traps and then returns NULL (the instance
+/// lists' pool, which fills about six minutes into the opening when frames
+/// take seconds). Stepping over that one byte lets the caller
 /// have its NULL: what asked for the element is not drawn, and the run
 /// goes on.
 static STEP_OVER: std::sync::OnceLock<Vec<(usize, std::sync::atomic::AtomicU64)>> =
@@ -247,8 +239,7 @@ static STEP_OVER: std::sync::OnceLock<Vec<(usize, std::sync::atomic::AtomicU64)>
 /// followed by an instruction that zeroes a register (`xor r, r`) is
 /// stepped over, without a list of places: that is the shape of the pool
 /// allocators' "no free element" trap, whose next instruction makes the
-/// NULL the function returns (the handler alexodee describes in
-/// fxceless/victory-fork#378). A caller that does not expect NULL may
+/// NULL the function returns. A caller that does not expect NULL may
 /// still fault later; without this the title has stopped already.
 static STEP_OVER_POOLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// How often [`STEP_OVER_POOLS`] stepped over a trap.
@@ -384,10 +375,6 @@ pub fn report_crashes() {
     SKIP_TITLE_INT3.get_or_init(|| {
         std::env::var("VICTORY_SKIP_TITLE_INT3").map(|v| skip_list(&v)).unwrap_or_default()
     });
-    #[cfg(feature = "diagnostics")]
-    if let Some(dir) = std::env::var_os("VICTORY_DUMP_REGISTRY") {
-        let _ = DUMP_REGISTRY.set(std::path::PathBuf::from(dir));
-    }
     // SAFETY: registers handlers that only read the exception they are
     // given; the title's own filter, once it sets one, takes the place of
     // ours and calls `report_unhandled` first.
@@ -414,8 +401,12 @@ const FATAL: [i32; 6] = [
 /// around them works with mwaitx as a yield; `rdpru` (`0f 01 fd`) reads
 /// MPERF (`ecx` 0) or APERF (1), cycles at the nominal and the actual
 /// frequency, and gets the time-stamp counter for both: a core that never
-/// changes frequency.
+/// changes frequency. Each site but `clzero` and `clwb` loops is then
+/// rewritten to run natively (see [`crate::rewrite`]): `monitorx` as a NOP,
+/// `mwaitx` as `pause`, `rdpru` as `rdtsc`, `clwb` as a jump over it and
+/// `insertq` as a jump to its translation (see [`crate::insertq`]).
 unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
+    use crate::rewrite::{Effect, rewrite};
     // SAFETY: the system passes valid exception pointers; the faulting
     // instruction's bytes are readable, as the CPU just fetched them.
     unsafe {
@@ -424,18 +415,23 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
         if record.ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION {
             return false;
         }
+        if crate::rewrite::trapped(context) {
+            return true;
+        }
+        let at = context.Rip as usize;
         let code = context.Rip as *const u8;
         match code.cast::<[u8; 3]>().read_unaligned() {
             [0x0f, 0x01, 0xfc] => return clzero(context),
-            [0x0f, 0x01, 0xfa] => {}
-            [0x0f, 0x01, 0xfb] => std::thread::yield_now(),
-            [0x0f, 0x01, 0xfd] => {
-                // Flags are left as they are: a Zen 3 changes none, for
-                // known counters or not (measured in user mode).
-                let known = context.Rcx as u32 <= 1;
-                let cycles = if known { std::arch::x86_64::_rdtsc() } else { 0 };
-                context.Rax = cycles & 0xffff_ffff;
-                context.Rdx = cycles >> 32;
+            old @ [0x0f, 0x01, 0xfa] => {
+                rewrite(at, &old, "monitorx", || Some((vec![0x0f, 0x1f, 0x00], Effect::Skip(3))));
+            }
+            old @ [0x0f, 0x01, 0xfb] => {
+                std::thread::yield_now();
+                rewrite(at, &old, "mwaitx", || Some((vec![0xf3, 0x90, 0x90], Effect::Skip(3))));
+            }
+            old @ [0x0f, 0x01, 0xfd] => {
+                read_counter(context);
+                rewrite(at, &old, "rdpru", || Some((vec![0x0f, 0x31, 0x90], Effect::Counter)));
             }
             _ => {
                 // Only bytes inside the faulting instruction's page are read: the next page may
@@ -459,18 +455,39 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
                 if let Some(len) = clwb_len(&bytes[..n]) {
                     // A write-back hint: the PC's memory is coherent, so it has nothing to do.
                     context.Rip += len as u64;
+                    rewrite(at, &bytes[..len], "clwb", || {
+                        Some((vec![0xeb, len as u8 - 2], Effect::Skip(len as u8)))
+                    });
                     return true;
                 }
                 let Some(len) = sse4a(code, &mut context.Anonymous.FltSave.XmmRegisters) else {
                     return false;
                 };
                 context.Rip += len as u64;
+                if let Some(i) = crate::insertq::decode(&bytes[..n]) {
+                    rewrite(at, &bytes[..i.len], "insertq", || {
+                        let to = crate::insertq::translate(at, i)?;
+                        Some((crate::masked::jump(at as u64, 5, to)?, Effect::Jump(to)))
+                    });
+                }
                 return true;
             }
         }
         context.Rip += 3;
     }
     true
+}
+
+/// `rdpru` (`0f 01 fd`) on `context`: the time-stamp counter for MPERF
+/// (`ecx` 0) and APERF (1), 0 for others, in `edx:eax`. Flags are left as
+/// they are: a Zen 3 changes none, for known counters or not (measured in
+/// user mode).
+pub(crate) fn read_counter(context: &mut CONTEXT) {
+    let known = context.Rcx as u32 <= 1;
+    // SAFETY: rdtsc is on every x86-64 CPU.
+    let cycles = if known { unsafe { std::arch::x86_64::_rdtsc() } } else { 0 };
+    context.Rax = cycles & 0xffff_ffff;
+    context.Rdx = cycles >> 32;
 }
 
 /// `clwb m8` (`66 [rex] 0f ae /6`, a memory operand), which Intel CPUs before
@@ -583,7 +600,7 @@ fn clwb_loop_sites(code: &[u8]) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// The write-back loops the supported build has (#135). Anything else is
+/// The write-back loops the supported build has. Anything else is
 /// not that build, or a pattern that is no loop, and nothing is patched.
 const CLWB_LOOPS: usize = 8;
 
@@ -591,7 +608,7 @@ const CLWB_LOOPS: usize = 8;
 /// the image mapped at `base` into a NOP of its length, and returns how
 /// many. Under Rosetta `clwb` faults and each loop costs an exception
 /// (~300 us through Wine): the world load ran ~15,000 a second on job
-/// threads and crawled (#135). The loop's `add`/`cmp`/`jbe` stay, so its
+/// threads and crawled. The loop's `add`/`cmp`/`jbe` stay, so its
 /// registers end as before. Before any title thread runs.
 ///
 /// Nothing is patched, and 0 returned, unless exactly [`CLWB_LOOPS`] loops
@@ -829,11 +846,6 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     // SAFETY: as above.
     let code = unsafe { (*(*info).ExceptionRecord).ExceptionCode };
     #[cfg(feature = "diagnostics")]
-    if code == EXCEPTION_BREAKPOINT && DUMP_REGISTRY.get().is_some() {
-        // SAFETY: the context record is valid for the faulting thread.
-        unsafe { dump_title_registry(&*(*info).ContextRecord) };
-    }
-    #[cfg(feature = "diagnostics")]
     if code == EXCEPTION_BREAKPOINT
         && let Some(list) = SKIP_TITLE_INT3.get()
         && !list.is_empty()
@@ -1050,7 +1062,7 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
             context.Rip = unsafe { (rsp as *const u64).read() };
             context.Rsp += 8;
         } else if !frame_register_inside(context, image, entry, low, high) {
-            // The unwind would read through it and fault (#50: the stack
+            // The unwind would read through it and fault (the stack
             // dump killed the process in `RtlVirtualUnwind2` reading 0x8).
             break;
         } else {
@@ -1189,113 +1201,6 @@ fn memory_at(address: usize) -> String {
         Some(module) if info.Type == MEM_IMAGE => format!("{protect}, in {module}"),
         _ => protect,
     }
-}
-
-/// Whether the page at `address` is committed and readable (so a read of it
-/// will not fault inside this handler).
-#[cfg(feature = "diagnostics")]
-fn page_readable(address: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
-    };
-    // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
-    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: reads the address space's bookkeeping, not `address` itself.
-    let n = unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) };
-    n != 0
-        && info.State == MEM_COMMIT
-        && info.Protect & PAGE_GUARD == 0
-        && info.Protect & 0xff != PAGE_NOACCESS
-}
-
-/// Reads up to `len` bytes from `address`, stopping at the first page that is
-/// not committed and readable, so a wild or partly-mapped pointer is safe.
-#[cfg(feature = "diagnostics")]
-fn read_guarded(address: usize, len: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut at = address;
-    while out.len() < len {
-        if !page_readable(at) {
-            break;
-        }
-        let take = ((at & !0xfff) + 0x1000).min(address + len) - at;
-        // SAFETY: `take` bytes from `at` stay inside a committed, readable page.
-        out.extend_from_slice(unsafe { std::slice::from_raw_parts(at as *const u8, take) });
-        at += take;
-    }
-    out
-}
-
-/// Reads a `usize` at `address`, or `None` if its page is not readable.
-#[cfg(feature = "diagnostics")]
-fn read_usize(address: usize) -> Option<usize> {
-    let bytes = read_guarded(address, 8);
-    (bytes.len() == 8).then(|| usize::from_le_bytes(bytes.try_into().unwrap()))
-}
-
-/// On the first title `int3`, write the title's subsystem-registry state to
-/// files, so an assert that checks the registry can be understood after the
-/// fact. The guard at `image+0x1dac680` reads a singleton `*[image+0x7f00510]`
-/// with a main hash table (`+0x2b0`; descriptor `+0x30` cap / `+0x38` base)
-/// and a second table (`+0x2a8`; `+0x8` cap / `+0x10` base); the enforced id's
-/// 32-bit key is at `image+0x63011dc`. Reads only: no title code is called,
-/// every read is page-guarded, and it runs once.
-#[cfg(feature = "diagnostics")]
-unsafe fn dump_title_registry(context: &CONTEXT) {
-    use std::sync::atomic::AtomicBool;
-    static DONE: AtomicBool = AtomicBool::new(false);
-    let Some(dir) = DUMP_REGISTRY.get() else {
-        return;
-    };
-    // The first title int3 is the registry assert; later ones add nothing.
-    if DONE.swap(true, Ordering::Relaxed) {
-        return;
-    }
-    let Some(base) = crate::threads::title_image_base(context.Rip as usize) else {
-        return;
-    };
-    let _ = std::fs::create_dir_all(dir);
-    let mut txt = String::new();
-    let mut add = |l: String| {
-        eprintln!("  registry: {l}");
-        txt.push_str(&l);
-        txt.push('\n');
-    };
-    add(format!("image base {base:#x} (rip {:#x})", context.Rip));
-    let key = read_guarded(base + 0x63011dc, 4);
-    let key = (key.len() == 4).then(|| u32::from_le_bytes(key.try_into().unwrap()));
-    add(format!("enforced id key {key:#010x?}"));
-    let Some(g) = read_usize(base + 0x7f00510).filter(|&g| g != 0) else {
-        add("singleton *[image+0x7f00510] null or unreadable".into());
-        let _ = std::fs::write(dir.join("registry.txt"), &txt);
-        return;
-    };
-    add(format!("singleton G {g:#x}"));
-    let _ = std::fs::write(dir.join("g.bin"), read_guarded(g, 0x400));
-    // Main table: id present here means registered; descriptor at [G+0x2b0].
-    if let Some(desc) = read_usize(g + 0x2b0).filter(|&d| d != 0) {
-        let cap = read_usize(desc + 0x30).unwrap_or(0) & 0xffff_ffff;
-        let tbl = read_usize(desc + 0x38).unwrap_or(0);
-        add(format!("main desc {desc:#x} cap {cap} base {tbl:#x}"));
-        if tbl != 0 && (1..=0x10_0000).contains(&cap) {
-            let n = cap.saturating_mul(0x110).min(8 << 20);
-            let _ = std::fs::write(dir.join("main.bin"), read_guarded(tbl, n));
-        }
-    }
-    // Second table (`verify`'s deeper check): empty here means the id is
-    // declared but never activated.
-    if let Some(x) = read_usize(g + 0x2a8).filter(|&v| v != 0) {
-        let cap = read_usize(x + 0x8).unwrap_or(0) & 0xffff_ffff;
-        let tbl = read_usize(x + 0x10).unwrap_or(0);
-        add(format!("second {x:#x} cap {cap} base {tbl:#x}"));
-        if tbl != 0 && (1..=0x10_0000).contains(&cap) {
-            let n = cap.saturating_mul(0x110).min(8 << 20);
-            let _ = std::fs::write(dir.join("second.bin"), read_guarded(tbl, n));
-        }
-    } else {
-        add("second table [G+0x2a8] is null".into());
-    }
-    let _ = std::fs::write(dir.join("registry.txt"), &txt);
 }
 
 #[cfg(test)]
@@ -1512,7 +1417,7 @@ mod tests {
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
         // The released range is not asked about: another test's thread can
         // reserve or map it again at once, and the answer is then that
-        // thread's memory (#162). Address 0 is free in the same way and
+        // thread's memory. Address 0 is free in the same way and
         // stays free.
         assert_eq!(memory_at(0), "nothing mapped there");
         assert_eq!(memory_at(usize::MAX), "outside the address space");
@@ -1600,7 +1505,7 @@ mod tests {
 
     #[test]
     fn clwb_write_back_loops_are_found_for_nops() {
-        // The title's loop (#135), behind a lea and a lone clwb that is no loop.
+        // The title's loop, behind a lea and a lone clwb that is no loop.
         let code = [
             0x48, 0x8d, 0x44, 0x0a, 0xff, // lea rax, [rdx+rcx-1]
             0x66, 0x0f, 0xae, 0x39, // clflushopt [rcx], no loop

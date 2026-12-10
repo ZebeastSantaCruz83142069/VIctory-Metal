@@ -2,8 +2,8 @@
 //! off by default). Mac. Plain std, so its tests run everywhere.
 //!
 //! After some cuts in the opening the picture stays white for 11 to 13 s
-//! (`notes/white-flash.md`). The title's `PS_CalculateExposure`
-//! (`00fae01469d3945d`) moves the exposure towards its target by
+//!. The title's exposure program (it and its step's byte:
+//! `crate::title_defaults`) moves the exposure towards its target by
 //! `min(dt * speed, 1)` of the gap a frame, `dt` from dword 233 (byte
 //! 0x3a4) of its constant buffer b6 and `speed` from dword 236. The title
 //! fills that `dt` with its timer step, which it clamps to 1/15 s; at the
@@ -30,11 +30,6 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// `PS_CalculateExposure`, as `shader translated` lines print it.
-pub(crate) const PROGRAM: &str = "00fae01469d3945d";
-/// The byte of its constant buffer b6 that holds the title's step (dword
-/// 233).
-pub(crate) const STEP_BYTE: u32 = 0x3a4;
 /// The shortest and longest step passed, in seconds.
 const STEP_MIN: f32 = 1.0 / 60.0;
 const STEP_MAX: f32 = 1.0;
@@ -71,10 +66,17 @@ pub(crate) fn rule() -> Rule {
 }
 
 /// The byte whose dword the translation of the program with hash `hash`
-/// (16 digits) reads from the host instead: only `PS_CalculateExposure`'s,
-/// only with the switch on.
+/// (16 digits) reads from the host instead: only the exposure program's
+/// (`crate::title_defaults::exposure`: the title profile's), only
+/// with the switch on.
 pub(crate) fn step_byte_for(rule: Rule, hash: &str) -> Option<u32> {
-    (rule != Rule::Off && hash == PROGRAM).then_some(STEP_BYTE)
+    step_byte_in(rule, hash, crate::title_defaults::exposure())
+}
+
+/// [`step_byte_for`] with the exposure program and its step byte given.
+fn step_byte_in(rule: Rule, hash: &str, exposure: Option<(&str, u32)>) -> Option<u32> {
+    let (program, byte) = exposure?;
+    (rule != Rule::Off && hash == program).then_some(byte)
 }
 
 /// A step in seconds as passed: within [1/60, 1].
@@ -121,13 +123,21 @@ pub(crate) fn step_bits() -> u32 {
 
 /// Says what is on, once, when the host device is ready.
 pub(crate) fn announce() {
+    let program = match crate::title_defaults::exposure() {
+        Some((program, _)) => program,
+        None if rule() != Rule::Off => {
+            tracing::warn!("VICTORY_EXPOSURE_REALTIME: no exposure program is known (the title profile has no [shaders] exposure): nothing changes");
+            return;
+        }
+        None => return,
+    };
     match rule() {
         Rule::Off => {}
         Rule::Clock => tracing::info!(
-            "VICTORY_EXPOSURE_REALTIME=1: PS_CalculateExposure ({PROGRAM}) steps by the time between presents (1/60 to 1 s), not the title's clamped step"
+            "VICTORY_EXPOSURE_REALTIME=1: PS_CalculateExposure ({program}) steps by the time between presents (1/60 to 1 s), not the title's clamped step"
         ),
         Rule::Fixed(s) => tracing::info!(
-            "VICTORY_EXPOSURE_REALTIME={s}: PS_CalculateExposure ({PROGRAM}) steps by {s} s every frame"
+            "VICTORY_EXPOSURE_REALTIME={s}: PS_CalculateExposure ({program}) steps by {s} s every frame"
         ),
     }
 }
@@ -150,11 +160,14 @@ mod tests {
 
     #[test]
     fn only_the_exposure_program() {
-        assert_eq!(step_byte_for(Rule::Clock, "00fae01469d3945d"), Some(0x3a4));
-        assert_eq!(step_byte_for(Rule::Fixed(0.5), "00fae01469d3945d"), Some(0x3a4));
-        assert_eq!(step_byte_for(Rule::Off, "00fae01469d3945d"), None);
-        // PS_ResetExposure snaps and has no step.
-        assert_eq!(step_byte_for(Rule::Clock, "42ac930cbc57650f"), None);
+        // Made-up hashes: the program is the given one.
+        let exposure = Some(("0123456789abcdef", 0x3a4));
+        assert_eq!(step_byte_in(Rule::Clock, "0123456789abcdef", exposure), Some(0x3a4));
+        assert_eq!(step_byte_in(Rule::Fixed(0.5), "0123456789abcdef", exposure), Some(0x3a4));
+        assert_eq!(step_byte_in(Rule::Off, "0123456789abcdef", exposure), None);
+        // Another program (the reset snaps and has no step), or none given.
+        assert_eq!(step_byte_in(Rule::Clock, "fedcba9876543210", exposure), None);
+        assert_eq!(step_byte_in(Rule::Clock, "0123456789abcdef", None), None);
     }
 
     #[test]

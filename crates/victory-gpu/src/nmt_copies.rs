@@ -1,6 +1,5 @@
-//! The copies of title memory into host copies at submission, the way
-//! notmytempo (ryriiiigh's Mac line on VItoriaBr) makes them cheaper
-//! (`VICTORY_NMT_COPIES`, off by default; `notes/prep-nmt-copies.md`), and
+//! The copies of title memory into host copies at submission, made cheaper
+//! (`VICTORY_NMT_COPIES`, off by default), and
 //! a line beside the `serial path` one that counts them.
 //!
 //! `VICTORY_NMT_COPIES`:
@@ -63,7 +62,7 @@ fn mode() -> u8 {
         if mode != 0 {
             tracing::info!(
                 mode = name(mode),
-                "VICTORY_NMT_COPIES: host copies taken and copied the notmytempo way (count: counted only; \
+                "VICTORY_NMT_COPIES: host copies taken and copied the cheaper way (count: counted only; \
                  locks: the guard lock shared where nothing changes; wide: big copies in pieces; 1: both)"
             );
         }
@@ -140,8 +139,8 @@ fn line(mode: u8, copy_ms: f64, copy_mb: f64, wall_ms: f64, n: &[u64; N], frames
     let per_mb = |ms: f64| if copy_mb > 0.0 { ms / copy_mb } else { 0.0 };
     let mut out = format!(
         "copies (VICTORY_NMT_COPIES={}): {copy_ms:.1} ms of thread time for {copy_mb:.1} MB a frame ({:.2} ms/MB), \
-         {wall_ms:.1} ms of it by the clock on the submitting thread ({:.2} ms/MB; notmytempo's frame line counts \
-         this wall time as its copies)",
+         {wall_ms:.1} ms of it by the clock on the submitting thread ({:.2} ms/MB; this wall \
+         time is what other frame lines count as copies)",
         name(mode),
         per_mb(copy_ms),
         per_mb(wall_ms),
@@ -203,7 +202,6 @@ fn pieces(len: usize) -> impl Iterator<Item = (usize, usize)> {
     (0..len.div_ceil(PIECE)).map(move |i| piece(i, len))
 }
 
-/// From notmytempo victory-wide-copy.patch (`wide_each`, `copy_mapped`):
 /// `copy(at, len)` for each piece of `[0, len)`, on this thread and on the
 /// texture workers that are free. The pieces have nothing to do with one
 /// another: each is read and stored as the whole would be, by whichever

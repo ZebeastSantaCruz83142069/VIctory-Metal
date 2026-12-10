@@ -1,8 +1,6 @@
 //! Buffer loads through a descriptor a program builds around its own
 //! constant table (`lower::code_table`, `Mac::code_table_loads`,
-//! `Options::code_table_loads`; from LakshanSivakumar/Native-Victory-macOS
-//! 578eb743, whose GPU test `addr_tests::a_buffer_load_through_a_
-//! descriptor_around_the_code_table_reads_it_on_the_gpu` this follows).
+//! `Options::code_table_loads`).
 //!
 //! A hand-built GFX10 program of 32 lanes: `s_getpc_b64` plus the table's
 //! offset, 16 bytes in dword 2, control word `0x31016fac` (OOB_SELECT 3),

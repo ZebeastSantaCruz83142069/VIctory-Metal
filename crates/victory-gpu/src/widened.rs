@@ -220,7 +220,7 @@ fn line(views: usize, in_place: bool, [copies, copied_mb, kept, saved_mb]: [f64;
 }
 
 /// mac: whether a widened patch moves its sources to the copy-source state
-/// around its copies and back (VIctory-macOS #586, f89b086e): only with
+/// around its copies and back: only with
 /// `VICTORY_WIDENED_COPY_SOURCE=1`. It changes what the copies read (the
 /// shader's writes before them in the list rather than older bytes under
 /// D3DMetal) and adds two barriers a patch.
@@ -249,8 +249,7 @@ struct Group {
 /// Refreshes the widened views touched by writes before a buffer barrier:
 /// `new`, the writes since the last one, after `history`, those of the
 /// list's earlier barriers (two slices, so that with
-/// `VICTORY_WIDENED_IN_PLACE=1` no list made of both is needed; from
-/// VIctory-macOS #520). History is replayed for new views and views touched
+/// `VICTORY_WIDENED_IN_PLACE=1` no list made of both is needed). History is replayed for new views and views touched
 /// by this barrier, so a partial patch keeps widened-only bytes from earlier
 /// barriers.
 pub(crate) fn sync(
@@ -541,7 +540,7 @@ fn patch(list: &HostList, copier: &Copier, view: &Widened, prepared: Prepared) {
     list.keep(&view.buffer);
     list.keep(&copier.root);
     list.keep(&copier.patch);
-    // From VIctory-macOS #586 (f89b086e), mac: behind
+    // mac: behind
     // `VICTORY_WIDENED_COPY_SOURCE=1` ([`copy_source`]). The copies read what
     // shaders earlier in the list wrote through unordered views, and a UAV
     // barrier orders unordered accesses only: each source goes to the

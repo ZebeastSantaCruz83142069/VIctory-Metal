@@ -1235,7 +1235,7 @@ fn the_lds_program_is_what_its_comments_say() {
     }
 }
 
-/// With narrow host waves (#148, D3DMetal), a one-wave group whose LDS gets
+/// With narrow host waves (D3DMetal), a one-wave group whose LDS gets
 /// its barrier runs in halves instead of being refused; without them it is
 /// refused, as before.
 #[test]
@@ -1526,7 +1526,7 @@ fn the_permlanex16_model_follows_the_instruction() {
 
 /// Which dword of a compare's lane mask `s[8:9]` stays a mask when a bit
 /// test reads the pair as a number; the other is overwritten with 0x100
-/// (bit 8 set). From mac #805 (GDemay).
+/// (bit 8 set).
 #[derive(Clone, Copy, Debug)]
 enum MaskWord {
     Low,

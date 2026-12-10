@@ -71,7 +71,7 @@ pub(super) const CLIP_NAME: &str = "VCLIP";
 /// that whole `float4` rows come first, then three, two and one components:
 /// Metal lays the rows out in register order, a `float4` on a 16-byte
 /// boundary and three components packed in 12 bytes, so a `float4` after an
-/// odd number of `xyz` rows costs 4 bytes of padding (notes/mesh-size.md).
+/// odd number of `xyz` rows costs 4 bytes of padding.
 ///
 /// With `distances_last` as well, rows that hold only clip or cull distances
 /// take the last registers, after the arbitrary rows. This alone saves

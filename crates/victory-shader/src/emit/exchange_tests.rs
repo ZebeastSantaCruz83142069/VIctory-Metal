@@ -6,8 +6,8 @@
 //! the setting on every hardware adapter and compares with the console's
 //! values.
 //!
-//! The programs have the shape of the prefix sums in the title's ray-tracing
-//! structure builder (f6eb6498409ca974 and four more): each half sums its own
+//! The programs have the shape of the prefix sums in a ray-tracing structure
+//! builder: each half sums its own
 //! lanes, then the lower half's total is read from lane 31 and added in the
 //! upper half.
 
@@ -250,8 +250,7 @@ fn halves(words: &[u32], reads: bool, mac: Mac) -> Result<lower::Lowered, crate:
 }
 
 /// Without the setting a lane read in halves is not this line's to answer
-/// (the Mac port's hand-over does, since the merge of its #360; before
-/// that it was refused). With it the program translates in waves of 32, with half-local
+/// (the Mac port's hand-over does; before that it was refused). With it the program translates in waves of 32, with half-local
 /// reads or without: the read is the console's either way, so the two
 /// translations are the same.
 #[test]
@@ -264,8 +263,7 @@ fn a_lane_read_where_every_lane_runs_translates_with_the_setting() {
         upper_half_adds_lane_31(),
     ] {
         // Without the setting the read was refused ([`REFUSAL`]) until
-        // VIctory-macOS's own hand-over was merged (its #360,
-        // `lower::halves`): that answers now, with none of this line's
+        // the Mac port's own hand-over came in (`lower::halves`): that answers now, with none of this line's
         // exchanges. With the setting this line's exchange comes first.
         let off = halves(&words, false, Mac::default()).expect("the Mac port's hand-over");
         assert!(off.port_exchange && off.exchanges == 0);

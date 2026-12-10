@@ -102,7 +102,7 @@ fn atomic_locks() -> bool {
 
 /// Whether the lanes of a wave first try their 64-bit atomics' locks in
 /// rounds before the lanes still not done take turns (`emit`, "Atomic
-/// locks"; #240): wherever [`atomic_locks`] are on. In the game the rounds
+/// locks"): wherever [`atomic_locks`] are on. In the game the rounds
 /// took a world frame from 7.9 to 2.5 s on an M2 Max, from 5.29 to 0.71 s
 /// on an M4 Pro and from 2.9 to 0.88 s on an M4, and left no GPU resets.
 /// `VICTORY_ATOMIC_LOCK_ROUNDS=0` goes back to the turns alone.
@@ -116,7 +116,7 @@ fn atomic_lock_rounds() -> bool {
 
 /// Whether a glc-clear 64-bit `umax` first reduces each texel's lanes of
 /// a wave to their maximum key, one representative locking (`emit`,
-/// "Atomic locks"; #240): opt-in while it is measured,
+/// "Atomic locks"): opt-in while it is measured,
 /// `VICTORY_ATOMIC_UMAX=1`. Only with [`atomic_lock_rounds`].
 fn atomic_umax() -> bool {
     static UMAX: OnceLock<bool> = OnceLock::new();
@@ -132,7 +132,7 @@ fn rounds_on(locks: bool, var: Option<&str>) -> bool {
 }
 
 /// Whether compute shaders' biased samples run as scaled gradient samples:
-/// under Wine, whose D3DMetal ignores the bias there (#30).
+/// under Wine, whose D3DMetal ignores the bias there.
 /// `VICTORY_BIAS_AS_GRADIENTS=0` or `1` overrides.
 fn bias_as_gradients() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -227,7 +227,7 @@ pub fn halves_walk() -> bool {
     crate::mac_switches::walk()
 }
 
-/// From ScarlettMac 4921b7e6: whether a descriptor's dwords a program only
+/// Whether a descriptor's dwords a program only
 /// reads as numbers come from the descriptor's source instead of stopping
 /// the program (`victory_shader::emit::Options::descriptor_as_data`; the
 /// host then fills a buffer's record count into the view addresses,
@@ -443,11 +443,31 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And the minimum gathers of one program (`conservative_hiz`); off, nothing.
+    let key = if options.min_gather_samples {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"min gather samples");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the BVH tests that all miss (`VICTORY_BVH_MISS=1`); off, nothing.
     let key = if options.bvh_miss {
         let mut h = blake3::Hasher::new();
         h.update(&key);
         h.update(b"bvh miss");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And the BVH node test by node kind (`VICTORY_BVH_BRANCH=1|2`); off,
+    // nothing.
+    let key = if options.bvh_branch != 0 {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"bvh branch");
+        h.update(&[options.bvh_branch]);
         *h.finalize().as_bytes()
     } else {
         key
@@ -583,6 +603,16 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And EXEC balloted where it is written within a half
+    // (`VICTORY_HALVES_EXEC_BALLOT=1`); off, nothing.
+    let key = if options.halves_exec_ballot {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"halves exec ballot");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And no flush of values that cannot be denormals
     // (`VICTORY_FAST_FLUSH=1`); off, nothing.
     let key = if options.fast_flush {
@@ -668,6 +698,8 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         lds_order: crate::mac_switches::lds_order(),
         halves_exchange: crate::mac_switches::exchange(),
         uav_size_level0: crate::mac_switches::uav_size_level0(),
+        // Per program (`host_shader_with`, `VICTORY_CONSERVATIVE_HIZ`).
+        min_gather_samples: false,
         halves_walk: crate::mac_switches::walk(),
         halves_across: crate::mac_switches::across(),
         wide_loads: crate::mac_switches::wide_loads(),
@@ -675,6 +707,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         typed_gap: crate::mac_switches::typed_gap(),
         quad_swap: crate::mac_switches::quad_swap(),
         bvh_miss: crate::mac_switches::bvh_miss(),
+        bvh_branch: crate::mac_switches::bvh_branch(),
         lds_rounds: crate::mac_switches::lds_rounds(),
         descriptor_as_data: descriptor_as_data(),
         halves_whole_wave: crate::mac_switches::whole_wave(),
@@ -692,6 +725,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         shader_clean: crate::mac_switches::shader_clean(),
         fast_math: crate::mac_switches::fast_math(),
         halves_fast_first: crate::mac_switches::fast_first(),
+        halves_exec_ballot: crate::mac_switches::exec_ballot(),
         fast_flush: crate::mac_switches::fast_flush(),
         // mac (prep115): `VICTORY_READ_MARKS`, `VICTORY_WRITE_MARKS`.
         no_read_marks: crate::marks::read_marks() == crate::marks::ReadMarks::Off,
@@ -699,6 +733,27 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         host_read_marks: crate::marks::host_on(),
         read_marks_verify: crate::marks::read_marks() == crate::marks::ReadMarks::Verify,
     }
+}
+
+/// Game-specific (`VICTORY_CONSERVATIVE_HIZ`, on unless `0`):
+/// the program that makes the first level of the occlusion depth pyramid
+/// takes 3x3 point taps of the depth per texel, which covers a texel's
+/// footprint only when the depth is exactly 3 times the pyramid (1536 wide
+/// for its 512). At other sizes (1280x720 into 512x256) a texel misses up to
+/// a column and a row of the pixels it covers and can hold a nearer depth
+/// than they do, so objects behind thin gaps (distant trees) may be culled
+/// on some frames and not others as the camera jitter moves them. Each tap
+/// read as the minimum of the 2x2 texels around it
+/// (`Options::min_gather_samples`) makes the 3x3 taps cover every pixel of
+/// the footprint (and a few beyond, which only keeps more objects).
+/// A minimum-reduction sampler would do the same, but D3DMetal ignores the
+/// reduction of this static sampler (measured: the level
+/// then matched plain bilinear filtering in every texel).
+fn conservative_hiz(container: &[u8]) -> bool {
+    const BUILD: &str = "2dc60219";
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CONSERVATIVE_HIZ").is_none_or(|v| v != "0"))
+        && blake3::hash(container).to_hex().starts_with(BUILD)
 }
 
 /// The translation of a console shader container, from the cache when
@@ -716,6 +771,11 @@ pub(crate) fn host_shader_with(
     let mut options = options;
     // One program at a time, if the switch lists hashes (mac).
     options.uav_size_level0 = crate::mac_switches::uav_size_level0_for(container);
+    // The depth pyramid build's taps as minimum gathers (`VICTORY_CONSERVATIVE_HIZ`).
+    options.min_gather_samples = conservative_hiz(container);
+    if options.min_gather_samples {
+        tracing::info!("depth pyramid build: taps read as minimum gathers");
+    }
     // The whole-wave switch's LDS part, if a list leaves this program out.
     options.halves_whole_wave_no_lds =
         options.halves_whole_wave && !crate::mac_switches::whole_wave_lds_for(container);
@@ -728,6 +788,15 @@ pub(crate) fn host_shader_with(
     let translate =
         |c: &[u8]| victory_shader::emit::translate_with(c, options).map_err(|e| e.to_string());
     let build = translation_build(options);
+    // A program `VICTORY_SHADER_REPLACE` names: its translation under a key of its own, with its
+    // replacement's bytes in it (`crate::shader_replace::cache_key`); unset, the key is as before.
+    let replaced = crate::shader_replace::cache_key(container).map(|replacement| {
+        let mut h = blake3::Hasher::new();
+        h.update(build);
+        h.update(&replacement);
+        *h.finalize().as_bytes()
+    });
+    let build = replaced.as_ref().unwrap_or(build);
     match CACHE.get() {
         Some(cache) => cached(cache, build, container, translate),
         None => (translate(container), false),
@@ -1215,7 +1284,7 @@ mod tests {
     use super::*;
 
     /// The rounds are on wherever the locks are, `VICTORY_ATOMIC_LOCK_ROUNDS=0`
-    /// turns them off, and without the locks there are none (#240).
+    /// turns them off, and without the locks there are none.
     #[test]
     fn lock_rounds_are_on_with_the_locks_unless_turned_off() {
         assert!(rounds_on(true, None), "on by default with the locks");
@@ -1233,6 +1302,29 @@ mod tests {
         let on = victory_shader::emit::Options { bvh_miss: true, ..off };
         assert_ne!(translation_build(off), translation_build(on));
         assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { bvh_miss: false, ..off }));
+    }
+
+    /// The depth pyramid build's minimum gathers change its translation, so
+    /// the cache keys on them; off, the key is the one without them.
+    #[test]
+    fn the_cache_keys_on_min_gather_samples() {
+        let off = victory_shader::emit::Options::default();
+        let on = victory_shader::emit::Options { min_gather_samples: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { min_gather_samples: false, ..off }));
+    }
+
+    /// `VICTORY_BVH_BRANCH` changes the translation, so the cache keys on
+    /// it, each value apart; off, the key is the one without it.
+    #[test]
+    fn the_cache_keys_on_bvh_branch() {
+        let off = victory_shader::emit::Options::default();
+        let one = victory_shader::emit::Options { bvh_branch: 1, ..off };
+        let two = victory_shader::emit::Options { bvh_branch: 2, ..off };
+        assert_ne!(translation_build(off), translation_build(one));
+        assert_ne!(translation_build(off), translation_build(two));
+        assert_ne!(translation_build(one), translation_build(two));
+        assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { bvh_branch: 0, ..off }));
     }
 
     /// `VICTORY_DESCRIPTOR_AS_DATA` changes the translation, so the cache

@@ -1,5 +1,5 @@
-//! Mac (`Mac::f16_host`, `emit::Options::f16_host`, `VICTORY_F16_HOST=1`;
-//! from notmytempo, credit ryriiiigh): 16-bit float results through the
+//! Mac (`Mac::f16_host`, `emit::Options::f16_host`, `VICTORY_F16_HOST=1`):
+//! 16-bit float results through the
 //! host's own conversion.
 //!
 //! Without the switch every f16 result is rounded in integer code

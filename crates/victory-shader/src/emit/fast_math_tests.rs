@@ -1,5 +1,5 @@
-//! The float shortcuts (`lower::fast_math`, `Options::fast_math`, after
-//! notmytempo's `FAST_MATH`). A model of the lowering's minimum, maximum
+//! The float shortcuts (`lower::fast_math`, `Options::fast_math`). A
+//! model of the lowering's minimum, maximum
 //! and legacy multiply, with the host's choices left open, gives the same
 //! bits with and without each shortcut over edge values; the translation
 //! tests show where the shortcuts act and that elsewhere the translation is

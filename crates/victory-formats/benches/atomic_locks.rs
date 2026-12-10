@@ -1,6 +1,6 @@
 //! Time the emulated 64-bit image atomic's forms as the wave's own
 //! instruction stream, on CPU: the turn loop `locked_atomic64` emits
-//! today; the rounds-then-turns form PR #257 lands (four capped rounds
+//! today; the rounds-then-turns form (four capped rounds
 //! of one attempt per lane not done, then today's turns for whoever is
 //! left); and the umax form, which a glc-clear `image_atomic_umax`
 //! enables — the wave first reduces each texel's lanes to their
@@ -9,7 +9,7 @@
 //! hashed from the coordinates), the spin's compare-exchange and the
 //! fenced read-modify-write are the emitted ones (victory-shader
 //! `lower.rs`, "Atomic locks"); what the title uses them for is one
-//! operation, per #240's disassembly of its shaders: an unsigned
+//! operation, per a disassembly of its shaders: an unsigned
 //! maximum of 64-bit keys into R32G32_UINT texels, all in alpha
 //! pre-pass pixel shaders, all lanes of a wave per instruction.
 //!
@@ -37,7 +37,7 @@
 //! Every form is asserted to leave the same texels, the turn and round
 //! forms to return the same old values lane by lane, and every lock
 //! word is freed, against a plain sequential umax — the exactness bar
-//! issue #240 set for any faster form.
+//! for any faster form.
 
 use std::hint::black_box;
 use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
@@ -47,7 +47,7 @@ use std::time::Instant;
 const LANES: usize = 32;
 /// Lock words, as `emit` sizes them: `ATOMIC_LOCKS` dwords.
 const LOCKS: usize = 1 << 16;
-/// The rounds PR #257 tries before the turns: `ATOMIC_LOCK_ROUNDS`.
+/// The rounds tried before the turns: `ATOMIC_LOCK_ROUNDS`.
 const ROUNDS: usize = 4;
 /// The texture, 64 by 4 R32G32_UINT texels.
 const TEXELS: usize = 64 * 4;
@@ -170,7 +170,7 @@ fn turn(m: &Memory, lanes: &mut [Lane], count: &mut Count) {
     }
 }
 
-/// The rounds PR #257 lands before the turns: per round, every lane
+/// The rounds before the turns: per round, every lane
 /// that has not finished makes one attempt at its lock word and the
 /// winners read-modify-write in that same round — one fenced region,
 /// two barriers, not two per lane. Nobody spins in a round, and the
@@ -359,7 +359,7 @@ fn olds(lanes: &[Lane]) -> Vec<u64> {
     lanes.iter().map(|l| l.old).collect()
 }
 
-/// The rounds as PR #257 lands them, every lane its own group.
+/// The rounds-then-turns form's rounds, every lane its own group.
 fn round_form(m: &Memory, lanes: &mut [Lane], count: &mut Count) {
     round(m, lanes, count, &[false; LANES]);
 }

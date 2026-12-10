@@ -119,7 +119,7 @@ int main(int argc, char **argv) {
     }
     printf("\n");
 
-    /* 3. MEM_MAPPED: a section (SEC_COMMIT on Wine, as xmem), mapped twice over placeholders,
+    /* 3. MEM_MAPPED: a section (SEC_COMMIT on Wine), mapped twice over placeholders,
      *    as the title's physical pages are. */
     if (!VA2 || !MV3) { printf("FAIL: VirtualAlloc2/MapViewOfFile3 missing\n"); return 1; }
     size_t sec = 64u << 20;

@@ -246,7 +246,7 @@ pub fn run(
     }
     let across = victory_gpu::shader_cache::halves_across();
     if across {
-        println!("halves       hand reads over as VIctory-macOS does, before half-local reads (VICTORY_HALVES_ACROSS=1)");
+        println!("halves       hand reads over across halves, before half-local reads (VICTORY_HALVES_ACROSS=1)");
     }
     let wide = victory_gpu::shader_cache::wide_loads();
     if wide {

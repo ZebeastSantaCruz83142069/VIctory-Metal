@@ -262,7 +262,7 @@ mod tests {
         w.call(HALF);
         w.call(HALF);
         for _ in 0..6 {
-            w.draw(Some(HALF), || (0xedc1cad8ffb79bc9, 0x58d926085fca4999));
+            w.draw(Some(HALF), || (0x0123456789abcdef, 0x0fedcba987654321));
         }
         w.draw(Some(HALF), || (0x12, 0));
         w.draw(Some(FULL), || unreachable!());
@@ -271,7 +271,7 @@ mod tests {
             "VICTORY_MASK_COUNT: 0x470 3.0 calls/frame, 2 values (0xffffffffffffffff 2.0 calls 0.5 draws; \
              0xffff00000000ffff 1.0 calls 3.5 draws); 3.5 of 4.0 draws/frame under non-full masks, 0.0 \
              before their list's first 0x470; 2 pipelines, top PS/VS by draws/frame under non-full masks: \
-             edc1cad8ffb79bc9/58d926085fca4999 3.0, 0000000000000012/- 0.5"
+             0123456789abcdef/0fedcba987654321 3.0, 0000000000000012/- 0.5"
         );
     }
 

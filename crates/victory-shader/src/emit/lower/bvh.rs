@@ -47,7 +47,7 @@
 //! public); programs use the ratios and the denominator's sign.
 
 use super::{Lower, Why};
-use crate::emit::bitcode::{Bin, Cast, V, pred};
+use crate::emit::bitcode::{Bin, Cast, Term, V, pred};
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Inst, Reg};
 use crate::resource::Source;
@@ -129,7 +129,7 @@ impl Lower<'_> {
             return Err("a BVH intersection result");
         };
         let guard = self.guard(b, i)?;
-        // Mac (`Mac::bvh_miss`, after trustno1-coder 24a479d3): no node is
+        // Mac (`Mac::bvh_miss`): no node is
         // read; by the pointer's type, a triangle node gives the triangle
         // miss `(+inf, 1, 0, 0)` and any other node four `0xffffffff` (a box
         // without children, as instance and procedural nodes), so a walk
@@ -225,6 +225,9 @@ impl Lower<'_> {
         let c = self.cur;
         let seven = self.s.m.i32(7);
         let ty = self.s.m.bin(c, Bin::And, node, seven);
+        if self.x.mac.bvh_branch >= 2 {
+            return self.bvh_lanes_by_kind(nodes, &w, head, ty, ray);
+        }
         // The rest of a box32 node, read only for one.
         let five = self.s.m.i32(5);
         let is32 = self.s.m.cmp(c, pred::EQ, ty, five);
@@ -240,7 +243,28 @@ impl Lower<'_> {
         let pairs: Vec<(V, V)> = tail.iter().map(|&t| (t, zero)).collect();
         let tail = self.end_guarded(at, &pairs);
         let w: Vec<V> = w.into_iter().chain(tail).collect();
-        let boxes = self.bvh_box(&w, ty, ray);
+        if self.x.mac.bvh_branch == 1 {
+            // Mac (`Mac::bvh_branch` 1):
+            // each test only where a lane's node is of its kind, so a wave
+            // whose nodes are all boxes (most steps of a walk) skips the
+            // triangle's.
+            let c = self.cur;
+            let four = self.s.m.i32(4);
+            let six = self.s.m.i32(6);
+            let is_tri = self.s.m.cmp(c, pred::IULT, ty, four);
+            let t6 = self.s.m.bin(c, Bin::And, ty, six);
+            let is_box = self.s.m.cmp(c, pred::EQ, t6, four);
+            let none = self.s.m.i32(INVALID);
+            let at = self.begin_guarded(Some(is_box));
+            let boxes = self.bvh_box(&w, ty, None, ray);
+            let boxes = self.end_guarded(at, &boxes.map(|x| (x, none)));
+            let at = self.begin_guarded(Some(is_tri));
+            let tri = self.bvh_triangle(&w, ty, ray);
+            let tri = self.end_guarded(at, &tri.map(|x| (x, none)));
+            let c = self.cur;
+            return Ok(std::array::from_fn(|k| self.s.m.select(c, is_tri, tri[k], boxes[k])));
+        }
+        let boxes = self.bvh_box(&w, ty, None, ray);
         let tri = self.bvh_triangle(&w, ty, ray);
         let c = self.cur;
         let four = self.s.m.i32(4);
@@ -252,6 +276,100 @@ impl Lower<'_> {
         Ok(std::array::from_fn(|k| {
             let x = self.s.m.select(c, is_box, boxes[k], none);
             self.s.m.select(c, is_tri, tri[k], x)
+        }))
+    }
+
+    /// [`Self::bvh_lanes`] under `Mac::bvh_branch` 2: the node's head `w` (16 dwords) tested
+    /// by kind. A triangle needs neither the box slab tests nor their
+    /// sorting network; instance and procedural nodes miss without either
+    /// test; a box node's bounds are decoded on one branch per layout
+    /// ([`Self::box_bounds`]) before the four children share the slab test.
+    fn bvh_lanes_by_kind(
+        &mut self,
+        nodes: &Nodes,
+        w: &[V],
+        head: Option<Lookup>,
+        ty: V,
+        ray: &Ray,
+    ) -> Result<[V; 4], Why> {
+        let c = self.cur;
+        let four = self.s.m.i32(4);
+        let six = self.s.m.i32(6);
+        let is_tri = self.s.m.cmp(c, pred::IULT, ty, four);
+        let t6 = self.s.m.bin(c, Bin::And, ty, six);
+        let is_box = self.s.m.cmp(c, pred::EQ, t6, four);
+        let none = self.s.m.i32(INVALID);
+        let tri_at = self.begin_guarded(Some(is_tri));
+        let tri = self.bvh_triangle(w, ty, ray);
+        let tri = self.end_guarded(tri_at, &tri.map(|v| (v, none)));
+        let box_at = self.begin_guarded(Some(is_box));
+        let bounds = match self.box_bounds(nodes, w, head, ty) {
+            Ok(b) => b,
+            Err(why) => {
+                self.end_guarded(box_at, &[]);
+                return Err(why);
+            }
+        };
+        let boxes = self.bvh_box(&w[..4], ty, Some(&bounds), ray);
+        // Outside the box branch, the triangle's result (or no child).
+        let pairs: Vec<(V, V)> = boxes.into_iter().zip(tri).collect();
+        let result = self.end_guarded(box_at, &pairs);
+        Ok(std::array::from_fn(|i| result[i]))
+    }
+
+    /// A box node's four children's bounds (min xyz, max xyz), decoded on
+    /// one branch per layout (`Mac::bvh_branch` 2): a
+    /// box32 node reads its tail of 12 dwords there, a box16 node widens
+    /// the halves its head holds (`w`: its 16 dwords).
+    fn box_bounds(
+        &mut self,
+        nodes: &Nodes,
+        w: &[V],
+        head: Option<Lookup>,
+        ty: V,
+    ) -> Result<[[V; 6]; 4], Why> {
+        let wide = self.s.m.new_block();
+        let packed = self.s.m.new_block();
+        let join = self.s.m.new_block();
+        let five = self.s.m.i32(5);
+        let is_wide = self.s.m.cmp(self.cur, pred::EQ, ty, five);
+        self.s.m.terminate(self.cur, Term::CondBr(is_wide, wide, packed));
+
+        self.cur = wide;
+        let tail = match self.node_dwords(nodes, 16, 12, head) {
+            Ok((t, _)) => t,
+            Err(why) => {
+                // Leave the blocks joined so the caller's guard can close.
+                let at = self.cur;
+                self.s.m.terminate(at, Term::Br(join));
+                self.s.m.terminate(packed, Term::Br(join));
+                self.cur = join;
+                return Err(why);
+            }
+        };
+        let full: Vec<V> = w[4..].iter().chain(&tail).map(|&v| self.as_float(v)).collect();
+        let wide_end = self.cur;
+        self.s.m.terminate(wide_end, Term::Br(join));
+
+        self.cur = packed;
+        let shift = self.s.m.i32(16);
+        let mut halves = Vec::with_capacity(24);
+        // f16 pairs: minx|miny, minz|maxx, maxy|maxz.
+        for &pair in &w[4..] {
+            let upper = self.s.m.bin(packed, Bin::LShr, pair, shift);
+            halves.push(self.f16_to_f32(packed, pair));
+            halves.push(self.f16_to_f32(packed, upper));
+        }
+        self.s.m.terminate(packed, Term::Br(join));
+
+        self.cur = join;
+        Ok(std::array::from_fn(|i| {
+            std::array::from_fn(|j| {
+                let k = 6 * i + j;
+                let v = self.s.m.phi(join, self.s.t.f32);
+                self.s.m.set_phi(v, vec![(full[k], wide_end), (halves[k], packed)]);
+                v
+            })
         }))
     }
 
@@ -352,11 +470,16 @@ impl Lower<'_> {
     }
 
     /// The child pointers of a box node (`w`: its 28 dwords, past 16 zero
-    /// unless box32), sorted by distance.
-    fn bvh_box(&mut self, w: &[V], ty: V, ray: &Ray) -> [V; 4] {
+    /// unless box32), sorted by distance; with `bounds`, the children's
+    /// bounds decoded already ([`Self::box_bounds`]) and `w` its first 4.
+    fn bvh_box(&mut self, w: &[V], ty: V, bounds: Option<&[[V; 6]; 4]>, ray: &Ray) -> [V; 4] {
         let c = self.cur;
-        let four = self.s.m.i32(4);
-        let is16 = self.s.m.cmp(c, pred::EQ, ty, four);
+        let is16 = if bounds.is_none() {
+            let four = self.s.m.i32(4);
+            self.s.m.cmp(c, pred::EQ, ty, four)
+        } else {
+            self.s.m.bool(false)
+        };
         let zero = self.s.m.f32(0);
         let (inf, ninf) = (
             self.s.m.f32(f32::INFINITY.to_bits()),
@@ -368,18 +491,23 @@ impl Lower<'_> {
         for i in 0..4 {
             // min xyz, max xyz.
             let mut b = [zero; 6];
-            for (j, x) in b.iter_mut().enumerate() {
-                let wide = self.as_float(w[4 + 6 * i + j]);
-                // f16 pairs: minx|miny, minz|maxx, maxy|maxz.
-                let half = w[4 + 3 * i + j / 2];
-                let half = if j % 2 == 1 {
-                    let k16 = self.s.m.i32(16);
-                    self.s.m.bin(c, Bin::LShr, half, k16)
-                } else {
-                    half
-                };
-                let half = self.f16_to_f32(c, half);
-                *x = self.s.m.select(c, is16, half, wide);
+            match bounds {
+                Some(bounds) => b = bounds[i],
+                None => {
+                    for (j, x) in b.iter_mut().enumerate() {
+                        let wide = self.as_float(w[4 + 6 * i + j]);
+                        // f16 pairs: minx|miny, minz|maxx, maxy|maxz.
+                        let half = w[4 + 3 * i + j / 2];
+                        let half = if j % 2 == 1 {
+                            let k16 = self.s.m.i32(16);
+                            self.s.m.bin(c, Bin::LShr, half, k16)
+                        } else {
+                            half
+                        };
+                        let half = self.f16_to_f32(c, half);
+                        *x = self.s.m.select(c, is16, half, wide);
+                    }
+                }
             }
             let mut nan = self.s.m.bool(false);
             let (mut near, mut far) = (zero, inf);

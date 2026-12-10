@@ -1,16 +1,15 @@
 //! macOS port: the title's own code that writes descriptor records into its
 //! shader-visible heap tells the layer which slots it wrote
 //! (`VICTORY_HEAP_REPORTS`, read in `victory-gpu`'s `descriptor::reports`;
-//! off unless asked for). From avatarmanz 9997d255 ("renderer port 2"): the
-//! sites, their bytes and the code they jump to are that fork's.
+//! off unless asked for).
 //!
-//! What the title does (Grand Theft Auto VI 1.0.2.1, b99f876b...): each
+//! What the title does (the supported build): each
 //! draw's and each dispatch's descriptor tables are taken from its frame
 //! allocator, whose memory is the placed shader-visible view heap, and
 //! filled by two functions, +0x4d9efd0 (graphics) and +0x4eec8e0 (compute),
 //! three loops each, one record at a time: `and r, 7FE0h` (the slot's byte
 //! offset in the table), `vmovups ymm0, [record]`, `vmovups [table + r],
-//! ymm0`. The fork found them from the write faults they take and says a
+//! ymm0`. They were found from the write faults they take, and a
 //! search of all of the code for that instruction shape finds these six
 //! stores and no other.
 //!
@@ -33,6 +32,11 @@
 //! already patched by `VICTORY_PATCH_MASKED=<rva>`) none is patched and
 //! the reason is returned.
 //!
+//! Which stores: the profile's `[descriptor_sites]`
+//! (`victory_game::profile::DescriptorSites`), else [`SITES`]. A store that
+//! is not of the form the code is written for is refused, as is a window
+//! outside the image.
+//!
 //! Only offsets and short byte patterns of the build are stored here
 //! (docs/asset-policy.md).
 
@@ -48,15 +52,15 @@ pub const MARKS_LEN: usize = 32;
 /// A store of the title's to hook: the window's offset in the image, the
 /// store's offset in the window and its length, and the window's bytes
 /// (from the `and` to the `cmp`).
-pub struct Site {
+pub struct Site<'a> {
     pub window: usize,
     pub store: usize,
     pub len: usize,
-    pub bytes: &'static [u8],
+    pub bytes: &'a [u8],
 }
 
 /// The six record stores of the table fillers (image offsets).
-pub const SITES: [Site; 6] = [
+pub const SITES: [Site<'static>; 6] = [
     // +0x4d9efd0, loop 1: [rcx+rsi]
     Site {
         window: 0x4d9f04f,
@@ -198,7 +202,7 @@ impl std::fmt::Display for Refused {
             Refused::Differs(at) => write!(f, "not the build it was written for (bytes differ at +{at:#x})"),
             Refused::NoRoom => write!(f, "no memory near the image for the code"),
             Refused::Form(at) => write!(f, "the store at +{at:#x} is not of the expected form, or out of reach"),
-            Refused::Protected => write!(f, "the title's code could not be made writable"),
+            Refused::Protected => write!(f, "The title's code could not be made writable"),
         }
     }
 }
@@ -211,7 +215,7 @@ impl std::fmt::Display for Refused {
 /// The image stays mapped and no thread runs its code yet; `marks` stays
 /// valid for as long as the image runs.
 #[cfg(windows)]
-pub unsafe fn apply(base: usize, size: usize, marks: usize, sites: &[Site]) -> Result<usize, Refused> {
+pub unsafe fn apply(base: usize, size: usize, marks: usize, sites: &[Site<'_>]) -> Result<usize, Refused> {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc,
@@ -364,8 +368,7 @@ mod tests {
     /// Each site's window in code of a test's, twice, one copy hooked, both
     /// run (under Wine: by Rosetta): the record is stored as before, the
     /// registers the window leaves are the same, and the slot and its chunk
-    /// are marked when the table is in the heap, not otherwise. (The
-    /// fork's test, with this line's `apply`.)
+    /// are marked when the table is in the heap, not otherwise. (With this line's `apply`.)
     #[cfg(windows)]
     #[test]
     fn a_hooked_site_stores_and_marks_its_slot() {

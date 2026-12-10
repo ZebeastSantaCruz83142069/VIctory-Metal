@@ -1,28 +1,25 @@
 //! Ray passes left out while nothing builds the ray-tracing structures
-//! (`VICTORY_RAY_SKIP`, by default the activation and the shadow rays
-//! upstream; mac: off by default here, see below). The idea is cool_fox's
-//! (codec-d/cool_fox 8cc31ab3, `pipeline/make.rs` `left_out`); the code is
-//! this line's own. Plain std, so its tests run everywhere.
+//! (`VICTORY_RAY_SKIP`; mac: off by default here, see below). Plain std, so its tests run everywhere.
 //!
 //! The title traces its reflections and the rays of its screen probes
 //! against structures that its builder (`XboxBvhBuilder.dll`) makes every
 //! frame. This line holds the builder back in every frame where it cannot
-//! run whole (`crate::pipeline::held_back`, upstream #2118), and always
+//! run whole (`crate::pipeline::held_back`), and always
 //! with `VICTORY_HALVES_LOCAL=1` or `VICTORY_HALVES_SHARED_LDS=1`. Then the
 //! traces run against structures that were never built, and two kinds of
 //! programs work on what they find:
 //!
-//! - `CS_RaytracingResolve_*` (technique `raytracingresolve_dispatch`, one
-//!   program per material effect; 1,000 in the title's shader file): each
+//! - The ray-tracing resolves (one program per material effect; 1,000 in
+//!   the title's shader file): each
 //!   shades the hits of its material, through an indirect dispatch whose
 //!   records the tracing passes fill. With nothing built there is nothing
 //!   to hit: in frame 1961 of an earlier run all six dispatches of one of
-//!   them asked for no groups (`notes/frame-1961-analysis.md`). Each one
+//!   them asked for no groups. Each one
 //!   still costs a bind, an argument refresh, the argument clamp's own
 //!   dispatch and its barriers.
-//! - `CS_ScreenProbes_ActivateRays_*` (one program, `39f0e9aeb156a61c`,
-//!   a 71,816-byte container): it chooses the rays the screen probes trace.
-//!   On a host without hardware ray tracing (M1 Max, upstream #756) what it
+//! - The screen probes' ray activation (one program): it chooses the rays
+//!   the screen probes trace.
+//!   On a host without hardware ray tracing (M1 Max) what it
 //!   chooses from a structure that was never built is uninitialized voxel
 //!   memory: pink and orange noise over the indoor screen probes (the
 //!   prison's cell block) and glowing hair in tile-shaped blocks.
@@ -42,26 +39,24 @@
 //! in a run):
 //! - The resolves: nothing, as long as their records ask for no groups.
 //!   The ambient stand-in does not replace their output: it replaces what
-//!   `CS_ScreenProbes_TemporalResolve` writes and holds down what
-//!   `CS_UpdateHistory` writes (`crate::ambient_set`), and neither name is
-//!   one of those two. Their output (a 1280x720 R11G11B10 image, by the
+//!   the screen probes' temporal resolve writes and holds down what the
+//!   history update writes (`crate::ambient_set`), and neither is one of
+//!   those two. Their output (a 1280x720 R11G11B10 image, by the
 //!   target dumps' names) is still read by the reflection passes after
 //!   them (a guess from the names). If a trace does find something in an
 //!   unbuilt structure, those texels keep what the image held before the
 //!   resolves instead of a material's shading of a false hit.
 //! - The activation: its ray choice feeds the rest of the probe chain,
-//!   which ends in `CS_ScreenProbes_TemporalResolve`. With
+//!   which ends in the screen probes' temporal resolve. With
 //!   `VICTORY_AMBIENT=1` the light image that program writes is replaced
 //!   whole, so that light should not change; the program's other images
 //!   (it writes several) may. Without the stand-in, the title's own
 //!   indirect light changes to whatever the probes hold without new rays.
-//!   Belobug's fork, which leaves this program out when no rays run
-//!   (6986a57, AMD), found that the picture lost light, shadows and
-//!   reflections when it ran. So `activate` and `resolve` can be left out
+//!   Leaving this program out when no rays run (seen on AMD), the picture
+//!   lost light, shadows and reflections when it ran. So `activate` and `resolve` can be left out
 //!   on their own.
 //!
-//! - The local lights' shadow rays (`CS_RaytraceShadows_Mixed`,
-//!   `CS_TraceShadowRays_*`): traced against what the structures held,
+//! - The local lights' shadow rays: traced against what the structures held,
 //!   they mark whole light tiles lit for a frame now and then. In the
 //!   cell, on an M1 Max, the picture flashed white in radial rays and
 //!   tiles 6.5 to 9.7 times per 100 frames with them, 1.6 without (all
@@ -70,7 +65,7 @@
 //! Unset or empty: `activate` and `shadow`, the two whose reads of a
 //! structure that was never built the picture cannot keep. Every frame is
 //! one where the builder is held back by default (`VICTORY_BVH_BUILDER=1`
-//! is what lets it run, upstream #2118), so this is the default that needs
+//! is what lets it run), so this is the default that needs
 //! no workaround; in a frame where the builder runs nothing is left out,
 //! whichever way the switch is set.
 //!
@@ -87,11 +82,10 @@
 //! stored value per container, per pipeline and per report while the
 //! switch is off.
 //!
-//! mac: on this line unset or empty leaves nothing out, as before upstream
-//! #763 ([`on_here`]; Developer_1, 29 November: off until a game run across
-//! a cut shows it). `VICTORY_RAY_SKIP=activate,shadow` is upstream's default
-//! ([`DEFAULT`]); `0`, `off` and every named value mean what they mean
-//! upstream.
+//! mac: on this line unset or empty leaves nothing out ([`on_here`]: off
+//! until a game run across a cut shows it). `VICTORY_RAY_SKIP=activate,shadow`
+//! is the general default ([`DEFAULT`]); `0`, `off` and every named value
+//! mean what they say above.
 
 // Used by `crate::pipeline` and `crate::draw`, which are only built for
 // Windows.
@@ -113,7 +107,7 @@ const PARTS: [u8; 3] = [RESOLVE, ACTIVATE, SHADOW];
 
 /// The parts left out when `VICTORY_RAY_SKIP` is unset or empty: the screen
 /// probes' activation and the shadow rays, the two whose work on a
-/// structure that was never built the picture cannot keep (upstream #756).
+/// structure that was never built the picture cannot keep.
 /// Nothing is left out in a frame where the builder runs, whatever this is.
 pub(crate) const DEFAULT: u8 = ACTIVATE | SHADOW;
 
@@ -196,9 +190,9 @@ fn effective(value: Option<&str>) -> (u8, bool) {
     parts(value)
 }
 
-/// mac: [`effective`] on this line: unset or empty leaves nothing out (the
-/// behaviour before upstream #763), any other value is upstream's rule, so
-/// `activate,shadow` is upstream's [`DEFAULT`].
+/// mac: [`effective`] on this line: unset or empty leaves nothing out, any
+/// other value is the general rule, so `activate,shadow` is the general
+/// [`DEFAULT`].
 fn on_here(value: Option<&str>) -> (u8, bool) {
     if value.map(str::trim).unwrap_or_default().is_empty() {
         return (0, true);
@@ -330,6 +324,54 @@ pub(crate) fn kind<'a>(hashes: impl Iterator<Item = &'a str>) -> u8 {
         .fold(0, |kind, k| kind | k)
 }
 
+/// mac: the program name a console container holds: the word that ends in
+/// `_Wrapped` (`<name>_<part>_Wrapped`), without
+/// that ending.
+pub(crate) fn program_name(container: &[u8]) -> Option<String> {
+    const END: &[u8] = b"_Wrapped";
+    let at = container.windows(END.len()).position(|w| w == END)?;
+    let part = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let start = container[..at].iter().rposition(|&b| !part(b)).map_or(0, |i| i + 1);
+    (start < at).then(|| String::from_utf8_lossy(&container[start..at]).into_owned())
+}
+
+/// mac: `VICTORY_PROGRAM_NAMES=1` (a diagnostic, off unless set): each
+/// shader container's program name with its hash, when it is first seen, so
+/// that the hashes `VICTORY_METAL_GPU_TIMES` reports can be read as passes.
+pub(crate) fn log_name(stage: &str, hash: &str, container: &[u8]) {
+    if !names_on() {
+        return;
+    }
+    if let Some(name) = program_name(container) {
+        tracing::info!(stage, hash, program = %name, "program first seen");
+    }
+}
+
+/// mac: whether `VICTORY_PROGRAM_NAMES=1` is set (a diagnostic).
+fn names_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PROGRAM_NAMES").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// mac: with `VICTORY_PROGRAM_NAMES=1`, dispatches of the programs
+/// `VICTORY_RAY_SKIP` knows, run and left out, said every 2,000 of them (the
+/// Metal backend has no frame line that says it).
+pub(crate) fn count(kind: u8, left: bool) {
+    static RAN: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    static LEFT: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    static ALL: AtomicU64 = AtomicU64::new(0);
+    if !names_on() {
+        return;
+    }
+    if let Some(i) = PARTS.iter().position(|p| kind & p != 0) {
+        if left { &LEFT[i] } else { &RAN[i] }.fetch_add(1, Ordering::Relaxed);
+    }
+    if ALL.fetch_add(1, Ordering::Relaxed) % 2000 == 1999 {
+        let n = |a: &[AtomicU64; 3]| a.each_ref().map(|n| n.load(Ordering::Relaxed));
+        tracing::info!(ran = ?n(&RAN), left_out = ?n(&LEFT), "ray pass dispatches so far [resolve, activate, shadow]");
+    }
+}
+
 /// Dispatches left out since the last [`log`], by part.
 static LEFT_OUT: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
@@ -367,6 +409,15 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// mac: a container's program name is the word before `_Wrapped`.
+    #[test]
+    fn a_program_is_named_by_the_word_before_wrapped() {
+        let c = b"\0\x01junk\0CS_ScreenProbes_ActivateRays_39f0e9ae_Wrapped\0more";
+        assert_eq!(program_name(c).as_deref(), Some("CS_ScreenProbes_ActivateRays_39f0e9ae"));
+        assert_eq!(program_name(b"no name here"), None);
+        assert_eq!(program_name(b"\0_Wrapped"), None);
+    }
 
     /// mac: `VICTORY_AB` (`crate::ab`): side B leaves out both parts where
     /// side A leaves out none, or the parts given, and the programs of what
@@ -426,7 +477,7 @@ mod tests {
     }
 
     /// mac: unset or empty leaves nothing out here; the named values are
-    /// upstream's, and `activate,shadow` turns its default on.
+    /// the general ones, and `activate,shadow` turns the default on.
     #[test]
     fn unset_leaves_nothing_out_on_this_line() {
         assert_eq!(on_here(None), (0, true));

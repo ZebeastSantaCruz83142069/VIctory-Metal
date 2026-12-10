@@ -535,7 +535,7 @@ pub fn summary(
     for (id, u) in all.iter().filter(|u| ours(u.0)) {
         line(&shown(id, u));
     }
-    line(&format!("the title's pipelines with the most commands (of {}):", all.iter().filter(|u| !ours(u.0)).count()));
+    line(&format!("The title's pipelines with the most commands (of {}):", all.iter().filter(|u| !ours(u.0)).count()));
     for (id, u) in all.iter().filter(|u| !ours(u.0)).take(top) {
         line(&shown(id, u));
     }

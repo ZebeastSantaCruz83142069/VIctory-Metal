@@ -255,6 +255,36 @@ fn graphics(g: &GraphicsState) -> Result<(RenderTargets, DepthArgs, bool, Raster
     Ok((t, depth, depth_on || stencil_on, raster))
 }
 
+/// `VICTORY_METAL_DUMP_COMPUTE=<folder>[:<hash>,<hash>...]`: the translated container of each compute program
+/// a pipeline is made of (all, or those named by the 16 hex digits the log gives), with its root signature,
+/// written as `<folder>/<hash>.compute.dxil`, and what the host binds for it as `<hash>.compute.txt`. For
+/// reading a translation: `DXC_LIB=<D3DMetal's libdxcompiler.dylib> target/dxc-d3dmetal -dumpbin <file>`
+/// disassembles it.
+fn dump_compute(hash: &str, container: &[u8], host: &victory_shader::emit::HostShader) {
+    static WHAT: std::sync::OnceLock<Option<(std::path::PathBuf, Vec<String>)>> = std::sync::OnceLock::new();
+    let Some((dir, hashes)) = WHAT.get_or_init(|| {
+        let spec = std::env::var("VICTORY_METAL_DUMP_COMPUTE").ok()?;
+        // A drive letter's colon is part of the folder.
+        let (dir, hashes) = match spec.rfind(':') {
+            Some(at) if at > 1 => (&spec[..at], spec[at + 1..].split(',').map(str::to_owned).collect()),
+            _ => (spec.as_str(), Vec::new()),
+        };
+        std::fs::create_dir_all(dir).ok()?;
+        Some((std::path::PathBuf::from(dir), hashes))
+    }) else {
+        return;
+    };
+    if !hashes.is_empty() && !hashes.iter().any(|h| h == hash) {
+        return;
+    }
+    let _ = std::fs::write(dir.join(format!("{hash}.compute.dxil")), container);
+    let text = format!(
+        "user_data: {:?}\nsamplers: {:?}\nroot_cbvs: {:?}\nroot_srvs: {:?}\nroot_uavs: {:?}\nmemory: {} memory_writes: {}\n",
+        host.user_data, host.samplers, host.root_cbvs, host.root_srvs, host.root_uavs, host.memory, host.memory_writes
+    );
+    let _ = std::fs::write(dir.join(format!("{hash}.compute.txt")), text);
+}
+
 impl MetalPipeline {
     /// A Metal pipeline for one compute shader, or vertex (or mesh) and
     /// pixel shaders with the graphics state `g`; `None` (said once per
@@ -295,6 +325,14 @@ impl MetalPipeline {
             stages = vec![(ms, Visibility::Mesh)];
             stages.extend(ps.map(|ps| (ps, Visibility::Pixel)));
         }
+        // `VICTORY_SHADER_REPLACE`: a named program's stage takes its replacement's
+        // code, and the interface it binds through, in the translation's place: the layout, the
+        // container below and the list's binds are all made from the stage as it is here.
+        for (s, _) in &mut stages {
+            if let Some(with) = super::replaced(s) {
+                *s = with;
+            }
+        }
         let host: Vec<(&victory_shader::emit::HostShader, Visibility)> =
             stages.iter().map(|(s, v)| Some((&s.translated()?.host, *v))).collect::<Option<_>>()?;
         let layout = layout(&host, compute.is_some(), true);
@@ -314,8 +352,14 @@ impl MetalPipeline {
                 }
             };
             let compute_samplers = vec![stage_samplers(Visibility::All)];
+            dump_compute(&shaders[0].hash, &c, host[0].0);
             return match m.compute_pipeline(&c) {
-                Ok(p) => Some(count_made(0, MetalPipeline {
+                Ok(p) => {
+                    // With the bridge's GPU times: which program a pipeline it names is.
+                    if names_handles() {
+                        tracing::info!(handle = format_args!("{:#x}", p.handle), ?shaders, threads = ?p.threads, "metal: compute pipeline made");
+                    }
+                    Some(count_made(0, MetalPipeline {
                     compute: true,
                     mesh: false,
                     handle: p.handle,
@@ -328,7 +372,8 @@ impl MetalPipeline {
                     vertex_slots: 0,
                     rect_inputs: Vec::new(),
                     static_samplers: compute_samplers,
-                })),
+                }))
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "metal: compute pipeline refused");
                     refuse(2, "compute pipeline", shaders)
@@ -386,6 +431,10 @@ impl MetalPipeline {
                 return refuse(2, "render pipeline", shaders);
             }
         };
+        // With the bridge's GPU times or frame pipelines: which programs a render pipeline it names holds.
+        if names_handles() {
+            tracing::info!(handle = format_args!("{:#x}", pipeline.handle), ?shaders, "metal: render pipeline made");
+        }
         let depth = if depth_used { m.depth_state(depth_args).unwrap_or(0) } else { 0 };
         let static_samplers = stages.iter().map(|&(_, v)| stage_samplers(v)).collect();
         Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
@@ -403,6 +452,17 @@ impl MetalPipeline {
             static_samplers,
         }))
     }
+}
+
+/// Whether pipelines are logged with the handle the bridge names them by: with
+/// `VICTORY_METAL_GPU_TIMES` (its per-pipeline times) or `VICTORY_METAL_FRAME_LEVELS=2`
+/// (its per-frame pipeline counts).
+fn names_handles() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_METAL_GPU_TIMES").is_some()
+            || std::env::var("VICTORY_METAL_FRAME_LEVELS").as_deref() == Ok("2")
+    })
 }
 
 /// Counts a pipeline made of kind `kind` (compute, vertex, mesh, geometry).

@@ -1,6 +1,6 @@
 //! mac: `VICTORY_WAIT_PROBE=1` (off by default): how our waits for the
 //! host GPU end. A wait looks at the fence, then sleeps on its event for 2
-//! ms at a time (under D3DMetal the event may never be set, #50), or does
+//! ms at a time (under D3DMetal the event may never be set), or does
 //! a round of the heap sync. Once the GPU is done, the wait notices only
 //! at the end of that sleep or round, so the time from the GPU's finish to
 //! ours is up to the last sleep's or round's length. Logged with the frame

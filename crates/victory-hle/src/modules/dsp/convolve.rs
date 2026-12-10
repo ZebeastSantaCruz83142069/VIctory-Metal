@@ -176,7 +176,7 @@ impl Convolver {
 }
 
 /// Builds a response in the hardware layout from time-domain samples, as
-/// the title's responses were found to be laid out.
+/// The title's responses were found to be laid out.
 #[cfg(test)]
 pub(super) fn layout(ir: &[f32]) -> Vec<f32> {
     // one window more than the response has blocks: its first half holds the last block

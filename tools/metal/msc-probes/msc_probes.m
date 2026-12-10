@@ -494,7 +494,7 @@ static void probe_fold(const char *dxil_dir) {
     printf("\n== fold: the emitter's typed-gap DXIL through the converter, on folded texture buffer views (probe 2b)\n");
     FoldProgram read = {0}, write = {0};
     if (!fold_program(dxil_dir, "fold_read", &read) || !fold_program(dxil_dir, "fold_write", &write)) return;
-    const uint32_t N = 32;  // the title's view: 32 elements, one for each thread
+    const uint32_t N = 32;  // The title's view: 32 elements, one for each thread
     const size_t REGION = 1 << 20;
     uint8_t *mem = mmap(NULL, REGION, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     id<MTLBuffer> title = [dev newBufferWithBytesNoCopy:mem length:REGION

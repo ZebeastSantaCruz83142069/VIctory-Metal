@@ -178,8 +178,8 @@ fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
         && let Some(t) = texture_layout(desc)
     {
         // As the console: the layout's own alignment unless more is asked
-        // (4 KiB for 4 KiB modes, where PC says 64 KiB). Grand Theft Auto
-        // VI keeps these sizes in its texture tables, and its streaming
+        // (4 KiB for 4 KiB modes, where PC says 64 KiB). The title
+        // keeps these sizes in its texture tables, and its streaming
         // asserts when they disagree with the streamed layout.
         let alignment = desc.alignment.max(t.alignment);
         if !alignment.is_power_of_two() {
@@ -252,7 +252,7 @@ const PACKED_16: [u32; 2] = [86, 115];
 
 /// Whether the host GPU lacks render-target or typed unordered-access
 /// support for `format` (asked once per format). NVIDIA has neither for
-/// B4G4R4A4 and no typed UAV for B5G5R5A1, which Grand Theft Auto VI's
+/// B4G4R4A4 and no typed UAV for B5G5R5A1, which the title's
 /// 2560x1440 UI targets need; AMD has both.
 #[cfg(windows)]
 fn host_lacks_target(format: u32) -> bool {
@@ -606,17 +606,67 @@ pub(crate) extern "system" fn allocation_info(
     out
 }
 
-/// The newer description: the plain one, then a sampler feedback mip
-/// region (width, height, depth).
+/// The newer description (`D3D12_RESOURCE_DESC1`): the
+/// plain description's fields, then the sampler feedback mip region
+/// (width, height, depth) straight after `flags`, at 52, so 64 bytes in
+/// all. (A plain description followed by the region is 72: the plain one
+/// is padded to 56 for its alignment, which the newer one does not have
+/// before the region.)
 #[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct ResourceDesc1 {
-    desc: ResourceDesc,
+    dimension: u32,
+    alignment: u64,
+    width: u64,
+    height: u32,
+    depth_or_array_size: u16,
+    mip_levels: u16,
+    format: u32,
+    sample_count: u32,
+    sample_quality: u32,
+    layout: u32,
+    flags: u32,
     mip_region: [u32; 3],
 }
-const _: () = assert!(size_of::<ResourceDesc1>() == 72);
+const _: () = {
+    use std::mem::offset_of;
+    assert!(size_of::<ResourceDesc1>() == 64);
+    assert!(align_of::<ResourceDesc1>() == 8);
+    assert!(offset_of!(ResourceDesc1, alignment) == offset_of!(ResourceDesc, alignment));
+    assert!(offset_of!(ResourceDesc1, width) == offset_of!(ResourceDesc, width));
+    assert!(offset_of!(ResourceDesc1, height) == offset_of!(ResourceDesc, height));
+    assert!(offset_of!(ResourceDesc1, depth_or_array_size) == offset_of!(ResourceDesc, depth_or_array_size));
+    assert!(offset_of!(ResourceDesc1, mip_levels) == offset_of!(ResourceDesc, mip_levels));
+    assert!(offset_of!(ResourceDesc1, format) == offset_of!(ResourceDesc, format));
+    assert!(offset_of!(ResourceDesc1, sample_count) == offset_of!(ResourceDesc, sample_count));
+    assert!(offset_of!(ResourceDesc1, sample_quality) == offset_of!(ResourceDesc, sample_quality));
+    assert!(offset_of!(ResourceDesc1, layout) == offset_of!(ResourceDesc, layout));
+    assert!(offset_of!(ResourceDesc1, flags) == offset_of!(ResourceDesc, flags));
+    assert!(offset_of!(ResourceDesc1, mip_region) == 52);
+};
+
+impl ResourceDesc1 {
+    /// The plain description it holds (the mip region dropped).
+    fn as_desc(self) -> ResourceDesc {
+        ResourceDesc {
+            dimension: self.dimension,
+            alignment: self.alignment,
+            width: self.width,
+            height: self.height,
+            depth_or_array_size: self.depth_or_array_size,
+            mip_levels: self.mip_levels,
+            format: self.format,
+            sample_count: self.sample_count,
+            sample_quality: self.sample_quality,
+            layout: self.layout,
+            flags: self.flags,
+        }
+    }
+}
 
 /// Where one resource goes in [`allocation_info2`]'s placement.
 #[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AllocationInfo1 {
     offset: u64,
     alignment: u64,
@@ -624,7 +674,7 @@ pub(crate) struct AllocationInfo1 {
 }
 
 /// Device method 0x360 (`ID3D12Device8`): [`allocation_info`] for newer
-/// descriptions, also telling where each resource goes.
+/// descriptions, 64 bytes apart, also telling where each resource goes.
 pub(crate) extern "system" fn allocation_info2(
     out: *mut AllocationInfo,
     _: This,
@@ -633,13 +683,18 @@ pub(crate) extern "system" fn allocation_info2(
     descs: *const ResourceDesc1,
     each: *mut AllocationInfo1,
 ) -> *mut AllocationInfo {
-    let descs = if descs.is_null() {
-        &[][..]
-    } else {
-        // SAFETY: the title passes `count` descriptions.
-        unsafe { std::slice::from_raw_parts(descs, count as usize) }
-    };
-    let total = place(descs.iter().map(|d| &d.desc), |i, info| {
+    let count = if descs.is_null() { 0 } else { count as usize };
+    // Diagnostics: whether the title ever asks for more than one, the case
+    // the stride decides (the first eight such calls).
+    if count > 1 {
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+            tracing::info!(count, "allocation_info2 (device method 0x360): descriptions placed together");
+        }
+    }
+    // SAFETY: the title passes `count` descriptions, 64 bytes apart.
+    let descs: Vec<ResourceDesc> = (0..count).map(|i| unsafe { descs.add(i).read_unaligned() }.as_desc()).collect();
+    let total = place(descs.iter(), |i, info| {
         if !each.is_null() {
             // SAFETY: the title passes room for `count` entries.
             unsafe { each.add(i).write(info) };
@@ -707,7 +762,7 @@ static ALLOCATOR: std::sync::OnceLock<(AllocRoutine, FreeRoutine)> = std::sync::
 
 /// Committed resources get their memory from the title's general
 /// allocator, as on the console, where titles hook it to place graphics
-/// memory themselves (Grand Theft Auto VI places its back buffers in a
+/// memory themselves (the title places its back buffers in a
 /// block of its own and checks they fill it). The runtime names it before
 /// the device exists.
 pub fn use_allocator(alloc: AllocRoutine, free: FreeRoutine) {
@@ -1207,7 +1262,7 @@ pub(crate) mod life {
                         text.push(format!("(submission {n} {what} {a:.1} ms ago)"));
                     }
                     let what = match kind {
-                        RELEASED => "the title released its resource".to_owned(),
+                        RELEASED => "The title released its resource".to_owned(),
                         SLOT => format!("view heap slot {value} stopped viewing it"),
                         _ => "the shared host copy let go".to_owned(),
                     };
@@ -1283,7 +1338,7 @@ fn host_desc(desc: &ResourceDesc) -> Option<ResourceDesc> {
     d.alignment = 0;
     d.flags &= PC_FLAGS;
     // PC refuses depth targets that are also unordered-access (the console
-    // allows both; Grand Theft Auto VI's shadow maps and material depth ask
+    // allows both; the title's shadow maps and material depth ask
     // for it): unordered views of such a texture write its twin
     // (`crate::twin`).
     if d.flags & DEPTH != 0 {
@@ -1369,7 +1424,7 @@ pub(crate) fn castable(format: u32) -> Vec<u32> {
     const XR_BIAS: u32 = 89;
     // R8G8_B8G8_UNORM and G8R8_G8B8_UNORM: D3DMetal refuses any list that
     // names them, as it does XR_BIAS, so no 2-byte texture took castable
-    // formats on a Mac (VIctory-macOS issue #15).
+    // formats on a Mac.
     const PACKED_PAIRS: [u32; 2] = [68, 69];
     let Some(e) = element(format) else {
         return Vec::new();
@@ -1384,10 +1439,10 @@ pub(crate) fn castable(format: u32) -> Vec<u32> {
 /// [`castable`] under D3DMetal with `VICTORY_METAL_BC_CASTS=1`
 /// (`crate::mac_switches::metal_bc_casts`): Metal views a block-compressed
 /// texture only in its own compression, sRGB on or off, and aborts the
-/// process on any other view (a BC7 view of BC5 memory in Series 1.0.2.1's
+/// process on any other view (a BC7 view of BC5 memory in the measured title's
 /// world, M1 Max), so a block format keeps only its sRGB partner. Memory the
 /// title reuses in another block format gets its own host texture instead
-/// (`takes`). From VIctory-macOS #499.
+/// (`takes`).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn castable_metal(format: u32) -> Vec<u32> {
     const SRGB_PAIRS: [u32; 8] = [71, 72, 74, 75, 77, 78, 98, 99];
@@ -1894,7 +1949,7 @@ fn remade(k: &MemoryKey) {
 /// (no list moved it to a write state, no heap slot views it for unordered
 /// access, no host copy or resolve), so a texture made again has its
 /// contents back: title memory's, or none for one with GPU uses that
-/// nothing wrote yet (#135: 2 GB of those, viewed by heap slots alone,
+/// nothing wrote yet (2 GB of those, viewed by heap slots alone,
 /// filled an 8 GB Mac).
 #[cfg(windows)]
 fn evictable(t: &HostTexture) -> bool {
@@ -1907,7 +1962,7 @@ fn evictable(t: &HostTexture) -> bool {
 
 /// `VICTORY_EVICT_HEAP_UAV=1`: textures viewed for unordered access in
 /// shader-visible heaps may be given up until a shader writes through a
-/// heap (#135: ~1.5 GB on an 8 GB Mac, where none did); their null slots
+/// heap (~1.5 GB on an 8 GB Mac, where none did); their null slots
 /// are made again before that write reaches the GPU.
 pub(crate) fn evict_heap_uav() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1939,8 +1994,7 @@ pub(crate) fn evict_unused() {
     }
     // mac (`VICTORY_NMT_TEX`'s line): the pass's parts, by the clock.
     use crate::nmt_tex::{C, clock, since};
-    // mac (`VICTORY_NMT_TEX=evict`, from notmytempo's base VItoriaBr, whose
-    // sweep runs once a second): between full passes only the use stamps.
+    // mac (`VICTORY_NMT_TEX=evict`, a sweep once a second): between full passes only the use stamps.
     let paced = crate::nmt_tex::evict();
     if paced {
         let now = now_ms();
@@ -2103,13 +2157,13 @@ fn ram_excess(available: u64, total: u64, marks: RamMarks) -> u64 {
     }
 }
 
-/// From ScarlettMac 4921b7e6, `VICTORY_TEXTURE_TRIM=1`: a card budget larger
+/// `VICTORY_TEXTURE_TRIM=1`: a card budget larger
 /// than the computer's whole memory is read as the computer's memory
 /// ([`one_memory`]), so host textures fed from title memory are given up
 /// under RAM pressure ([`RAM_LOW`]) instead of never. Under D3DMetal on a 24
 /// GB M5 Pro the card offered 38139 MB against 19070 MB non-local, which read
 /// as a card of its own: nothing was given up while host textures grew to
-/// 7.2 GB and the system swapped (ScarlettMac). Where both segments offer
+/// 7.2 GB and the system swapped. Where both segments offer
 /// one budget (this 48 GB M4 Pro: 40201 MB each) the memory is unified
 /// already and the switch changes nothing. Off by default.
 #[cfg(windows)]
@@ -2159,8 +2213,7 @@ const RAM_MARK_MOST: f64 = 0.5;
 /// `VICTORY_RAM_FREE` put in their place, read once and logged when they
 /// differ. A tenth is late on a Mac whose memory the title fills: with
 /// 24 GB, macOS was compressing and decompressing about 800 MB a second
-/// in the world while 14 % still counted as free, so nothing was given up
-/// (#454).
+/// in the world while 14 % still counted as free, so nothing was given up.
 #[cfg(windows)]
 fn ram_marks() -> RamMarks {
     static MARKS: std::sync::OnceLock<RamMarks> = std::sync::OnceLock::new();
@@ -2259,7 +2312,7 @@ fn one_memory(uma: bool, local: f64, non_local: f64, physical: f64) -> bool {
 /// D3DMetal the device's is about four fifths of the Mac's memory, which the
 /// title's own memory shares, and memory freed through D3DMetal stays with
 /// the process for its next resources: on a Mac with 8 GB, unused textures
-/// filled memory into swap long before the pass would start (#135).
+/// filled memory into swap long before the pass would start.
 #[cfg(windows)]
 fn budget_mb(device: f64) -> f64 {
     static SET: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
@@ -2379,7 +2432,7 @@ fn choose(uses: &[(u64, u64, u64)], frame: u64, now: u64, over: u64) -> Vec<usiz
 
 /// Gives up host textures `gone` at `frame`: first every heap slot viewing
 /// one gets a null view (made again when a draw or a shader reads it), then
-/// the title textures let go of it. Lists recorded before hold it until
+/// The title textures let go of it. Lists recorded before hold it until
 /// they are reset, so no GPU work reads it freed; the next use makes it
 /// again from title memory.
 /// shortcut: a use racing this (a title thread recording) may view the
@@ -2477,6 +2530,13 @@ fn hand_out_resource(
             .insert(at);
         let mut map = TEXTURES_AT.write().unwrap_or_else(|e| e.into_inner());
         map.entry(resource.data() as u64).or_default().push(at);
+        drop(map);
+        // mac: a texture at an address of the alias pool is a member of it (`metal::poolheap`).
+        if crate::metal::on() {
+            let start = resource.data() as usize;
+            let size = footprint(&desc).map_or(0, |f| f.size as usize);
+            crate::metal::poolheap::member(at, start, start.saturating_add(size), desc);
+        }
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
@@ -2520,7 +2580,7 @@ unsafe impl Send for Held {}
 
 #[cfg(windows)]
 impl Held {
-    // mac: upstream's accessor; nothing here reads it.
+    // mac: an accessor; nothing here reads it.
     #[allow(dead_code)]
     pub(crate) fn get(&self) -> This {
         self.0
@@ -2542,6 +2602,31 @@ impl Drop for Held {
 /// one, to be copied over (`texture::alias_copy`).
 /// shortcut: same start only; overlapping ranges, other mips or slices of
 /// one memory, and views of buffers are not matched.
+/// mac (`VICTORY_METAL_TARGET_EVICT`, `metal::texture::evict_dead_targets`):
+/// whether a texture of the title's of `width` x `height` stands at
+/// `address` now: a live resource of that size there, or any texture the
+/// title placed there and views without a resource (those are never
+/// released, so their address counts as taken for good).
+#[cfg(windows)]
+pub(crate) fn texture_stands_at(address: u64, width: u32, height: u32) -> bool {
+    let live = {
+        let map = TEXTURES_AT.read().unwrap_or_else(|e| e.into_inner());
+        map.get(&address).is_some_and(|list| {
+            list.iter().map(|&r| r as This).any(|r| {
+                // A resource is in the list from its making to its drop, which takes it out under this lock.
+                let d = &resource(r).desc;
+                d.width == u64::from(width) && d.height == height
+            })
+        })
+    };
+    live || PLACED_TEXTURES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
+        .next()
+        .is_some()
+}
+
 #[cfg(windows)]
 pub(crate) fn alias_source(placed: This) -> Option<This> {
     const WRITTEN: u32 = 0x7; // render target, depth, unordered access
@@ -2620,6 +2705,12 @@ impl Drop for Resource {
                     }
                 }
             }
+            // mac (`VICTORY_METAL_TARGET_EVICT`): a resource of this size has left this memory, whether or not
+            // another stands there (after its frame reset the title makes its new targets over the old memory).
+            if crate::metal::on() {
+                crate::metal::texture::resource_released(at, self.desc.width, self.desc.height);
+                crate::metal::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
+            }
             if emptied && crate::metal::on() {
                 let has_placed = PLACED_TEXTURES
                     .read()
@@ -2682,8 +2773,8 @@ pub(crate) extern "system" fn create_committed(
     )
 }
 
-/// Device method 0x3f8, inferred from Grand Theft Auto VI's calls
-/// (title+0x193e1b4: its back buffers, heap flag "allow display"): the
+/// Device method 0x3f8, inferred from the title's calls
+/// (its back buffers, heap flag "allow display"): the
 /// committed resource creation of the enhanced-barrier interfaces,
 /// `(heap, heap flags, desc1, initial layout, clear value, protected
 /// session, castable format count, castable formats, iid, out)`. The host
@@ -2745,7 +2836,7 @@ pub(crate) extern "system" fn unregister_page_pool(_: This, handle: usize) -> HR
 }
 
 /// Device method 0x428, one of the `ID3D12Device9` to `ID3D12Device11`
-/// additions. From Grand Theft Auto VI's call: a resource at a virtual
+/// additions. From the title's call: a resource at a virtual
 /// address the title mapped itself, `(address, desc1, initial barrier
 /// layout, clear value, iid, out)`, as `CreatePlacedResourceX` with
 /// enhanced barriers. GPU addresses are CPU addresses, so the resource is
@@ -2766,6 +2857,21 @@ pub(crate) extern "system" fn create_at_address(
     };
     if address == 0 {
         return E_INVALIDARG;
+    }
+    // `VICTORY_MIPS_ON_CARD`: at a mip handle there is no
+    // memory to make an object over; the title gets none, counted.
+    if crate::mips::is_handle(address) {
+        // SAFETY: 56 bytes in the description's layout.
+        let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
+        match crate::mips::object_asked(address, &words) {
+            crate::mips::AtHandle::Mip => {
+                if !out.is_null() {
+                    // SAFETY: the title's out pointer.
+                    unsafe { out.write(std::ptr::null()) };
+                }
+                return S_OK;
+            }
+        }
     }
     tracing::debug!(
         address = format_args!("{address:#x}"),
@@ -2795,7 +2901,7 @@ pub(crate) extern "system" fn create_at_address(
 }
 
 /// Textures the title placed in its own memory and views without a
-/// resource object (device 0x230, Grand Theft Auto VI's streamed and
+/// resource object (device 0x230, the title's streamed and
 /// interface textures), by address and description: a resource at that
 /// address, made the first time a draw reads one.
 /// shortcut: never released (one host texture per distinct address and
@@ -2825,7 +2931,7 @@ pub(crate) fn placed_size(desc: &[u32; 14]) -> Option<u64> {
 /// count differs), views that title texture itself: the GPU's writes reach
 /// it. Unset: a texture of its own is made for the view, as before.
 ///
-/// Why (`notes/black-objects.md`, "the read trace"): the screen reflections'
+/// Why: the screen reflections'
 /// history is written through a title texture (R32_UINT, render target and
 /// unordered access, layout 0, so `SW_64KB_R_X`) and read by the denoiser
 /// and the tiled lighting through placed views of the same memory
@@ -2895,6 +3001,11 @@ pub(crate) fn desc_size(desc: &[u32; 14]) -> (u64, u32, u16, u32) {
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+    // A mip handle (`VICTORY_MIPS_ON_CARD`) is no memory: its views are the
+    // handles' own (`crate::metal::mipcard`).
+    if crate::mips::is_handle(address) {
+        return None;
+    }
     // Words 1 and 13 are padding (stack bytes in the title's records).
     let mut desc = *desc;
     (desc[1], desc[13]) = (0, 0);
@@ -3266,6 +3377,54 @@ mod tests {
         }
     }
 
+    /// The second and later of [`allocation_info2`]'s
+    /// descriptions are read 64 bytes apart, the console's stride, and
+    /// placed after the first as [`allocation_info`] places plain ones.
+    #[test]
+    fn allocation_info2_reads_its_descriptions_64_bytes_apart() {
+        let one = |d: ResourceDesc| ResourceDesc1 {
+            dimension: d.dimension,
+            alignment: d.alignment,
+            width: d.width,
+            height: d.height,
+            depth_or_array_size: d.depth_or_array_size,
+            mip_levels: d.mip_levels,
+            format: d.format,
+            sample_count: d.sample_count,
+            sample_quality: d.sample_quality,
+            layout: d.layout,
+            flags: d.flags,
+            mip_region: [7, 7, 7],
+        };
+        // R8G8B8A8_UNORM (28) textures and a buffer, as the title would lay them out.
+        let plain = [texture(256, 256, 28, 1), buffer(100_000), texture(64, 64, 28, 7)];
+        let newer: Vec<ResourceDesc1> = plain.iter().copied().map(one).collect();
+        // The title's bytes: 64 a description.
+        let bytes: Vec<u8> = newer
+            .iter()
+            .flat_map(|d| {
+                // SAFETY: a plain struct of 64 bytes whose padding is none.
+                unsafe { std::slice::from_raw_parts((d as *const ResourceDesc1).cast::<u8>(), 64) }.to_vec()
+            })
+            .collect();
+        assert_eq!(bytes.len(), 3 * 64);
+        let mut want = AllocationInfo { size: 0, alignment: 0 };
+        allocation_info(&mut want, std::ptr::null(), 0, 3, plain.as_ptr());
+        assert_ne!(want.size, u64::MAX);
+        let mut got = AllocationInfo { size: 0, alignment: 0 };
+        let mut each = [AllocationInfo1 { offset: 0, alignment: 0, size: 0 }; 3];
+        allocation_info2(&mut got, std::ptr::null(), 0, 3, bytes.as_ptr().cast(), each.as_mut_ptr());
+        assert_eq!(got, want);
+        let mut at = 0;
+        for (i, d) in plain.iter().enumerate() {
+            let f = footprint(d).expect("a footprint");
+            at = u64::next_multiple_of(at, f.alignment);
+            assert_eq!(each[i], AllocationInfo1 { offset: at, alignment: f.alignment, size: f.size }, "description {i}");
+            at += f.size;
+        }
+        assert_eq!(got.size, at);
+    }
+
     fn texture(width: u64, height: u32, format: u32, mips: u16) -> ResourceDesc {
         ResourceDesc {
             dimension: 3,
@@ -3603,7 +3762,7 @@ mod tests {
     }
 
     /// Under D3DMetal a block format casts only to its sRGB partner; other
-    /// formats keep the whole list (VIctory-macOS #499).
+    /// formats keep the whole list.
     #[test]
     fn metal_casts_block_formats_only_to_their_srgb_partner() {
         assert_eq!(castable_metal(98), vec![99]);
@@ -3665,7 +3824,7 @@ mod tests {
         slot::<Custom>(device, 0xd0)(&mut p, device, 1, 1);
         assert_eq!(p.cpu_pages, 1, "default: not CPU-visible");
 
-        // 0x428: a buffer over memory the title owns, as GTA VI asks.
+        // 0x428: a buffer over memory the title owns, as the title asks.
         type At = extern "system" fn(
             This,
             u64,
@@ -4470,7 +4629,7 @@ mod tests {
         }
     }
 
-    /// Two queues, as Grand Theft Auto VI's: a compute list copies a buffer,
+    /// Two queues, as the title's: a compute list copies a buffer,
     /// then waits for a value a graphics list writes at its end, then reads
     /// back the texture that graphics list fills. Submitted first, its first
     /// part runs at once and the rest waits for the graphics list, then

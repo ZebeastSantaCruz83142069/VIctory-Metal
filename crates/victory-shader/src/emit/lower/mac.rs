@@ -14,7 +14,7 @@
 //! `early_fragment_tests`), together with `EXEC_ON_NOOP` (bit 10) when the
 //! program writes memory and `KILL_ENABLE` (bit 6) when it discards. Grand
 //! Theft Auto VI's see-through passes carry it (0x1450 = bits 4, 6, 10, 12
-//! in the alpha pre-pass; `notes/hair.md`). Without the flag D3D12 runs a
+//! in the alpha pre-pass). Without the flag D3D12 runs a
 //! program that writes images or discards before the depth test, so
 //! fragments hidden behind opaque geometry record into the pre-pass images.
 //!
@@ -91,7 +91,7 @@
 //!   image.
 //!
 //! Descriptor dwords read as data ([`Mac::descriptor_as_data`],
-//! `emit::Options::descriptor_as_data`; from ScarlettMac 4921b7e6): a
+//! `emit::Options::descriptor_as_data`): a
 //! program that reads a descriptor's dwords as numbers, never as a resource,
 //! had its translation stopped where the descriptor's source could not
 //! answer a dword ([`Lower::view_addresses`]' dwords of a slot,
@@ -166,9 +166,10 @@ pub(crate) struct Mac {
     /// compiler's code adds 1 to the descriptor's "size - 1" fields, so a
     /// size of 0 reads as 65,536 x 65,536: the title's 35 programs that
     /// compute with such a size divide by it or test coordinates against
-    /// it (`notes/uav-size.md`; first seen in its shadow min/max program,
-    /// `07f451a14b13fecb`).
+    /// it (first seen in a shadow min/max program).
     pub uav_level0: bool,
+    /// `emit::Options::min_gather_samples`.
+    pub min_gather: bool,
     /// Typed accesses add the view's gap to their element index
     /// (`emit::Options::typed_gap`).
     pub typed_gap: bool,
@@ -190,18 +191,17 @@ pub(crate) struct Mac {
     /// `emit::Options::wide_loads`). The console reads each dword past a
     /// view's end as zero and keeps those before; D3DMetal answers a
     /// four-dword call reaching past the end the same way, dword by dword
-    /// (64bitMango 759c4d6b measured it, and Metal's bounds-checked pool
-    /// views). Table and heap views on Metal are not measured.
+    /// (measured, and Metal's bounds-checked pool views). Table and heap views on Metal are not measured.
     pub wide_loads: bool,
     /// 16-bit float results through the host's conversion, and the fused
     /// `v_fma_f16` as an f32 multiply-add ([`super::host16`],
-    /// `emit::Options::f16_host`; from notmytempo): the exact forms' results
+    /// `emit::Options::f16_host`): the exact forms' results
     /// where the host rounds to nearest even and keeps f16 denormals, but
     /// for a fused multiply-add whose f32 sum lands on an f16 midpoint.
     pub f16_host: bool,
     /// Quad permutations that are a swap, a broadcast or the identity as
     /// one quad operation or none ([`super::quad_swap`],
-    /// `emit::Options::quad_swap`; from notmytempo). Exact.
+    /// `emit::Options::quad_swap`). Exact.
     pub quad_swap: bool,
     /// Every BVH node test misses without reading the node
     /// (`lower::bvh`, `emit::Options::bvh_miss`): a box node gives no
@@ -209,6 +209,12 @@ pub(crate) struct Mac {
     /// structures are never built here (the builder held back): its walks
     /// then end at the root instead of in whatever lies in that memory.
     pub bvh_miss: bool,
+    /// The BVH node test by node kind (`lower::bvh`,
+    /// `emit::Options::bvh_branch`): 0 both tests on every lane, as before;
+    /// 1 each test in a branch on the node's kind;
+    /// 2 that, with a box node's bounds decoded on a branch per layout and
+    /// instance and procedural nodes tested by neither. Same results.
+    pub bvh_branch: u8,
     /// A descriptor's dwords that the program only reads as numbers come
     /// from the descriptor's own source rather than stopping the program
     /// (`emit::Options::descriptor_as_data`, [`Lower::view_addresses`],
@@ -222,7 +228,7 @@ pub(crate) struct Mac {
     /// A read of title memory of more than a dword whose bytes reach the
     /// next 64 KiB page looks that page up too and reads its dwords there
     /// through that page's copy (`lower::pages`,
-    /// `emit::Options::cross_page_reads`; VIctory-macOS #595).
+    /// `emit::Options::cross_page_reads`).
     pub cross_page_reads: bool,
     /// The dword at this byte of a table's constant buffer, loaded at a
     /// constant offset, is the host's frame time ([`Lower::frame_seconds`],
@@ -230,25 +236,30 @@ pub(crate) struct Mac {
     pub frame_seconds_at: Option<u32>,
     /// In halves, three inputs that differ between lanes are not taken as
     /// one value per console wave ([`super::halves::lane_uniform`],
-    /// `emit::Options::halves_uniform_strict`; from trustno1 #2389).
+    /// `emit::Options::halves_uniform_strict`).
     pub uniform_strict: bool,
     /// A wave64 compute program of more than 32 threads that loads a UAV
     /// after a UAV store with no barrier between gets group barriers where
     /// every lane of the group runs together ([`super::uav_order`],
-    /// `emit::Options::halves_order`; from trustno1 #2421).
+    /// `emit::Options::halves_order`).
     pub halves_order: bool,
     /// Exact shortcuts in the float lowering where an operand is known: a
     /// minimum or maximum without the signed-zero fix-up (and the flush)
     /// that cannot change it, a legacy multiply without the zero tests
-    /// ([`super::fast_math`], `emit::Options::fast_math`; after
-    /// notmytempo's `FAST_MATH`).
+    /// ([`super::fast_math`], `emit::Options::fast_math`).
     pub fast_math: bool,
     /// With [`Mac::whole_wave`]: a first-lane read under a narrowed EXEC
     /// is handed over at one barrier, each half's ballot and its own first
     /// lane's value together, instead of the ballot and then the lane
-    /// ([`Lower::exchanged_first`], `emit::Options::halves_fast_first`;
-    /// after notmytempo's `FAST_EXCHANGE`).
+    /// ([`Lower::exchanged_first`], `emit::Options::halves_fast_first`).
     pub fast_first: bool,
+    /// In a wave64 program run as two 32-lane halves, the ops that index
+    /// lanes of their own half (`dpp`, `ds_swizzle_b32`, `ds_bpermute_b32`,
+    /// `v_permlanex16_b32`) read EXEC from a ballot of the host wave taken in
+    /// the block that writes EXEC, never inside a structurised branch, where
+    /// Apple's converter folds `waveActiveBallot` to all lanes
+    /// ([`Lower::exec_half_ballot`], `emit::Options::halves_exec_ballot`).
+    pub exec_half_ballot: bool,
     /// The flush of a value that is no denormal is left out: a minimum,
     /// maximum or median, a value after the output modifier, a flushed
     /// value clamped, a converted integer, a constant ([`super::fast_math`],
@@ -280,7 +291,7 @@ thread_local! {
 
 /// Counts a size query on a writable image whose answer the program
 /// uses, whatever [`Mac::uav_level0`] says (for `translate --list`, which
-/// names the title's programs that have one; `notes/uav-size.md`).
+/// names the title's programs that have one).
 impl Mac {
     /// With [`Mac::descriptor_as_data`]: whether root parameter `param` is a
     /// root descriptor, whose address a scalar load reads as the resource's
@@ -542,5 +553,22 @@ impl Lower<'_> {
         });
         self.write(inst, Reg::S(code + k as u8), seconds, None);
         Ok(())
+    }
+}
+
+impl Lower<'_> {
+    /// The minimum of the 2x2 texels a bilinear sample at `point` weighs, in
+    /// channel `channel` (`Mac::min_gather`): one
+    /// gather and three minimums. `args` holds the gather's view and sampler.
+    pub(super) fn min_gather(&mut self, c: usize, mut args: Vec<V>, point: &[V], channel: u32) -> V {
+        args.extend(point);
+        args.push(self.s.m.i32(channel));
+        let g = self.s.op(c, "textureGather.f32", Attr::ReadOnly, self.s.t.res_ret, 73, &args);
+        let mut m = self.s.m.extract(c, g, 0);
+        for k in 1..4 {
+            let x = self.s.m.extract(c, g, k);
+            m = self.binary(36, m, x);
+        }
+        m
     }
 }

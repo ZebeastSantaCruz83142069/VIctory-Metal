@@ -41,9 +41,27 @@ fn main() {
         ("src/metal/bounds-test.hlsl", "metal-bounds.dxil"),
         ("src/metal/root-view-test.hlsl", "metal-root-view.dxil"),
         ("src/metal/count-test.hlsl", "metal-count.dxil"),
+        ("src/metal/indirect-producer-test.hlsl", "metal-indirect-producer.dxil"),
     ] {
         println!("cargo:rerun-if-changed={src}");
         compile("cs_6_6", "main", std::path::Path::new(src), dst);
+    }
+    // A program bound as a replacement shader is (`src/shader_replace.rs`), with the flags the
+    // replacements' build gives (`apps/victory/build.rs`) and their heap layout's include.
+    println!("cargo:rerun-if-changed=../../shaders/replace/view_heap_layout.hlsli");
+    for (src, dst) in [
+        ("src/metal/replace-test.hlsl", "metal-replace.dxil"),
+        ("src/metal/replace-typed-test.hlsl", "metal-replace-typed.dxil"),
+        ("src/metal/replace-rt-test.hlsl", "metal-replace-rt.dxil"),
+    ] {
+        println!("cargo:rerun-if-changed={src}");
+        let status = Command::new(&compiler)
+            .args(["-T", "cs_6_6", "-E", "main", "-Fo"])
+            .arg(out_dir.join(dst))
+            .args([src, "-HV", "2021", "-O3", "-DVICTORY_VIEW_HEAP_SIZE=2097152u"])
+            .status()
+            .expect("start the configured DXC compiler");
+        assert!(status.success(), "DXC failed for {src}");
     }
     let bare_source = out_dir.join("binding-test-bare.hlsl");
     let source = std::fs::read_to_string("src/metal/binding-test.hlsl").expect("read binding-test.hlsl");

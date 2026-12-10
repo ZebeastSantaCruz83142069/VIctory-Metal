@@ -73,11 +73,11 @@ pub(crate) mod lander;
 pub(crate) mod relay;
 // mac (`VICTORY_LANDER=2`): the present's copy sent behind the flights.
 pub(crate) mod present_ahead;
-// mac: `VICTORY_COALESCE_PIECES` (VIctory-macOS #419).
+// mac: `VICTORY_COALESCE_PIECES`.
 pub(crate) mod joined;
-// mac: `VICTORY_WIDENED_IN_PLACE` (VIctory-macOS #520).
+// mac: `VICTORY_WIDENED_IN_PLACE`.
 mod widened_in_place;
-// mac: `VICTORY_FREE_LOCKS=1` (halfwave50 issue #7).
+// mac: `VICTORY_FREE_LOCKS=1`.
 mod free_locks;
 
 /// What the end of a submission ([`Host::finish`]) needs from its start:
@@ -148,10 +148,10 @@ unsafe impl Sync for Host {}
 /// memory. Under D3DMetal, macOS ends a command buffer when the GPU locks up
 /// on it (`kIOGPUCommandBufferCallbackErrorHang`: about 50 ms into a draw
 /// whose every pixel runs long) or takes a page fault in it ("MMU
-/// interrupt" in the gpuEvent report, VIctory-macOS #178), and after some
+/// interrupt" in the gpuEvent report), and after some
 /// of those the queue ignores everything submitted to it, presents included
 /// (`kIOGPUCommandBufferCallbackErrorSubmissionsIgnored`), while its fence
-/// still completes and the device is not removed (VIctory-macOS #50). A
+/// still completes and the device is not removed. A
 /// list after the ended one in the same submission does not run either.
 /// `WriteBufferImmediate` writes nothing under D3DMetal 4.0 beta 3, so this
 /// is a copy.
@@ -352,7 +352,7 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!("host device on the software adapter (WARP)");
         } else {
             D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
-            // Whether a GPU hang ends the run or freezes the PC (#1054).
+            // Whether a GPU hang ends the run or freezes the PC.
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
@@ -1236,7 +1236,7 @@ pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
     pub(crate) list: ID3D12GraphicsCommandList,
     pub(crate) depth_bounds: Option<ID3D12GraphicsCommandList1>,
-    /// mac (`VICTORY_TABLE_MEMO`, from VIctory-macOS #462): changed, to a
+    /// mac (`VICTORY_TABLE_MEMO`): changed, to a
     /// value no list had, whenever a texture's state in the list or a depth
     /// twin's changes, and with `deferred_epoch`; that one whenever the
     /// list's sets of refreshes and slots asked are cleared (a title copy,
@@ -1328,7 +1328,7 @@ pub(crate) struct HostList {
     /// shadow compare.
     native_kinds: std::sync::atomic::AtomicU32,
     /// The list's native copy since the last reset, while the recorder
-    /// runs (#35 step 1).
+    /// runs (native copy, step 1).
     native_ops: Mutex<Vec<crate::native_metal::recorder::NativeOp>>,
     /// Clamped arguments of the list's indirect draws that the list before
     /// it writes ([`HostList::clamp_room`]).
@@ -1810,7 +1810,7 @@ impl Host {
     /// Waits until the host fence reaches `value`. The event is only a
     /// wake-up: the fence's completed value decides. Under D3DMetal a
     /// submission's work can finish without its event ever being set
-    /// (#50: the title's main thread slept for good in this wait while the
+    /// (the title's main thread slept for good in this wait while the
     /// queue was idle), so the wait wakes every second to check the fence
     /// itself. A late event left set by an earlier wait cannot end a later
     /// wait early, as the fence is checked after every wake-up too.
@@ -1952,7 +1952,7 @@ impl Host {
     /// (millions of descriptor copies). Under Wine on D3DMetal, lists other
     /// threads submitted during such a fill lost their views: their
     /// shaders' writes were dropped and their reads gave zeros, whatever
-    /// heap the lists bound (VIctory-macOS issue #31). Nothing on a thread
+    /// heap the lists bound. Nothing on a thread
     /// that holds the submission lock already, nor off Wine.
     pub(crate) fn quiet(&self) -> Option<Quiet<'_>> {
         if !crate::under_wine() {
@@ -2016,7 +2016,7 @@ impl Host {
         } else {
             (self.submissions(by, if title.is_some() { runs } else { &[] }), None)
         };
-        // #35 step 2 (`VICTORY_METAL_SHADOW=1`): a sampled whole submission
+        // Native copy, step 2 (`VICTORY_METAL_SHADOW=1`): a sampled whole submission
         // saves what it may write, for the native copy to run from after it
         // (`native_metal::compare`). The one before still to finish is
         // finished first, and the sampled one takes the waited path
@@ -2382,7 +2382,7 @@ impl Host {
         // `VICTORY_GPU_SPLIT_UAV_SRV_PRELUDE`: its native calls and their
         // marks are the waited path's below.)
         // mac: not with uploads the background heap worker staged
-        // (VIctory-macOS #417, `VICTORY_HEAP_WORKER=1`): their staging space
+        // (`VICTORY_HEAP_WORKER=1`): their staging space
         // goes back to the worker when the submission has run.
         if let Some(title) = title
             && sample.is_none()
@@ -2815,7 +2815,7 @@ impl Host {
                 tracing::warn!(
                     gave_up,
                     total,
-                    "lanes gave up waiting for a 64-bit atomic's lock and went on without it, so their updates may be lost (#240)"
+                    "lanes gave up waiting for a 64-bit atomic's lock and went on without it, so their updates may be lost"
                 );
             }
         }
@@ -4232,7 +4232,7 @@ impl HostList {
     /// submission writes the page tables again. For comparing a native run
     /// against D3D12: shaders that use title memory write where their
     /// pointers land, which no declared range holds.
-    #[allow(dead_code)] // for the native compare (ottco-dev#35, step 2)
+    #[allow(dead_code)] // for the native compare (native copy, step 2)
     pub(crate) fn native_written(&self) -> Vec<(u64, u64)> {
         let marks = self.deferred().native_marks.clone();
         let mut out: Vec<(u64, u64)> = marks
@@ -4600,7 +4600,7 @@ impl HostList {
         let records = crate::native_metal::recorder::encode(&ops, &self.native_writes().0, false)?;
         let deferred = self.deferred();
         // Programs using title memory write wherever their pointers land, out
-        // of the declared ranges (#35).
+        // of the declared ranges.
         let mut memory = !deferred.missed.is_empty() || self.memory_writer.load(Ordering::Relaxed);
         let mut ranges = Vec::new();
         for step in &deferred.copies {
@@ -5160,7 +5160,7 @@ struct Batch {
     /// mac (`VICTORY_RELAY_GPU_COPIES`): title copies made on the GPU at the
     /// front of the submission, kept until its landing.
     gpu_copies: relay::gpu_copies::Copies,
-    /// mac: from VIctory-macOS #452 (`VICTORY_FLUSH_OVERLAPPING=1`): a title
+    /// mac (`VICTORY_FLUSH_OVERLAPPING=1`): a title
     /// copy not into memory shown twice flushes only the pending refreshes
     /// its window can change ([`Batch::title_copied`]).
     overlap_only: bool,
@@ -5459,7 +5459,7 @@ impl Batch {
         let mut todo = have.missing(address, end).peekable();
         if todo.peek().is_none() {
             // Already current: what a later list asked again, and what
-            // #259 keeps current across its moves.
+            // is kept current across its moves.
             #[cfg(feature = "diagnostics")]
             {
                 crate::copystat::add(crate::copystat::C::Skipped, 1);
@@ -5467,7 +5467,7 @@ impl Batch {
             }
             return;
         }
-        // From ScarlettMac 4921b7e6 (`VICTORY_SYNC_EPOCH=1`): a range no
+        // `VICTORY_SYNC_EPOCH=1`: a range no
         // page of which the title wrote since the copy took it is left out,
         // decided here, where `clean` above decides for the whole copy.
         // The refresh it would get at the next flush copies the same
@@ -5539,7 +5539,7 @@ impl Batch {
         }
     }
 
-    /// From VIctory-macOS #452 (18f33b86, `VICTORY_FLUSH_OVERLAPPING`): before
+    /// `VICTORY_FLUSH_OVERLAPPING`: before
     /// a title copy whose window (`touched`) is `[from, to)`, only the
     /// pending refreshes of copies whose queued ranges reach into it are
     /// made. The others read bytes the title copy does not change (memory
@@ -5619,7 +5619,7 @@ impl Batch {
         #[cfg(feature = "diagnostics")]
         let mut counted = crate::copystat::hold();
         // mac (`VICTORY_PREP_FLUSH`): in two phases (`crate::prep_cut`).
-        let two_phase = crate::prep_cut::flush() && !self.early && crate::watch::take_many_allowed();
+        let two_phase = crate::prep_cut::flush() && !self.early;
         if two_phase
             || crate::shadow::parallel_copies_enabled()
                 && work.len() >= 2
@@ -5888,7 +5888,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     if len == 0 {
         return;
     }
-    // From notmytempo victory-wide-copy.patch (`VICTORY_NMT_COPIES=wide`):
+    // `VICTORY_NMT_COPIES=wide`:
     // a big copy into a host copy in pieces, on several threads; each piece
     // is copied (and its unmapped pages found) as the whole would be. Big
     // copies counted either way.
@@ -6362,7 +6362,7 @@ struct Presenter {
     copy: HostList,
     hwnd: HWND,
     meter: Meter,
-    /// The overlay blend pass, once tried (#15).
+    /// The overlay blend pass, once tried.
     compositor: Option<std::result::Result<crate::composite::Compositor, ()>>,
     /// The texture the blend pass writes.
     blended: Option<ID3D12Resource>,
@@ -6467,20 +6467,20 @@ impl Meter {
             let zero_copy = crate::alias::frame_line(report_frames);
             // mac: the guard lock's waits and the protection calls, always.
             let guards = crate::watch::frame_line(report_frames);
-            // From ScarlettMac 4921b7e6: with `VICTORY_SYNC_EPOCH=1` only.
+            // With `VICTORY_SYNC_EPOCH=1` only.
             let epoch = epoch_line(report_frames);
             // mac: write snapshots and their copy-back compares, always
-            // (`VICTORY_SNAPSHOT_SPANS`, from VIctory-macOS #436).
+            // (`VICTORY_SNAPSHOT_SPANS`).
             let snapshots = crate::shadow::snapshot_line(report_frames);
-            // mac: where the refreshes were made (`VICTORY_FLUSH_OVERLAPPING`,
-            // from VIctory-macOS #452), always.
+            // mac: where the refreshes were made (`VICTORY_FLUSH_OVERLAPPING`),
+            // always.
             let flushes = flush_line(report_frames);
             // mac: the copies' wall time against their thread time, always.
             let refresh_clock = refresh_clock_line(report_frames, copy_ms);
             // mac: what the marked pages' copy-back compared and wrote, always.
             let marked = crate::shadow::marked_back_line(report_frames);
-            // mac: the queues' pieces, joined or not (`VICTORY_COALESCE_PIECES`,
-            // from VIctory-macOS #419), always.
+            // mac: the queues' pieces, joined or not (`VICTORY_COALESCE_PIECES`),
+            // always.
             let pieces = joined::frame_line(report_frames);
             let dropped = crate::draw::take_dropped() as f64 / report_frames;
             // mac: the dropped ones by why, always.
@@ -6547,7 +6547,7 @@ impl Meter {
             crate::placed_read::log(report_frames);
             // mac: the view table and its lock (`VICTORY_VIEW_INLINE`), always.
             crate::descriptor::log_views(report_frames);
-            // mac: `VICTORY_TABLE_MEMO` (VIctory-macOS #462), with it only.
+            // mac: `VICTORY_TABLE_MEMO`, with it only.
             crate::draw::table_memo::log(report_frames);
             crate::bindless::log_held(report_frames);
             crate::descriptor::pool::log(report_frames);
@@ -6823,8 +6823,7 @@ impl Host {
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
             };
-            // mac (`VICTORY_LANDER=2`, 30 November; from notmytempo
-            // `late_free_present`): the copy (and the blend pass, its views
+            // mac (`VICTORY_LANDER=2`): the copy (and the blend pass, its views
             // in the list's own heap) goes behind the flights on the GPU, not
             // waited for, unless something at this present reads what they
             // write (`present_ahead::wait_reason`; then the present settled).
@@ -7590,7 +7589,7 @@ mod batch {
         done(pb, Some(b));
     }
 
-    /// From VIctory-macOS #452 (`VICTORY_FLUSH_OVERLAPPING`): the same, with
+    /// `VICTORY_FLUSH_OVERLAPPING`: the same, with
     /// only overlapping refreshes made before a title copy: the disjoint
     /// copy's refresh waits for the submission's flush, once.
     #[test]
@@ -7625,7 +7624,7 @@ mod batch {
         done(pb, Some(b));
     }
 
-    /// From VIctory-macOS #452: a title copy flushes only the pending
+    /// `VICTORY_FLUSH_OVERLAPPING`: a title copy flushes only the pending
     /// refreshes that reach its window, the overlapping copy holds the
     /// bytes from before it, the others stay queued (their places in
     /// `pending` kept right) and take later asks of the same copies.
@@ -7673,7 +7672,7 @@ mod batch {
         done(pc, Some(c));
     }
 
-    /// From VIctory-macOS #452: a title copy into memory shown at two
+    /// `VICTORY_FLUSH_OVERLAPPING`: a title copy into memory shown at two
     /// addresses still makes every pending refresh first, disjoint or not.
     #[test]
     fn a_title_copy_into_memory_shown_twice_still_flushes_everything() {
@@ -8020,7 +8019,7 @@ mod marks {
     use windows::core::s;
 
     /// A submission that ran shows its number where the CPU reads it, so
-    /// that one the host GPU drops can be told apart (VIctory-macOS #50).
+    /// that one the host GPU drops can be told apart.
     #[test]
     fn a_submission_that_ran_shows_its_number() {
         let Some(host) = super::host() else {
@@ -8292,7 +8291,7 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
 
     /// Under D3DMetal, macOS ends a draw whose every pixel runs long about
     /// 50 ms in, and after some of those the queue ignores all later work
-    /// while its fence still completes (VIctory-macOS #50). The ended
+    /// while its fence still completes. The ended
     /// submissions are seen, a new queue replaces the one that stopped, and
     /// a draw after that runs whole. Wine on macOS only, and ignored:
     /// elsewhere these draws would run for seconds or reset the GPU.
@@ -8348,7 +8347,7 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
 
     /// Background heap-worker staging runs concurrently with `Host::quiet()` /
     /// `HostHeap::new()` and `Host::execute()` without deadlock or lock
-    /// inversion (verifies Issue #31 compatibility).
+    /// inversion.
     #[test]
     fn worker_concurrent_with_quiet_heap_creation_does_not_deadlock() {
         let Some(host) = super::host() else {

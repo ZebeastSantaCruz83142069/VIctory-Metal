@@ -1,10 +1,10 @@
 //! Render passes on the native side ([`victory_metal_proto::Cmd::BeginPass`]
 //! and the commands after it): the pass plan's targets, load and store
 //! actions and clear values as an `MTLRenderPassDescriptor`, and the render
-//! encoder's state before a draw (#30's depth and stencil states and
+//! encoder's state before a draw (depth and stencil states and
 //! rasterizer settings, viewport, scissor). Targets are bridge textures: the
 //! bridge's own ([`victory_metal_proto::Cmd::MakeTexture`]), or title textures
-//! and views of them kept by the texture identity probe (`identity`, #29),
+//! and views of them kept by the texture identity probe (`identity`),
 //! looked up by id; the textures the draws sample are declared in use
 //! ([`use_textures`]).
 

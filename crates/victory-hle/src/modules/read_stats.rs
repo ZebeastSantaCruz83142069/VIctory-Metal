@@ -1,6 +1,6 @@
 //! `VICTORY_READ_STATS=1`: requests and bytes read from each of the title's
 //! files, through DirectStorage and `ReadFile`, logged every 30 s, the 30
-//! most read first. Which files a slow share serves most (#135), to copy
+//! most read first. Which files a slow share serves most, to copy
 //! those to fast local storage.
 
 use std::collections::HashMap;

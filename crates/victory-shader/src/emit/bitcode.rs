@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use crate::structure::Map;
 
-/// Mac: the clean-up passes over a finished module (from notmytempo), off
+/// Mac: the clean-up passes over a finished module, off
 /// unless `emit::Options::shader_clean` asks for them.
 pub(crate) mod opt;
 
@@ -236,7 +236,7 @@ pub(crate) struct Module {
     /// memory: per field, the condition under which it does and the load
     /// (of that one dword, through that page's view) whose first field is
     /// then taken instead. [`Module::extract`] chooses. Mac
-    /// (`lower::pages`, from VIctory-macOS #595 5311f00c).
+    /// (`lower::pages`).
     pub tails: Map<V, [Option<(V, V)>; 4]>,
 }
 
@@ -640,6 +640,23 @@ impl Module {
             }
         }
         blocks
+    }
+
+    /// Calls of functions named `name` that [`Module::write`] writes in a
+    /// block reached only through one arm of a runtime branch.
+    #[cfg(test)]
+    pub fn guarded_call_count(&self, name: &str) -> usize {
+        self.written_call_blocks(name)
+            .into_iter()
+            .filter(|&block| {
+                let mut incoming = self.blocks.iter().filter_map(|b| match b.term {
+                    Some(Term::CondBr(_, a, b)) if a == block || b == block => Some(a != b),
+                    Some(Term::Br(to)) if to == block => Some(false),
+                    _ => None,
+                });
+                incoming.next() == Some(true) && incoming.next().is_none()
+            })
+            .count()
     }
 
     /// [`Module::written_call_blocks`] of the calls whose first operand

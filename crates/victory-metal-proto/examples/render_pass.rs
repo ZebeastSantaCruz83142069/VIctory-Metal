@@ -166,7 +166,7 @@ kernel void victory_test_nothing(device uint *x [[buffer(0)]], uint i [[thread_p
         r.c.push(&Record::make_render_source(PLAIN, 1, &[RGBA8], 0, "victory_test_vs", "victory_test_fs"));
         r.c.push(&Record::make_render_source(DEPTHED, 1, &[RGBA8], D32, "victory_test_vs", "victory_test_fs"));
         r.c.push(&Record::make_compute(1, 1, "victory_test_nothing"));
-        // Depth on, writes, LESS (D3D12's 2), no stencil (#30's words).
+        // Depth on, writes, LESS (D3D12's 2), no stencil.
         r.c.push(&Record::make_depth_stencil(LESS, &[1, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0));
         let clear = |c: [f32; 4]| color(PassColor { texture: COLOR, load: 1, store: 0, clear: c });
         let blue = [0.25, 0.5, 0.75, 1.0];
@@ -202,7 +202,7 @@ kernel void victory_test_nothing(device uint *x [[buffer(0)]], uint i [[thread_p
             r.check(name, p[INSIDE] == want && p[OUTSIDE] == [64, 128, 191, 255], format!("inside {:?}", p[INSIDE]), us);
         }
 
-        // 4. An indirect draw of a record the clamp passed through (#32).
+        // 4. An indirect draw of a record the clamp passed through.
         r.triangle(0.5, [1.0, 1.0, 0.0, 1.0]);
         // SAFETY: inside the committed memory.
         unsafe { std::slice::from_raw_parts_mut(mem.add(ARGS) as *mut u32, 4) }.copy_from_slice(&[3, 1, 0, 0]);
@@ -225,7 +225,7 @@ kernel void victory_test_nothing(device uint *x [[buffer(0)]], uint i [[thread_p
         let (p, us) = r.read()?;
         r.check("a pass after a dispatch loads the first's pixels", p[INSIDE] == [255, 0, 255, 255] && p[OUTSIDE] == [64, 128, 191, 255], format!("inside {:?}", p[INSIDE]), us);
 
-        // 6. Stencil (#30's states, D24S8 as 32-bit float depth and 8-bit
+        // 6. Stencil (D24S8 as 32-bit float depth and 8-bit
         //    stencil): a triangle writes 1 (always, replace), then one over
         //    the whole target draws where the stencil is not 1.
         const D24S8: u32 = 45;
@@ -310,7 +310,7 @@ kernel void victory_test_nothing(device uint *x [[buffer(0)]], uint i [[thread_p
         r.check("an indirect mesh dispatch after the clamp (2x5x5 -> 2x1x1)", p[INSIDE] == cyan && p[OUTSIDE] == cyan, format!("inside {:?}, outside {:?}", p[INSIDE], p[OUTSIDE]), us);
 
         // 13. The game's commonest case: 1000 indirect mesh dispatches of
-        //     one record each, clamped as one run (#32), in one pass.
+        //     one record each, clamped as one run, in one pass.
         const RECS: usize = 0x30000;
         const OUT: usize = 0x40000;
         // SAFETY: inside the committed memory.

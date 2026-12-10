@@ -1,4 +1,4 @@
-//! End-to-end test of native draw lists (#35, step 4) under Wine: lists of
+//! End-to-end test of native draw lists under Wine: lists of
 //! `victory_metal_proto::native::ListOp` (what the game records with
 //! `VICTORY_METAL_NATIVE_DRAWS=1`) encoded by `native::records` and run
 //! through the Mac side over title memory (NoCopy), with textures and

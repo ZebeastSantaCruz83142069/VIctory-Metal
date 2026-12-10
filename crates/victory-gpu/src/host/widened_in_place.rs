@@ -1,5 +1,5 @@
-//! mac: `VICTORY_WIDENED_IN_PLACE=1` (`crate::mac_switches::widened_in_place`,
-//! from VIctory-macOS #520 4f298a3f): a buffer barrier takes the UAV writes
+//! mac: `VICTORY_WIDENED_IN_PLACE=1` (`crate::mac_switches::widened_in_place`):
+//! a buffer barrier takes the UAV writes
 //! since the last one into the list's widened history without copying the
 //! history. Without the switch, [`HostList::sync_widened`] makes a list of
 //! the whole history and the new writes at every barrier that has widened

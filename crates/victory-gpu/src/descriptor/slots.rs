@@ -14,11 +14,11 @@
 //! With `VICTORY_HEAP_LOCKS=1` a slot is made under a lock of its own
 //! group: [`SLOT_LOCKS`] locks, a slot's picked by a multiplicative hash of
 //! its index, so that neighbours and slots a fixed distance apart have
-//! different ones (avatarmanz 6c17ce9 and 11511b81: 512 locks by the low
+//! different ones (512 locks by the low
 //! bits had threads walking a heap in step in each other's way). What the
 //! slots hold is in [`KEPT_PIECES`] pieces, each behind its own lock, and
-//! what a slot stops holding is retired after that lock is let go
-//! (hyphennn 5d659e0c). The record of a slot is an atomic in both forms:
+//! what a slot stops holding is retired after that lock is let go.
+//! The record of a slot is an atomic in both forms:
 //! written only under the slot's lock, read under it or, where a stale
 //! answer only costs a second look under the lock, without one
 //! ([`Made::peek`]).

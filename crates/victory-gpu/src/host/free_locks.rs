@@ -3,8 +3,7 @@
 //! after every submission in which lanes gave up waiting for a lock, not
 //! only after one the host GPU ended before its mark ([`Host::lost`]).
 //!
-//! Why (halfwave50/VIctory-macOS-halfwave50 issue #7, an M1 Pro tester's
-//! idea and trace): D3DMetal can end one command buffer of a submission
+//! Why (from a trace on an M1 Pro): D3DMetal can end one command buffer of a submission
 //! (macOS ends a compute command buffer of about 500 ms when WindowServer
 //! needs the GPU, `kIOGPUCommandBufferCallbackErrorImpactingInteractivity`)
 //! while the submission still reaches its mark. Then [`Host::lost`] does not

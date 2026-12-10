@@ -1,4 +1,4 @@
-//! mac: E5's sizing counter (`notes/two-in-air.md`; log only, with flights,
+//! mac: E5's sizing counter (log only, with flights,
 //! `VICTORY_FLIGHTS=1`). At each give that finishes the submission left
 //! while it still runs (`Why::Give`, "the next going to the GPU"): what the
 //! next one, prepared beside it, had on it, which a second submission in the

@@ -1,4 +1,4 @@
-//! A whole list's native copy as ring records (#35, steps 3 and 4): what the
+//! A whole list's native copy as ring records: what the
 //! PE side pushes in place of the D3D12 list. Compute lists (dispatches,
 //! indirect dispatches, barriers) and draw lists (render targets, clears,
 //! draws with their render state) are encoded by [`records`]; render passes
@@ -74,12 +74,12 @@ pub enum ListOp {
     Dispatch { pipeline: u32, groups: [u32; 3], args: u64, textures: Vec<TextureUse> },
     /// An indirect dispatch of one record at title address `record`: the
     /// run of them up to the next barrier is clamped by one kernel
-    /// (`Cmd::ClampIndirectRun`, #32) at the run's start, into `Env::scratch`.
+    /// (`Cmd::ClampIndirectRun`) at the run's start, into `Env::scratch`.
     DispatchIndirect { pipeline: u32, record: u64, args: u64, textures: Vec<TextureUse> },
     /// A UAV barrier.
     Barrier,
-    /// A title buffer copy or move, in the list's order (`Cmd::CopyBuffers`,
-    /// #28; consecutive ones go in one record).
+    /// A title buffer copy or move, in the list's order (`Cmd::CopyBuffers`;
+    /// consecutive ones go in one record).
     Copy(BufferCopy),
     /// The list set render targets (bridge texture ids) and depth.
     Targets { colors: Vec<u32>, depth: Option<u32> },
@@ -184,7 +184,7 @@ pub struct Heaps {
 }
 
 /// The records of `ops`, in order, then the list's bottom-of-pipe value
-/// `writes` (`Cmd::WriteValues`, #26) after a barrier. `args` maps an argument buffer's GPU
+/// `writes` (`Cmd::WriteValues`) after a barrier. `args` maps an argument buffer's GPU
 /// address, `title` a title address (an indirect record, a vertex or index
 /// buffer), to a buffer id and offset. Barriers at the start, at the end and
 /// doubled are dropped (a commit orders the work around the list); each run

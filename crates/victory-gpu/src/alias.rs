@@ -1,5 +1,5 @@
 //! Zero-copy title buffers on Apple Silicon through D3DMetal (`mach_vm_remap`
-//! aliasing, issue #204).
+//! aliasing).
 //!
 //! D3DMetal refuses `OpenExistingHeapFromAddress*`, so VIctory normally keeps
 //! host copies of title buffers (`crate::shadow`) and copies pages back and
@@ -274,8 +274,8 @@ fn decide_enabled(asked: Option<bool>, rosetta: bool, warp: bool) -> bool {
     asked.unwrap_or(true) && rosetta && !warp
 }
 
-/// mac: what an unset `VICTORY_ALIAS_BUFFERS` asks for on this line: off.
-/// VIctory-macOS has it on (#322, [`decide_enabled`]). Here the line runs
+/// mac: what an unset `VICTORY_ALIAS_BUFFERS` asks for on this line: off
+/// ([`decide_enabled`]). Here the line runs
 /// with fault tracking and its copy-order split, which the aliasing as
 /// merged does not follow (a title copy lands in aliased memory before the
 /// commands recorded ahead of it have run; an alias the title freed through
@@ -318,7 +318,7 @@ pub fn enabled() -> bool {
         if on {
             tracing::info!(
                 "VICTORY_ALIAS_BUFFERS: read-write title memory committed in 64 KiB pages shares its pages with host \
-                 buffers (mach_vm_remap, VIctory-macOS #207, #322): title buffers there are neither copied nor copied \
+                 buffers (mach_vm_remap): title buffers there are neither copied nor copied \
                  back; shaders' writes there mark the other trackers without opening guards (fault tracking {}); \
                  writes the runtime withholds land in title memory there all the same; counters at the end of the \
                  frame line",
@@ -797,10 +797,10 @@ impl Drop for PhysicalHeap {
 }
 
 /// mac: whether the title's physical sections get heaps
-/// (`VICTORY_ALIAS_PHYSICAL=cpu`, `gpu` or `gpu-single`, or VIctory-macOS #275's diagnostics trial
+/// (`VICTORY_ALIAS_PHYSICAL=cpu`, `gpu` or `gpu-single`, or the diagnostics trial
 /// `VICTORY_PHYSICAL_TILES=1`), asked once, at the title's first physical
 /// allocation. The switch needs the aliasing on ([`enabled`]: Rosetta, the
-/// copy-order split, no flights; `notes/alias-physical-design.md`). Both need
+/// copy-order split, no flights). Both need
 /// the remap probe ([`supported`]), which makes the host device if nothing
 /// has yet: a heap needs it, whatever came first.
 pub(crate) fn physical_on() -> bool {
@@ -830,7 +830,7 @@ pub(crate) fn physical_on() -> bool {
         crate::physical_runs::backing_on();
         tracing::info!(
             "{name}: each of the title's physical-page allocations is backed by a CPU-visible D3D12 heap, and every \
-             title view of its pages is remapped onto it (mach_vm_remap, VIctory-macOS #275); DirectStorage writes \
+             title view of its pages is remapped onto it (mach_vm_remap); DirectStorage writes \
              go to the heap; {}; a view that cannot be remapped fails the title's map; counters at the end of the \
              physical pages line",
             if mode.gpu() {
@@ -854,6 +854,23 @@ pub struct MetalPhysicalHeap {
     len: usize,
 }
 
+/// mac: live `MetalPhysicalHeap`s, (count, bytes), for the frame summary: a
+/// count that only grows while the title's own use does not is a leak.
+static METAL_PHYSICAL_LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// mac: where the live sections are, (address, bytes), for the count of
+/// their untouched pages (`VICTORY_METAL_ZERO_SCAN`).
+static METAL_PHYSICAL_RANGES: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn metal_physical_ranges() -> Vec<(usize, usize)> {
+    METAL_PHYSICAL_RANGES.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// (count, bytes) of the Metal physical sections alive now.
+pub(crate) fn metal_physical_live() -> (u64, u64) {
+    (METAL_PHYSICAL_LIVE[0].load(Ordering::Relaxed), METAL_PHYSICAL_LIVE[1].load(Ordering::Relaxed))
+}
+
 impl MetalPhysicalHeap {
     /// Allocates a zeroed, resident shared Metal buffer of `len` bytes
     /// (64 KiB aligned).
@@ -862,6 +879,31 @@ impl MetalPhysicalHeap {
             return None;
         }
         let buf = crate::metal::metal()?.new_buffer(len)?;
+        METAL_PHYSICAL_LIVE[0].fetch_add(1, Ordering::Relaxed);
+        METAL_PHYSICAL_LIVE[1].fetch_add(len as u64, Ordering::Relaxed);
+        METAL_PHYSICAL_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((buf.cpu, len));
+        Some(Self {
+            handle: buf.handle,
+            gpu: buf.gpu,
+            address: buf.cpu,
+            len,
+        })
+    }
+
+    /// mac (`VICTORY_METAL_ALIAS_LAZY`): as [`MetalPhysicalHeap::new`], but
+    /// the buffer is of its own and not resident until something hands a
+    /// view of it to GPU work (`crate::metal::memory::section_lazy`): a
+    /// page of it the title never writes is never wired, so it does not
+    /// exist.
+    pub fn new_lazy(len: usize) -> Option<Self> {
+        if len == 0 || !len.is_multiple_of(PAGE) {
+            return None;
+        }
+        let buf = crate::metal::metal()?.new_buffer_deferred(len)?;
+        crate::metal::memory::section_lazy(buf.handle, len);
+        METAL_PHYSICAL_LIVE[0].fetch_add(1, Ordering::Relaxed);
+        METAL_PHYSICAL_LIVE[1].fetch_add(len as u64, Ordering::Relaxed);
+        METAL_PHYSICAL_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((buf.cpu, len));
         Some(Self {
             handle: buf.handle,
             gpu: buf.gpu,
@@ -923,6 +965,10 @@ pub unsafe fn metal_detach_view(at: usize, len: usize) -> bool {
 
 impl Drop for MetalPhysicalHeap {
     fn drop(&mut self) {
+        METAL_PHYSICAL_LIVE[0].fetch_sub(1, Ordering::Relaxed);
+        METAL_PHYSICAL_LIVE[1].fetch_sub(self.len as u64, Ordering::Relaxed);
+        METAL_PHYSICAL_RANGES.lock().unwrap_or_else(|e| e.into_inner()).retain(|&(at, _)| at != self.address);
+        crate::metal::memory::section_gone(self.handle);
         crate::metal::memory::bury(self.handle);
     }
 }
@@ -994,10 +1040,10 @@ pub fn alias_region(base: usize, len: usize, preserve_contents: bool) -> bool {
     alias_locked(base, len, preserve_contents)
 }
 
-/// Mac, log only (upstream VIctory-macOS PR #598, 11387edd): whether the
+/// Mac, log only: whether the
 /// buffer D3DMetal mapped for an alias starts inside a 16 KiB host page.
 /// D3DMetal places buffers inside bigger ones at 256-byte steps once small
-/// ones are alive (an M1 Max probe there: 47 of 48 mid-page). The remap
+/// ones are alive (an M1 Max probe: 47 of 48 mid-page). The remap
 /// below maps whole pages from the page holding `gpu_mem`, so the GPU would
 /// then see the title's bytes shifted by the offset, and the title's last
 /// `offset` bytes would share memory past the buffer. Warns at the 1st, 2nd,
@@ -1017,7 +1063,7 @@ fn note_mid_page(gpu_mem: *mut u8, base: usize, len: usize) {
             base = format_args!("{base:#x}"),
             len,
             aliased = TOTALS[0].load(Ordering::Relaxed),
-            "an aliased title buffer's D3DMetal buffer starts inside a 16 KiB page: the GPU sees its bytes shifted (upstream #598)"
+            "an aliased title buffer's D3DMetal buffer starts inside a 16 KiB page: the GPU sees its bytes shifted"
         );
     }
 }
@@ -1425,7 +1471,7 @@ mod tests {
         };
         let base = alloc.ptr as usize;
         // A heap view's writes are marked: its declared range tells nothing
-        // at the copy-back (VIctory-macOS #207 told it whole, every page of
+        // at the copy-back (telling it whole meant every page of
         // the title's big heaps at every submission).
         shadow.writing(base, 2 * PAGE, true);
         assert_eq!(shadow.copy_back(base, 2 * PAGE), 0);
@@ -1462,7 +1508,7 @@ mod tests {
         assert!(tex.clean());
         // SAFETY: inside the allocation; the guard's fault marks the page.
         unsafe { alloc.ptr.add(8).write_volatile(0x5c) };
-        assert!(tex.changed(base / PAGE), "the title's write after a GPU write is seen");
+        assert!(tex.changed(base / PAGE), "The title's write after a GPU write is seen");
         assert_eq!(shadow.read_host(base as u64 + 8, 1)[0] & 0xff, 0x5c, "and the buffer has it");
     }
 

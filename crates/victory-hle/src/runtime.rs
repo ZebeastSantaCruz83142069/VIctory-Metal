@@ -10,8 +10,6 @@ static MAIN_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 /// `GetModuleHandle(NULL)` and friends to return this, not our own exe.
 pub fn set_main_image(base: usize) {
     MAIN_IMAGE_BASE.store(base, Ordering::Release);
-    #[cfg(windows)]
-    crate::stream_watch::start(base);
 }
 
 pub fn main_image() -> Option<usize> {
@@ -112,12 +110,18 @@ impl Title {
     pub fn saves(&self) -> PathBuf {
         self.storage.with_file_name("saves")
     }
+
+    /// The layer's settings file for the title (`crate::settings`):
+    /// beside the saves.
+    pub fn settings_file(&self) -> PathBuf {
+        self.storage.with_file_name("settings.ini")
+    }
 }
 
 /// The trimmed text of one element: comments inside it are skipped, not
 /// treated as the end of its value. A manifest generator can write
 /// `<TitleId><!-- generated -->639AA8DD</TitleId>`, which must still give
-/// the title's id rather than an empty field.
+/// The title's id rather than an empty field.
 fn field_text(rest: &str) -> String {
     let mut out = String::new();
     let mut rest = rest;
@@ -219,7 +223,7 @@ pub fn title() -> Title {
 }
 
 /// Gives the process the console's millisecond timers. Titles pace
-/// themselves with short waits (Grand Theft Auto VI's audio mixer sleeps
+/// themselves with short waits (the title's audio mixer sleeps
 /// about 4 ms per 5.3 ms block) and cannot tune the timer on the console;
 /// a desktop process waits in 15.6 ms ticks unless it asks for finer ones,
 /// and Windows 11 drops that request while the window is hidden unless the
@@ -229,12 +233,18 @@ pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
         PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
         ProcessPowerThrottling, SetProcessInformation,
     };
+    // With `VICTORY_PROCESS_PRIORITY=1`, also opt out of the OS's efficiency
+    // mode (reduced clocks, slow cores when unfocused): a console has uniform
+    // cores and no such mode.
+    let ahead = process_priority_on();
+    let execution = if ahead { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 };
     let keep = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION | execution,
         StateMask: 0,
     };
     // SAFETY: plain process settings; `keep` outlives the call.
@@ -247,6 +257,31 @@ pub fn use_console_timers() {
         );
         timeBeginPeriod(1);
     }
+    if ahead {
+        ahead_of_other_programs();
+    }
+}
+
+/// `VICTORY_PROCESS_PRIORITY=1`: the process above normal priority and out of
+/// the efficiency mode; unset or `0`, both as the host chooses.
+#[cfg(windows)]
+fn process_priority_on() -> bool {
+    std::env::var_os("VICTORY_PROCESS_PRIORITY").is_some_and(|v| v == "1")
+}
+
+/// Raises the process priority class above normal so low-priority title
+/// streaming and audio workers are not starved by background host work.
+#[cfg(windows)]
+fn ahead_of_other_programs() {
+    use windows_sys::Win32::System::Threading::{
+        ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass,
+    };
+    // SAFETY: a plain process setting.
+    let set = unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) } != 0;
+    tracing::info!(
+        set,
+        "process runs above normal priority (VICTORY_PROCESS_PRIORITY=1)"
+    );
 }
 
 #[cfg(test)]

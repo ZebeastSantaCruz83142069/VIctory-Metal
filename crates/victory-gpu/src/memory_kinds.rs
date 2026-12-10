@@ -1,5 +1,5 @@
 //! mac: `VICTORY_MEMORY_KINDS=1` (off by default): the kinds of memory
-//! the title asked `XMemVirtualAlloc` for (its protection, with the
+//! The title asked `XMemVirtualAlloc` for (its protection, with the
 //! console's write-combining, uncached and GPU bits that the host call
 //! drops, and its XMem flags), and per kind the work our copies of it
 //! cost: write faults on guarded pages, pages guarded, bytes refreshed

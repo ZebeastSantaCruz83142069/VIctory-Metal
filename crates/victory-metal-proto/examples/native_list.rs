@@ -1,4 +1,4 @@
-//! End-to-end test of a native list (#35, step 3) under Wine: our
+//! End-to-end test of a native list under Wine: our
 //! emitter's smoke DXIL converted by Metal Shader Converter on the Mac side
 //! (`Cmd::MakeComputeDxil`, threadgroup size from its reflection), then a
 //! list encoded by `victory_metal_proto::native::records` (what the game
