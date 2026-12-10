@@ -98,12 +98,50 @@ struct State {
     held: Held<Arc<Segment>>,
 }
 
+enum BatchWords {
+    Owned(Vec<u64>),
+    Recorded(Arc<Segment>),
+}
+
+impl BatchWords {
+    fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::Owned(words) => words,
+            Self::Recorded(segment) => segment.stream.words(),
+        }
+    }
+
+    /// Coalescing can extend the batch at its head. A recorded stream stays
+    /// immutable because the title may execute that list again.
+    fn make_owned(&mut self) -> &mut Vec<u64> {
+        if let Self::Recorded(segment) = self {
+            let words = segment.stream.words().to_vec();
+            MATERIALIZED_WORDS.fetch_add(words.len() as u64, Ordering::Relaxed);
+            *self = Self::Owned(words);
+        }
+        let Self::Owned(words) = self else { unreachable!() };
+        words
+    }
+}
+
+/// `VICTORY_METAL_BORROW_STREAM=1`: send unchanged single-segment batches
+/// over the submit queue with their recorded words and argument storage.
+fn borrow_stream() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    const SWITCH: &str = "VICTORY_METAL_BORROW_STREAM";
+    let on = *ON.get_or_init(|| crate::switch::on(SWITCH));
+    crate::ab::flag(SWITCH, on, |v| crate::switch::value_is_on(Some(v.as_ref())))
+}
+
+static BORROWED_WORDS: AtomicU64 = AtomicU64::new(0);
+static MATERIALIZED_WORDS: AtomicU64 = AtomicU64::new(0);
+
 /// Jobs handed from `execute` / `pump` / `upload_viewed` / `signal` to the
 /// dedicated Metal submit worker in strict FIFO submission order.
 enum SubmitJob {
     Batch {
         seq: u64,
-        words: Vec<u64>,
+        words: BatchWords,
         keep_bytes: Vec<Vec<u128>>,
         owed: Owed,
     },
@@ -490,6 +528,8 @@ fn pump(s: &mut State) -> u32 {
     let State { held, .. } = s;
     let fence = |f: usize| pending_fence_value(f);
     let submit_chunk = |items: Vec<(Arc<Segment>, bool)>| {
+        let may_borrow = items.len() == 1 && borrow_stream();
+        let mut recorded = None;
         let mut batch_words: Vec<u64> = Vec::new();
         let mut keep_bytes: Vec<Vec<u128>> = Vec::new();
         let mut o = Owed::default();
@@ -557,7 +597,11 @@ fn pump(s: &mut State) -> u32 {
                 segment.expand_rects();
                 let words = resolved.as_ref().map_or_else(|| segment.stream.words(), |(w, _)| w.as_slice());
                 if segment.framegen_taps.is_empty() {
-                    batch_words.extend_from_slice(words);
+                    if may_borrow && batch_words.is_empty() && resolved.is_none() {
+                        recorded = Some(segment.clone());
+                    } else {
+                        batch_words.extend_from_slice(words);
+                    }
                 } else {
                     super::gamemv::append(&segment.framegen_taps, words, &mut batch_words, &mut o.snapshots);
                 }
@@ -572,7 +616,13 @@ fn pump(s: &mut State) -> u32 {
             let pid = record_pending(o.writes.clone(), Vec::new());
             o.pending_ids.push(pid);
         }
-        enqueue_submit(SubmitJob::Batch { seq: 0, words: batch_words, keep_bytes, owed: o });
+        let words = if let Some(segment) = recorded {
+            BORROWED_WORDS.fetch_add(segment.stream.words().len() as u64, Ordering::Relaxed);
+            BatchWords::Recorded(segment)
+        } else {
+            BatchWords::Owned(batch_words)
+        };
+        enqueue_submit(SubmitJob::Batch { seq: 0, words, keep_bytes, owed: o });
     };
     // Stream large batches as reasonably-sized command buffers: first chunk
     // smaller so the GPU wakes up in < 0.7 ms while `victory metal submit`
@@ -747,6 +797,15 @@ fn report_by_kind() {
         copy_segments = y[0], copy_words = y[1], copy_waiting = y[2],
         "metal: title work by queue type (5 s)"
     );
+    let borrowed_words = BORROWED_WORDS.swap(0, Ordering::Relaxed);
+    let materialized_words = MATERIALIZED_WORDS.swap(0, Ordering::Relaxed);
+    if borrowed_words | materialized_words != 0 {
+        tracing::info!(
+            borrowed_words,
+            materialized_words,
+            "metal: recorded submission words (5 s)"
+        );
+    }
 }
 
 /// Whether the phases' times are kept
@@ -913,28 +972,30 @@ fn workers() {
                     // steady-state CB count stays low while an idle queue still commits immediately.
                     let mut job = match first {
                         SubmitJob::Uploads { seq: up_seq, mut stream, staging }
-                            if matches!(q.front(), Some(SubmitJob::Batch { words, .. }) if !words.is_empty()) =>
+                            if matches!(q.front(), Some(SubmitJob::Batch { words, .. }) if !words.as_slice().is_empty()) =>
                         {
                             let Some(SubmitJob::Batch { seq: b_seq, words, keep_bytes, mut owed }) = q.pop_front() else {
                                 unreachable!()
                             };
                             let up = stream.sealed();
+                            let words = words.as_slice();
                             let mut combined = Vec::with_capacity(up.len() + words.len());
                             combined.extend_from_slice(up);
-                            combined.extend_from_slice(&words);
+                            combined.extend_from_slice(words);
                             owed.staging.extend(staging);
-                            SubmitJob::Batch { seq: up_seq.max(b_seq), words: combined, keep_bytes, owed }
+                            SubmitJob::Batch { seq: up_seq.max(b_seq), words: BatchWords::Owned(combined), keep_bytes, owed }
                         }
                         other => other,
                     };
                     if let SubmitJob::Batch { ref mut seq, ref mut words, ref mut keep_bytes, ref mut owed } = job
-                        && !words.is_empty()
+                        && !words.as_slice().is_empty()
                     {
                         const MAX_MERGED_WORDS: usize = 56_000;
                         while matches!(
                             q.front(),
                             Some(SubmitJob::Batch { words: next, .. })
-                                if !next.is_empty() && words.len() + next.len() <= MAX_MERGED_WORDS
+                                if !next.as_slice().is_empty()
+                                    && words.as_slice().len() + next.as_slice().len() <= MAX_MERGED_WORDS
                         ) {
                             let Some(SubmitJob::Batch { seq: next_seq, words: next_words, keep_bytes: next_keep, owed: next_owed }) =
                                 q.pop_front()
@@ -942,8 +1003,9 @@ fn workers() {
                                 unreachable!()
                             };
                             *seq = (*seq).max(next_seq);
+                            let words = words.make_owned();
                             words.push(super::Stream::BARRIER_WORD);
-                            words.extend_from_slice(&next_words);
+                            words.extend_from_slice(next_words.as_slice());
                             keep_bytes.extend(next_keep);
                             owed.writes.extend(next_owed.writes);
                             owed.signals.extend(next_owed.signals);
@@ -958,6 +1020,7 @@ fn workers() {
                 };
                 match job {
                     SubmitJob::Batch { seq, words, keep_bytes, owed } => {
+                        let words = words.as_slice();
                         if words.is_empty() {
                             let (pay_now, last) = {
                                 let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
@@ -979,7 +1042,7 @@ fn workers() {
                             }
                             continue;
                         }
-                        let res = m.submit_words(&words);
+                        let res = m.submit_words(words);
                         drop(keep_bytes);
                         let serial = match res {
                             Ok(serial) => {
@@ -1141,6 +1204,23 @@ fn step_barrier(any_commands: bool, pending_barrier: &mut bool, need_barrier: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recorded_batch_copies_its_stream_only_when_extended() {
+        let mut segment = Segment::default();
+        segment.stream.copy((1, 16), (2, 32), 64);
+        segment.stream.sealed();
+        let segment = Arc::new(segment);
+        let recorded = segment.stream.words();
+        let mut words = BatchWords::Recorded(segment.clone());
+        assert_eq!(words.as_slice().as_ptr(), recorded.as_ptr());
+
+        words.make_owned().push(super::super::Stream::BARRIER_WORD);
+        let (last, first) = words.as_slice().split_last().unwrap();
+        assert_eq!(first, recorded);
+        assert_eq!(*last, super::super::Stream::BARRIER_WORD);
+        assert_ne!(first.as_ptr(), recorded.as_ptr());
+    }
 
     #[test]
     fn empty_segment_carries_barrier_to_next_non_empty_segment() {
