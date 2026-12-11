@@ -4841,14 +4841,35 @@ fn shadow_visibility_scope(this: This, heap: This, kind: u32, index: u32, begin:
     }
 }
 
+/// The complete eight-byte pieces of a resolve that fit the destination.
+fn query_write_range(base: u64, len: u64, offset: u64, requested: u64) -> Option<std::ops::Range<u64>> {
+    if base == 0 {
+        return None;
+    }
+    let start = base.checked_add(offset)?;
+    let available = len.checked_sub(offset)?.min(requested);
+    let end = start.checked_add(available / 8 * 8)?;
+    Some(start..end)
+}
+
 extern "system" fn resolve_queries(this: This, heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64) {
     let destination = crate::resource::buffer_bytes(buffer);
     crate::query::metal_census::resolve(kind, count, buffer, offset, destination);
     let Some((at, len)) = destination else { return };
     use crate::query::metal_census::consumers::{self, Region};
-    if kind <= 1 && offset.is_multiple_of(8) && consumers::on()
-        && let Some(region) = Region::buffer(at as u64, len, offset, u64::from(count) * 8)
-    {
+    let trace_region = if kind <= 1 && offset.is_multiple_of(8) && consumers::on() {
+        Region::buffer(at as u64, len, offset, u64::from(count) * 8)
+    } else {
+        None
+    };
+    // As the D3D12 path: occlusion counts pass (1 << 20), binary ones 1,
+    // timestamps the clock, statistics zero.
+    let (what, bytes) = super::query_value(kind);
+    let Some(addresses) = query_write_range(at as u64, len, offset, u64::from(count) * bytes) else { return };
+    if addresses.is_empty() {
+        return;
+    }
+    let trace_range = trace_region.map(|region| {
         let scope = if kind == 0 && crate::query::shadow_visibility() {
             count.checked_sub(1).and_then(|tail| first.checked_add(tail)).and_then(|last| {
                 crate::query::shadow_heap_id(heap, last).map(|id| (id, first, last))
@@ -4856,23 +4877,21 @@ extern "system" fn resolve_queries(this: This, heap: This, kind: u32, first: u32
         } else {
             None
         };
-        with_state(this, |r| {
+        (region, scope)
+    });
+    with_state(this, |r| {
+        if let Some((region, scope)) = trace_range {
             let word = r.current.stream.words().len();
             r.current.query_trace.get_or_insert_with(Box::default).resolve(word, region, buffer as usize, at as u64, scope);
-        });
-    }
-    // As the D3D12 path: occlusion counts pass (1 << 20), binary ones 1,
-    // timestamps the clock, statistics zero.
-    let (what, bytes) = super::query_value(kind);
-    for i in 0..u64::from(count) {
-        let address = at as u64 + offset + i * bytes;
-        // Written 8 bytes at a time, as the D3D12 path does.
-        for piece in 0..bytes / 8 {
-            if address + (piece + 1) * 8 <= at as u64 + len {
-                defer_write(this, address + piece * 8, if piece == 0 { what } else { Written::Value(0) }, 8);
-            }
         }
-    }
+        // Keep writes ordered after the segment while locking the recording
+        // once for the whole resolve.
+        let pieces_per_query = (bytes / 8) as usize;
+        r.current.after.extend(addresses.step_by(8).enumerate().map(|(piece, address)| {
+            let value = if piece.is_multiple_of(pieces_per_query) { what } else { Written::Value(0) };
+            (address, value, 8)
+        }));
+    });
 }
 
 /// Check the payload of the existing unsupported list slot. The generic
@@ -4968,6 +4987,18 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn query_write_range_keeps_complete_pieces_without_wrapping() {
+        let range = super::query_write_range;
+        assert_eq!(range(0x1000, 32, 8, 16), Some(0x1008..0x1018));
+        assert_eq!(range(0x1000, 19, 8, 24), Some(0x1008..0x1010));
+        assert_eq!(range(0x1000, 19, 19, 24), Some(0x1013..0x1013));
+        assert_eq!(range(0x1000, 19, 20, 24), None);
+        assert_eq!(range(0x1000, 19, u64::MAX, 24), None);
+        assert_eq!(range(u64::MAX - 7, 19, 0, 8), None);
+        assert_eq!(range(0, 19, 0, 8), None);
+    }
+
     use super::*;
 
     #[test]
