@@ -4,7 +4,7 @@
 //! maps are outside this census.
 
 use crate::metal::stream::Stream;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
@@ -127,11 +127,16 @@ struct Census {
     uses: [Counts; 4],
     declared_read_maps: u64,
     expired_regions: u64,
+    active_maps: HashMap<usize, usize>,
+    mapped_resolves: u64,
+    mapped_queries: u64,
+    map_limit_hits: u64,
 }
 
 static CENSUS: LazyLock<Mutex<Census>> = LazyLock::new(Mutex::default);
 const RECENT_LIMIT: usize = 256;
 const RECENT_FRAMES: u64 = 120;
+const ACTIVE_MAP_LIMIT: usize = 4096;
 
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -153,6 +158,32 @@ pub(crate) fn id() -> u64 {
 }
 
 impl Census {
+    fn start_map(&mut self, object: usize) {
+        if let Some(depth) = self.active_maps.get_mut(&object) {
+            *depth += 1;
+        } else if self.active_maps.len() < ACTIVE_MAP_LIMIT {
+            self.active_maps.insert(object, 1);
+        } else {
+            self.map_limit_hits += 1;
+        }
+    }
+
+    fn end_map(&mut self, object: usize) {
+        if let Some(depth) = self.active_maps.get_mut(&object) {
+            *depth -= 1;
+            if *depth == 0 {
+                self.active_maps.remove(&object);
+            }
+        }
+    }
+
+    fn observe_resolve_mapping(&mut self, object: usize, region: Region) {
+        if self.active_maps.contains_key(&object) {
+            self.mapped_resolves += 1;
+            self.mapped_queries += (region.end - region.start) / 8;
+        }
+    }
+
     fn expire(&mut self, frame: u64) {
         while self
             .recent
@@ -251,6 +282,7 @@ pub(crate) fn submitted(
             );
         }
         for resolve in &trace.resolves {
+            census.observe_resolve_mapping(resolve.buffer.object, resolve.region);
             census.remember(Queued {
                 region: resolve.region,
                 buffer: resolve.buffer,
@@ -273,16 +305,31 @@ pub(crate) fn mapped(region: Region, frame: u64) {
     }
 }
 
+pub(crate) fn start_map(object: usize) {
+    CENSUS.lock().unwrap_or_else(|e| e.into_inner()).start_map(object);
+}
+
+pub(crate) fn end_map(object: usize) {
+    CENSUS.lock().unwrap_or_else(|e| e.into_inner()).end_map(object);
+}
+
+pub(crate) fn release_map(object: usize) {
+    CENSUS.lock().unwrap_or_else(|e| e.into_inner()).active_maps.remove(&object);
+}
+
 pub(super) fn report(frame: u64, started_frame: u64) {
     if !on() {
         return;
     }
-    let (uses, declared_read_maps, expired_regions) = {
+    let (uses, declared_read_maps, expired_regions, mapped_resolves, mapped_queries, map_limit_hits) = {
         let mut census = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
         (
             std::mem::take(&mut census.uses),
             std::mem::take(&mut census.declared_read_maps),
             std::mem::take(&mut census.expired_regions),
+            std::mem::take(&mut census.mapped_resolves),
+            std::mem::take(&mut census.mapped_queries),
+            std::mem::take(&mut census.map_limit_hits),
         )
     };
     let use_names = [
@@ -309,6 +356,9 @@ pub(super) fn report(frame: u64, started_frame: u64) {
         frame,
         declared_read_maps,
         expired_regions,
+        mapped_resolves,
+        mapped_queries,
+        map_limit_hits,
         persistent_cpu_reads = "unknown",
         "metal: guest visibility query Map census"
     );

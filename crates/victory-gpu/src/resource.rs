@@ -2669,6 +2669,9 @@ pub(crate) fn alias_source(placed: This) -> Option<This> {
 #[cfg(windows)]
 impl Drop for Resource {
     fn drop(&mut self) {
+        if self.desc.dimension == BUFFER && self.heap.kind == 3 && crate::query::metal_census::consumers::on() {
+            crate::query::metal_census::consumers::release_map(std::ptr::from_ref(self) as usize);
+        }
         // First, while its memory is still there: a copy-back landing in it
         // now is let finish, and none lands after (`crate::texback`).
         if self.desc.dimension != BUFFER {
@@ -3134,10 +3137,14 @@ extern "system" fn resource_release(this: This) -> u32 {
 extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
     if !out.is_null() {
         let r = resource(this);
+        let data = r.data();
         // SAFETY: checked non-null; the title passes room for a pointer.
-        unsafe { out.write(r.data()) };
+        unsafe { out.write(data) };
         #[cfg(windows)]
         if _sub == 0 && r.desc.dimension == BUFFER && crate::query::metal_census::consumers::on() {
+            if r.heap.kind == 3 && !data.is_null() {
+                crate::query::metal_census::consumers::start_map(this as usize);
+            }
             note_query_map(r, _read);
         }
     }
@@ -3165,7 +3172,12 @@ fn note_query_map(r: &Resource, read: *const c_void) {
         consumers::mapped(region, crate::frame::current());
     }
 }
-extern "system" fn unmap(_: This, _sub: u32, _written: *const c_void) {}
+extern "system" fn unmap(_this: This, _sub: u32, _written: *const c_void) {
+    #[cfg(windows)]
+    if _sub == 0 && crate::query::metal_census::consumers::on() {
+        crate::query::metal_census::consumers::end_map(_this as usize);
+    }
+}
 extern "system" fn resource_desc(this: This, out: *mut ResourceDesc) {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
