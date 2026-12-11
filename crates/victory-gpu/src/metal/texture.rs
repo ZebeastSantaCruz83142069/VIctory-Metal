@@ -553,7 +553,9 @@ fn evict_stale_pool() {
     if !super::poolheap::share() {
         return;
     }
-    let mut stale = STALE.lock().unwrap_or_else(|e| e.into_inner());
+    // Gather removed textures while holding the map, then take STALE after
+    // releasing it. texture_of takes these locks in the opposite order.
+    let mut removed = Vec::new();
     {
         let old: Vec<(MemoryKey, u64)> = {
             let map = TEXTURES.read().unwrap_or_else(|e| e.into_inner());
@@ -568,12 +570,14 @@ fn evict_stale_pool() {
                         && let Some(t) = m.remove(&k)
                     {
                         t.evicted.store(true, Ordering::Release);
-                        stale.push(t);
+                        removed.push(t);
                     }
                 }
             }
         }
     }
+    let mut stale = STALE.lock().unwrap_or_else(|e| e.into_inner());
+    stale.extend(removed);
     let before = stale.len();
     // Under this lock nothing takes a new hold of one: it is in no table.
     stale.retain(|t| Arc::strong_count(t) > 1);
