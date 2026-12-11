@@ -554,6 +554,7 @@ static int ab_reuse_only;  // VICTORY_METAL_AB=<s>:reuse: only VICTORY_AMBIENT_R
 static int ab_dic_only;    // VICTORY_METAL_AB=<s>:dic: only VICTORY_METAL_DIRECT_INDIRECT_COMPUTE turns
 static int ab_dsort_only;  // VICTORY_METAL_AB=<s>:depth_sort: only VICTORY_METAL_MESH_MERGE_DEPTH_SORT turns
 static int ab_depth_buckets_only;
+static int ab_cv_merge_only;  // Only the mixed CV and merge path turns.
 static u64 ab_t0, ab_presents, ab_gpu0, ab_phase;
 static _Atomic u64 ab_gpu_ns;  // GPU time of the completed title command buffers (gpu_word is read and reset elsewhere)
 // VICTORY_METAL_NOBOUNDS_AB (defined below): ab_present reports its twin counts each phase.
@@ -576,15 +577,16 @@ static int ab_period(void)
         ab_dic_only = target && !strcmp(target, ":dic");
         ab_dsort_only = target && !strcmp(target, ":depth_sort");
         ab_depth_buckets_only = target && !strcmp(target, ":depth_buckets");
+        ab_cv_merge_only = target && !strcmp(target, ":cv_merge");
         v = e ? atoi(e) : 0;
         if (v < 0) v = 0;
     }
     return v;
 }
 // Whether an A/B switch keeps the value it was set to now (1) or is off for this phase (0).
-static int ab_keep(void) { return !ab_period() || ab_render_args_only || ab_twins_only || ab_clamp_only || ab_light_only || ab_reuse_only || ab_dic_only || ab_dsort_only || ab_depth_buckets_only || ab_state; }
+static int ab_keep(void) { return !ab_period() || ab_render_args_only || ab_twins_only || ab_clamp_only || ab_light_only || ab_reuse_only || ab_dic_only || ab_dsort_only || ab_depth_buckets_only || ab_cv_merge_only || ab_state; }
 // The same for the twin switches, which also turn under VICTORY_METAL_AB=<s>:twins (the others keep their values there).
-static int ab_twin_keep(void) { return !ab_period() || ab_render_args_only || ab_clamp_only || ab_light_only || ab_reuse_only || ab_dic_only || ab_dsort_only || ab_depth_buckets_only || ab_state; }
+static int ab_twin_keep(void) { return !ab_period() || ab_render_args_only || ab_clamp_only || ab_light_only || ab_reuse_only || ab_dic_only || ab_dsort_only || ab_depth_buckets_only || ab_cv_merge_only || ab_state; }
 static void ab_present(void)
 {
     if (!ab_period()) return;
@@ -5776,7 +5778,7 @@ static int cv_merge_on(void)
 {
     static int on = -1;
     if (on < 0) { const char *e = getenv("VICTORY_METAL_CV_MERGE"); on = e && strcmp(e, "1") == 0; }
-    return on;
+    return on && (!ab_period() || !ab_cv_merge_only || ab_state);
 }
 
 // This experiment samples private visibility results. It does not service a
