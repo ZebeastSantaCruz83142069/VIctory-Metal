@@ -22,6 +22,9 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+#[path = "dstorage_repeat.rs"]
+mod repeat;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{c_char, c_void};
@@ -147,7 +150,16 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, path: name });
+    let repeat_id = if repeat::enabled() {
+        static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(1);
+        NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed)
+    } else {
+        0
+    };
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File { file, path: name, repeat_id },
+    );
     put(out, file)
 }
 
@@ -279,6 +291,7 @@ struct File {
     file: std::fs::File,
     /// As the title named it (diagnostics).
     path: String,
+    repeat_id: u64,
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -1230,22 +1243,59 @@ fn execute(request: &Request, input: &mut Vec<u8>) -> Result<(), HRESULT> {
     } else {
         None
     };
+    let repeat_file = if options & MEMORY_SOURCE == 0 && repeat::enabled() {
+        // SAFETY: file sources identify an open object the title holds through completion.
+        unsafe { (*request.source.cast::<Instance<File>>()).state.repeat_id }
+    } else {
+        0
+    };
+    let repeat_started = (repeat_file != 0).then(std::time::Instant::now);
+    let mut decode_time = repeat_started.map(|_| std::time::Duration::ZERO);
     let source = read_source(request, input).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
+        let n = repeat::timed(&mut decode_time, || inflate(&source, &mut packed))
+            .map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
         Cow::Owned(packed)
     } else {
         source
     };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+    into_destination(request, size, |out| {
+        repeat::timed(&mut decode_time, || match tables {
+            Some(tables) => bcpack::decode(bc, &source, out, tables)
+                .map(|()| out.len())
+                .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+            None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        })
     })?;
+    if let Some((started, elapsed)) = repeat_started.zip(decode_time) {
+        let key = repeat::Key {
+            file: repeat_file,
+            offset: request.offset,
+            source_size: request.source_size,
+            dest_size: request.destination_size,
+            intermediate_size: request.intermediate_size,
+            transform: (options & (ZLIB | BCPACK)) as u8,
+        };
+        if let Some(report) = repeat::observe(key, started, elapsed) {
+            for (transform, totals) in [("zlib", report.zlib), ("bcpack", report.bcpack)] {
+                tracing::info!(
+                    transform,
+                    seconds = report.span.as_secs_f64(),
+                    completed = totals.completed,
+                    repeats = totals.repeats,
+                    repeat_bytes = totals.repeat_bytes,
+                    decode_ms = totals.decode_time.as_secs_f64() * 1000.0,
+                    repeated_decode_ms = totals.repeated_decode_time.as_secs_f64() * 1000.0,
+                    tracked_keys = report.key_count,
+                    simulated_bytes = report.tracked_bytes,
+                    "dstorage: repeat census"
+                );
+            }
+        }
+    }
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
