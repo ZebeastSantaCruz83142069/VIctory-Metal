@@ -5789,41 +5789,61 @@ static int cv_merge_on(void)
 // guest ResolveQueryData or use the sampling buffer to make any draw decision.
 #define SHADOW_VISIBILITY_LIMIT 512
 
-struct visibility_plan { unsigned pairs; bool rejected; };
+struct visibility_pair { u64 begin, end; };
+struct visibility_plan {
+    unsigned candidates, selected, overlap, unpaired, stray_end, boundary, capacity, invalid;
+    struct visibility_pair pairs[SHADOW_VISIBILITY_LIMIT];
+};
 
-static struct visibility_plan shadow_visibility_plan(const u64 *words, u64 size)
+static void shadow_visibility_plan(struct visibility_plan *plan, const u64 *words, u64 size)
 {
-    struct visibility_plan plan = {0};
-    bool draining = false;
-    const u64 *begin = NULL;
+    struct open_scope { u64 begin; const u64 *key; bool duplicate; } open[SHADOW_VISIBILITY_LIMIT];
+    unsigned count = 0;
+    bool draining = false, over_capacity = false, invalid = false;
     for (u64 at = 0; at < size;) {
         u64 kind = words[at] & 0xffff, len = (words[at] >> 16) & 0xffff;
-        if (!len || len > size - at) { plan.rejected = true; break; }
+        if (!len || len > size - at) { invalid = true; break; }
         if (kind == K_DRAIN || kind == K_SPATIAL_UPSCALE || kind == K_TEMPORAL_UPSCALE) draining = true;
         if (kind == K_VISIBILITY_SCOPE) {
-            if (len != 5) { plan.rejected = true; break; }
             const u64 *o = words + at + 1;
-            if (o[0] == 1) {
-                if (begin) plan.rejected = true;
-                begin = o;
-                plan.pairs++;
-            } else {
-                if (o[0] != 0 || !begin || memcmp(o + 1, begin + 1, 3 * sizeof(u64)) != 0)
-                    plan.rejected = true;
-                begin = NULL;
+            if (len != 5 || o[0] > 1) { invalid = true; break; }
+            if (o[0]) plan->candidates++;
+            if (plan->candidates > SHADOW_VISIBILITY_LIMIT) over_capacity = true;
+            if (!over_capacity) {
+                unsigned i = 0;
+                while (i < count && memcmp(open[i].key, o + 1, 3 * sizeof(u64)) != 0) i++;
+                if (o[0]) {
+                    if (i == count) open[count++] = (struct open_scope){ .begin = at, .key = o + 1 };
+                    else { open[i].duplicate = true; plan->unpaired++; }
+                } else if (i == count) {
+                    plan->stray_end++;
+                } else {
+                    struct open_scope start = open[i];
+                    open[i] = open[--count];
+                    if (start.duplicate) plan->unpaired++;
+                    // Earliest finish gives the largest non-overlapping sample.
+                    // Overlapping scopes cannot share Metal's active result slot.
+                    else if (plan->selected && start.begin < plan->pairs[plan->selected - 1].end) plan->overlap++;
+                    else plan->pairs[plan->selected++] = (struct visibility_pair){start.begin, at};
+                }
             }
         }
         at += len;
     }
-    plan.rejected |= begin != NULL || (draining && plan.pairs) || plan.pairs > SHADOW_VISIBILITY_LIMIT;
-    return plan;
+    plan->unpaired += count;
+    if (invalid || draining || over_capacity) {
+        plan->selected = plan->overlap = plan->unpaired = 0;
+        if (invalid) plan->invalid = plan->candidates;
+        else if (over_capacity) plan->capacity = plan->candidates;
+        else plan->boundary = plan->candidates;
+    }
 }
 
 struct visibility_shadow {
     unsigned requested, slots;
     int active;
     bool started, split, drew_direct, other_draw_command;
-    u64 key[3];
+    struct visibility_pair pairs[SHADOW_VISIBILITY_LIMIT];
     unsigned char closed[SHADOW_VISIBILITY_LIMIT];
     unsigned buffer_index[SHADOW_VISIBILITY_LIMIT];
 };
@@ -5831,10 +5851,12 @@ struct visibility_shadow {
 static bool shadow_visibility_pass_needed(const struct visibility_shadow *state, const u64 *words, u64 size, u64 at)
 {
     if (state->active >= 0 && !state->split) return true;
-    while (at < size) {
+    if (state->slots >= state->requested) return false;
+    u64 begin = state->pairs[state->slots].begin;
+    while (at < size && at <= begin) {
+        if (at == begin) return true;
         u64 kind = words[at] & 0xffff, len = (words[at] >> 16) & 0xffff;
         if (!len || len > size - at || kind == K_PASS || kind == K_END_PASS || kind == K_DRAIN) return false;
-        if (kind == K_VISIBILITY_SCOPE && len == 5 && words[at + 1] == 1) return true;
         at += len;
     }
     return false;
@@ -5849,23 +5871,22 @@ static void shadow_visibility_start(struct visibility_shadow *state, id<MTLRende
     }
 }
 
-static void shadow_visibility_scope(struct visibility_shadow *state, id<MTLRenderCommandEncoder> render, int buffer_index, const u64 *o)
+static void shadow_visibility_scope(struct visibility_shadow *state, id<MTLRenderCommandEncoder> render, int buffer_index, u64 at, bool begin)
 {
-    if (o[0] == 1) {
+    if (begin) {
+        if (state->slots >= state->requested || at != state->pairs[state->slots].begin) return;
         if (state->started && render) [render setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
         state->active = -1;
         state->started = false;
-        if (state->slots >= state->requested) return;
         state->active = (int)state->slots++;
-        memcpy(state->key, o + 1, sizeof state->key);
         state->split = render && buffer_index < 0;
         state->drew_direct = state->other_draw_command = false;
         shadow_visibility_start(state, render, buffer_index);
     } else {
+        if (state->active < 0 || at != state->pairs[state->active].end) return;
         if (state->started && render) {
             [render setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
-            if (state->active >= 0 && memcmp(state->key, o + 1, sizeof state->key) == 0)
-                state->closed[state->active] = state->other_draw_command ? 3 : state->drew_direct ? 2 : 1;
+            state->closed[state->active] = state->other_draw_command ? 3 : state->drew_direct ? 2 : 1;
         }
         state->active = -1;
         state->started = false;
@@ -5882,6 +5903,7 @@ static void shadow_visibility_interrupted(struct visibility_shadow *state)
 
 struct visibility_stats {
     u64 candidates, rejected, completed, without_draw, zero, nonzero, other_zero, other_nonzero, lost, failed;
+    u64 overlap, unpaired, stray_end, boundary, capacity, invalid, allocation;
 };
 
 static void shadow_visibility_report(struct visibility_stats delta)
@@ -5903,6 +5925,13 @@ static void shadow_visibility_report(struct visibility_stats delta)
     totals.other_nonzero += delta.other_nonzero;
     totals.lost += delta.lost;
     totals.failed += delta.failed;
+    totals.overlap += delta.overlap;
+    totals.unpaired += delta.unpaired;
+    totals.stray_end += delta.stray_end;
+    totals.boundary += delta.boundary;
+    totals.capacity += delta.capacity;
+    totals.invalid += delta.invalid;
+    totals.allocation += delta.allocation;
     if (now - started < 5000000000ull) { os_unfair_lock_unlock(&lock); return; }
     double seconds = (now - started) / 1e9;
     u64 first_present = start_present;
@@ -5911,8 +5940,9 @@ static void shadow_visibility_report(struct visibility_stats delta)
     started = now;
     start_present = present;
     os_unfair_lock_unlock(&lock);
-    fprintf(stderr, "victory_metal: visibility_shadow seconds=%.3f first_observed_present=%llu last_observed_present=%llu candidates=%llu rejected=%llu completed=%llu without_draw_commands=%llu direct_zero=%llu direct_nonzero=%llu other_zero=%llu other_nonzero=%llu lost=%llu failed=%llu\n",
-            seconds, first_present, present, result.candidates, result.rejected, result.completed, result.without_draw, result.zero, result.nonzero, result.other_zero, result.other_nonzero, result.lost, result.failed);
+    fprintf(stderr, "victory_metal: visibility_shadow seconds=%.3f first_observed_present=%llu last_observed_present=%llu candidates=%llu rejected=%llu completed=%llu without_draw_commands=%llu direct_zero=%llu direct_nonzero=%llu other_zero=%llu other_nonzero=%llu lost=%llu failed=%llu rejected_overlap=%llu rejected_unpaired=%llu stray_end=%llu rejected_boundary=%llu rejected_capacity=%llu rejected_invalid=%llu rejected_allocation=%llu\n",
+            seconds, first_present, present, result.candidates, result.rejected, result.completed, result.without_draw, result.zero, result.nonzero, result.other_zero, result.other_nonzero, result.lost, result.failed,
+            result.overlap, result.unpaired, result.stray_end, result.boundary, result.capacity, result.invalid, result.allocation);
 }
 
 static void shadow_visibility_completed(struct visibility_shadow *state, NSArray<id<MTLBuffer>> *buffers, bool completed)
@@ -9537,17 +9567,25 @@ static NTSTATUS submit(void *p)
         int visibility_buffer_index = -1;
         struct visibility_shadow *visibility = NULL;
         if (shadow_visibility_enabled) {
-            struct visibility_plan plan = shadow_visibility_plan(w, a->words);
-            if (plan.pairs && !plan.rejected) {
+            struct visibility_plan plan = {0};
+            shadow_visibility_plan(&plan, w, a->words);
+            if (plan.selected) {
                 visibility = calloc(1, sizeof *visibility);
                 if (visibility) {
                     visibility->active = -1;
-                    visibility->requested = plan.pairs;
+                    visibility->requested = plan.selected;
+                    memcpy(visibility->pairs, plan.pairs, plan.selected * sizeof *plan.pairs);
                     visibility_buffers = [NSMutableArray new];
                 }
             }
-            if (plan.pairs && !visibility)
-                shadow_visibility_report((struct visibility_stats){ .candidates = plan.pairs, .rejected = plan.pairs });
+            unsigned rejected = plan.candidates - (visibility ? plan.selected : 0);
+            if (rejected || plan.stray_end) {
+                shadow_visibility_report((struct visibility_stats){
+                    .candidates = rejected, .rejected = rejected, .overlap = plan.overlap, .unpaired = plan.unpaired,
+                    .stray_end = plan.stray_end, .boundary = plan.boundary, .capacity = plan.capacity,
+                    .invalid = plan.invalid, .allocation = visibility ? 0 : plan.selected,
+                });
+            }
         }
         rf_enc_in_cb = 0;  // VICTORY_METAL_RELAX_FENCE: =1 relaxes nothing across command buffers (rf_begin's `known`)
         if (rf_on() < 2) rf_last_kind = -1;
@@ -9968,7 +10006,7 @@ static NTSTATUS submit(void *p)
             const u64 *o = w + at + 1;
             if (kind == K_VISIBILITY_SCOPE) {
                 if (len != 5) { ok = 0; break; }
-                if (visibility) shadow_visibility_scope(visibility, render, visibility_buffer_index, o);
+                if (visibility) shadow_visibility_scope(visibility, render, visibility_buffer_index, at, o[0] == 1);
                 at += len;
                 continue;
             }
