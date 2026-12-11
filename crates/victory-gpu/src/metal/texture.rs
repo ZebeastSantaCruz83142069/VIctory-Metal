@@ -244,23 +244,20 @@ static BY_MEMORY: Mutex<Option<HashMap<usize, Vec<(MemoryKey, u64)>>>> = Mutex::
 /// alive until overwritten or finished, and `Drop` defers Metal handle release
 /// via `memory::bury`.
 pub(crate) fn forget_at(memory: u64) {
-    let keys = {
-        let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-        by.as_mut().and_then(|m| m.remove(&(memory as usize)))
-    };
-    let Some(keys) = keys else {
-        return;
-    };
-    let mut kept = Vec::new();
     let mut evicted = Vec::new();
     {
+        // Match insertion and eviction's lock order. The table and index must
+        // change together so a replacement cannot be removed or unindexed.
         let mut map = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+        let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(keys) = by.as_mut().and_then(|m| m.remove(&(memory as usize))) else {
+            return;
+        };
+        let mut kept = Vec::new();
         if let Some(m) = map.as_mut() {
             let resetting = in_frame_reset();
             for k in keys {
                 if let Some(t) = m.get(&k).filter(|t| t.target) {
-                    // The title let go of its last resource here while its frame reset ran: one of the
-                    // targets the reset makes again ([`evict_dead_targets`]).
                     if resetting {
                         t.reset_orphan.store(true, Ordering::Relaxed);
                     }
@@ -271,10 +268,9 @@ pub(crate) fn forget_at(memory: u64) {
                 }
             }
         }
-    }
-    if !kept.is_empty() {
-        let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-        by.get_or_insert_with(HashMap::new).entry(memory as usize).or_default().extend(kept);
+        if !kept.is_empty() {
+            by.get_or_insert_with(HashMap::new).entry(memory as usize).or_default().extend(kept);
+        }
     }
     drop(evicted);
 }
