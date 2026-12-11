@@ -1829,6 +1829,13 @@ pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     (r.desc.dimension == BUFFER).then(|| (r.data(), r.desc.width))
 }
 
+/// The guest's heap classification for a live buffer. On this unified
+/// memory path the classification alone does not identify the consumer.
+#[cfg(windows)]
+pub(crate) fn buffer_heap_kind(this: This) -> u32 {
+    resource(this).heap.kind
+}
+
 impl Resource {
     /// Its host texture, made the first time it is asked for: a list uses
     /// the texture, a heap slot views it, a copy or upload reaches it. Most
@@ -3126,10 +3133,37 @@ extern "system" fn resource_release(this: This) -> u32 {
 /// `out` only asks for residency.
 extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
     if !out.is_null() {
+        let r = resource(this);
         // SAFETY: checked non-null; the title passes room for a pointer.
-        unsafe { out.write(resource(this).data()) };
+        unsafe { out.write(r.data()) };
+        #[cfg(windows)]
+        if _sub == 0 && r.desc.dimension == BUFFER && crate::query::metal_census::consumers::on() {
+            note_query_map(r, _read);
+        }
     }
     S_OK
+}
+
+#[cfg(windows)]
+fn note_query_map(r: &Resource, read: *const c_void) {
+    use crate::query::metal_census::consumers::{self, Region};
+    let len = r.desc.width;
+    let (start, end) = if read.is_null() {
+        (0, len)
+    } else {
+        let mut bytes = [0; 2 * size_of::<usize>()];
+        if !crate::host::read_into(read.cast(), &mut bytes) {
+            return;
+        }
+        let (first, second) = bytes.split_at(size_of::<usize>());
+        (
+            usize::from_le_bytes(first.try_into().unwrap()) as u64,
+            usize::from_le_bytes(second.try_into().unwrap()) as u64,
+        )
+    };
+    if let Some(region) = Region::buffer(r.data() as u64, len, start, end.saturating_sub(start)) {
+        consumers::mapped(region, crate::frame::current());
+    }
 }
 extern "system" fn unmap(_: This, _sub: u32, _written: *const c_void) {}
 extern "system" fn resource_desc(this: This, out: *mut ResourceDesc) {

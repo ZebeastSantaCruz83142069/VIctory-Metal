@@ -1020,6 +1020,48 @@ impl Stream {
         &self.words
     }
 
+    /// Explicit buffer reads for the guest query census. Fixups name title
+    /// addresses and the submitted words identify surviving native operands.
+    pub(crate) fn visibility_query_inputs(
+        &self,
+        words: &[u64],
+        mut visit: impl FnMut(usize, crate::query::metal_census::consumers::Use, crate::query::metal_census::consumers::Region),
+    ) {
+        use crate::query::metal_census::consumers::{Region, Use};
+        let mut places = self.fixups.iter().filter_map(|f| match f.fix {
+            Fix::Place { handle, .. } => Some((handle, f)),
+            _ => None,
+        }).peekable();
+        let mut command = 0;
+        while let Some(&header) = words.get(command) {
+            let len = ((header >> 16) & 0xffff) as usize;
+            let kind = header as u16;
+            let end = command + len;
+            if len == 0 || end > words.len() {
+                return;
+            }
+            while let Some(&(handle, fix)) = places.peek() {
+                if handle >= end {
+                    break;
+                }
+                places.next();
+                if handle <= command || words[handle] == 0 {
+                    continue;
+                }
+                let usage = match (kind, len, handle - command) {
+                    (k, 6, 1) if k == Kind::Copy as u16 && words[command + 3] != 0 => Use::BufferCopy,
+                    (k, 17, 2) if k == Kind::Indirect as u16 => Use::IndirectRecords,
+                    (k, 17, 6) if k == Kind::Indirect as u16 => Use::IndirectCount,
+                    _ => continue,
+                };
+                if let Some(region) = Region::new(fix.va, fix.len) {
+                    visit(command, usage, region);
+                }
+            }
+            command = end;
+        }
+    }
+
     /// The words, with the argument addresses written in: valid while
     /// `self` lives unchanged (its buffers do not move when it does).
     pub(crate) fn sealed(&mut self) -> &[u64] {

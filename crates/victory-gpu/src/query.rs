@@ -6,6 +6,9 @@
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUERY_HEAP, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
+#[cfg(windows)]
+pub(crate) mod metal_census;
+
 const HEAP_IIDS: [Iid; 4] = [
     guid(
         0x0d9658ae,

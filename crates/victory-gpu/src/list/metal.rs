@@ -161,6 +161,9 @@ pub(crate) struct Segment {
     pub(crate) waits: Vec<ValueWait>,
     /// Bottom-of-pipe writes and query values, stored once the GPU has run it.
     pub(crate) after: Vec<(u64, Written, usize)>,
+    /// Optional recording metadata for the guest visibility-query census.
+    pub(crate) query_trace: Option<Box<crate::query::metal_census::consumers::SegmentTrace>>,
+    pub(crate) query_recording: u64,
     /// Depth/stencil textures used in this segment, synced at submission in order.
     pub(crate) twin_uses: Vec<TwinUse>,
     /// What its commands name, kept alive until then.
@@ -315,6 +318,7 @@ pub(crate) struct Recording {
     /// Segments closed before the current one (cut at waits), in order.
     done: Vec<Arc<Segment>>,
     current: Segment,
+    query_recording: u64,
     /// The root views the last [`Recording::arguments`] put in its bytes.
     arg_fixes: ArgFixes,
     pipeline: usize,
@@ -1043,6 +1047,12 @@ impl Recording {
         segment.twin_uses = self.twin_uses.drain().map(|(_, u)| u).collect();
         segment.uploads = uploads;
         segment.stream.sealed();
+        if crate::query::metal_census::consumers::on() {
+            if self.query_recording == 0 {
+                self.query_recording = crate::query::metal_census::consumers::id();
+            }
+            segment.query_recording = self.query_recording;
+        }
         self.done.push(Arc::new(segment));
     }
 
@@ -4805,8 +4815,27 @@ extern "system" fn wait64(this: This, address: u64, comparison: u32, reference: 
     wait(this, ValueWait { address, bytes: 8, comparison, reference, mask: u64::MAX });
 }
 
+extern "system" fn begin_query(_: This, _heap: This, kind: u32, _index: u32) {
+    crate::query::metal_census::begin(kind);
+}
+
+extern "system" fn end_query(_: This, _heap: This, kind: u32, _index: u32) {
+    crate::query::metal_census::end(kind);
+}
+
 extern "system" fn resolve_queries(this: This, _heap: This, kind: u32, _first: u32, count: u32, buffer: This, offset: u64) {
-    let Some((at, len)) = crate::resource::buffer_bytes(buffer) else { return };
+    let destination = crate::resource::buffer_bytes(buffer);
+    crate::query::metal_census::resolve(kind, count, buffer, offset, destination);
+    let Some((at, len)) = destination else { return };
+    use crate::query::metal_census::consumers::{self, Region};
+    if kind <= 1 && offset.is_multiple_of(8) && consumers::on()
+        && let Some(region) = Region::buffer(at as u64, len, offset, u64::from(count) * 8)
+    {
+        with_state(this, |r| {
+            let word = r.current.stream.words().len();
+            r.current.query_trace.get_or_insert_with(Box::default).resolve(word, region, buffer as usize, at as u64);
+        });
+    }
     // As the D3D12 path: occlusion counts pass (1 << 20), binary ones 1,
     // timestamps the clock, statistics zero.
     let (what, bytes) = super::query_value(kind);
@@ -4821,9 +4850,25 @@ extern "system" fn resolve_queries(this: This, _heap: This, kind: u32, _first: u
     }
 }
 
+/// Check the payload of the existing unsupported list slot. The generic
+/// fallback still returns the same HRESULT and performs no predication.
+pub(crate) fn note_predicate_shaped_slot(this: This, buffer: This, offset: u64, operation: usize) {
+    use crate::query::metal_census::consumers;
+    if this.is_null() || buffer.is_null() || operation > 1 || !offset.is_multiple_of(8)
+        || !consumers::on() || !crate::metal::on()
+    {
+        return;
+    }
+    // The Xbox method signature is unverified. Keep its argument as an
+    // opaque value and compare it to known ResolveQueryData buffer objects.
+    with_state(this, |r| {
+        r.current.query_trace.get_or_insert_with(Box::default).predicate_slot(buffer as usize, offset);
+    });
+}
+
 /// The Metal method table: [`super::list_table`]'s, with these in their slots.
 pub(super) const fn table(newer: bool) -> [*const (); 160] {
-    const METHODS: [(usize, *const ()); 44] = [
+    const METHODS: [(usize, *const ()); 46] = [
         (9, close as *const ()),
         (10, reset as *const ()),
         (12, draw as *const ()),
@@ -4840,6 +4885,8 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
         (24, stencil_ref as *const ()),
         (25, set_pipeline as *const ()),
         (26, barrier as *const ()),
+        (28, begin_query as *const ()),
+        (29, end_query as *const ()),
         (30, resolve_queries as *const ()),
         (32, heaps as *const ()),
         (35, compute_table as *const ()),

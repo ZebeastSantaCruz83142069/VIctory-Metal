@@ -330,6 +330,7 @@ pub(crate) fn present(
     let Some(m) = super::metal() else {
         return;
     };
+    crate::query::metal_census::present(frame);
     present_ahead(m);
     if !m.has_layer() || frame.is_multiple_of(super::REFIT) {
         let snapshot = if super::gamemv::enabled() {
@@ -528,6 +529,8 @@ fn pump(s: &mut State) -> u32 {
     let State { held, .. } = s;
     let fence = |f: usize| pending_fence_value(f);
     let submit_chunk = |items: Vec<(Arc<Segment>, bool)>| {
+        use crate::query::metal_census::consumers as query_consumers;
+        let query_batch = if query_consumers::on() { query_consumers::id() } else { 0 };
         let may_borrow = items.len() == 1 && borrow_stream();
         let mut recorded = None;
         let mut batch_words: Vec<u64> = Vec::new();
@@ -543,6 +546,15 @@ fn pump(s: &mut State) -> u32 {
         // `VICTORY_METAL_PUMP_WRAP_CACHE`; dropped before `_building`.
         let _wrap_cache = super::memory::pump_wrap_cache().then(super::memory::WrapCacheGuard::enter);
         for (segment, need_barrier) in items {
+            let note_query_consumers = |words: &[u64]| {
+                if query_batch != 0 {
+                    query_consumers::submitted(
+                        query_batch, segment.query_recording,
+                        segment.title_queue.load(Ordering::Relaxed), crate::frame::current(),
+                        segment.query_trace.as_deref(), &segment.stream, words,
+                    );
+                }
+            };
             o.writes.extend_from_slice(&segment.after);
             let has_commands = !segment.stream.is_empty();
             if step_barrier(any_commands, &mut pending_barrier, need_barrier, has_commands) {
@@ -596,6 +608,7 @@ fn pump(s: &mut State) -> u32 {
                 };
                 segment.expand_rects();
                 let words = resolved.as_ref().map_or_else(|| segment.stream.words(), |(w, _)| w.as_slice());
+                note_query_consumers(words);
                 if segment.framegen_taps.is_empty() {
                     if may_borrow && batch_words.is_empty() && resolved.is_none() {
                         recorded = Some(segment.clone());
@@ -609,6 +622,8 @@ fn pump(s: &mut State) -> u32 {
                     keep_bytes.push(b);
                 }
                 any_commands = true;
+            } else {
+                note_query_consumers(&[]);
             }
             o.segments.push(segment);
         }
