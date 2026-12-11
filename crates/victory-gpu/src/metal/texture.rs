@@ -33,6 +33,8 @@ use super::{Handle, Object, Stream, TextureArgs, ViewArgs};
 use crate::object::This;
 use crate::resource::{MemoryKey, ResourceDesc};
 
+mod eviction_sweep;
+
 /// `D3D12_RESOURCE_FLAGS` the texture's uses come from.
 const RENDER_TARGET: u32 = 1;
 const DEPTH_FLAG: u32 = 2;
@@ -622,6 +624,7 @@ fn evict_stale_pool() {
 /// hold the pass back: the longest unused go until what was let go covers
 /// the excess, whatever the sum of the unused.
 pub(crate) fn evict_unused(frame: u64) {
+    let mut sweep = eviction_sweep::Sweep::start(frame);
     tidy_prepared(frame);
     evict_dead_targets(frame);
     evict_stale_pool();
@@ -639,6 +642,9 @@ pub(crate) fn evict_unused(frame: u64) {
     let (live_b, unused_b, mut cands) = {
         let map = TEXTURES.read().unwrap_or_else(|e| e.into_inner());
         let Some(m) = map.as_ref() else { return };
+        if let Some(sweep) = &mut sweep {
+            sweep.counts.examined = m.len() as u64;
+        }
         let (mut lb, mut ub) = (0u64, 0u64);
         let mut cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
         for (&k, t) in m {
@@ -657,6 +663,11 @@ pub(crate) fn evict_unused(frame: u64) {
         }
         (lb, ub, cands)
     };
+    if let Some(sweep) = &mut sweep {
+        sweep.counts.examined_bytes = live_b + unused_b;
+        sweep.counts.eligible = cands.len() as u64;
+        sweep.counts.eligible_bytes = cands.iter().map(|&(_, _, _, bytes)| bytes).sum();
+    }
     if std::env::var_os("VICTORY_METAL_MEMLOG").is_some() && frame.is_multiple_of(60) {
         tracing::info!(frame, live_mb = live_b >> 20, unused_mb = unused_b >> 20, cold = cands.len(), "metal textures: live slots / unused (evict_unused)");
         if view_levels() {
@@ -726,9 +737,18 @@ pub(crate) fn evict_unused(frame: u64) {
                 }
             }
         }
+        let removed_bytes = if stats || sweep.is_some() {
+            evicted.iter().map(|t| t.est_bytes).sum::<u64>()
+        } else {
+            0
+        };
+        if let Some(sweep) = &mut sweep {
+            sweep.counts.removed = evicted.len() as u64;
+            sweep.counts.removed_bytes = removed_bytes;
+        }
         if stats && !evicted.is_empty() {
             EVICT_COUNTS[0].fetch_add(evicted.len() as u64, Ordering::Relaxed);
-            EVICT_COUNTS[1].fetch_add(evicted.iter().map(|t| t.est_bytes).sum::<u64>(), Ordering::Relaxed);
+            EVICT_COUNTS[1].fetch_add(removed_bytes, Ordering::Relaxed);
             let mut ev = EVICTED_KEYS.lock().unwrap_or_else(|e| e.into_inner());
             let m = ev.get_or_insert_with(HashMap::new);
             for (_, k) in &by_remove {

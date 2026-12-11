@@ -20,6 +20,8 @@ use std::sync::{Mutex, RwLock};
 
 use super::Handle;
 
+mod release_timing;
+
 /// One wrapped range.
 #[derive(Debug)]
 pub(crate) struct Wrap {
@@ -1521,6 +1523,8 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
     if popped.is_empty() {
         return;
     }
+    let timing = release_timing::start();
+    let popped_count = popped.len();
     let mut objects = Vec::new();
     let mut memories = Vec::new();
     for item in popped {
@@ -1543,12 +1547,22 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
             }
         });
     }
+    let handles = objects.len();
+    let mappings = memories.len();
+    let handles_start_us = timing.as_ref().map_or(0, |_| release_timing::now_us());
     for handle in objects {
         m.release(handle);
     }
+    let handles_done_us = timing.as_ref().map_or(0, |_| release_timing::now_us());
     for at in memories {
         // SAFETY: memory of ours, no longer read.
         unsafe { windows_sys::Win32::System::Memory::VirtualFree(at as *mut _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
+    }
+    if let Some(timing) = timing {
+        timing.finish(release_timing::Released {
+            frame, finished_frame: finished, done_serial: done, handles, mappings,
+            pinned: popped_count - handles - mappings, handles_start_us, handles_done_us,
+        });
     }
 }
 
