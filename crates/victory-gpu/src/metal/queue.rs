@@ -546,7 +546,7 @@ fn pump(s: &mut State) -> u32 {
         // `VICTORY_METAL_PUMP_WRAP_CACHE`; dropped before `_building`.
         let _wrap_cache = super::memory::pump_wrap_cache().then(super::memory::WrapCacheGuard::enter);
         for (segment, need_barrier) in items {
-            let mut note_query_consumers = |words: &[u64]| {
+            let note_query_consumers = |words: &[u64]| {
                 if query_batch != 0 {
                     query_consumers::submitted(
                         query_batch, segment.query_recording,
