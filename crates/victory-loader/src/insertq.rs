@@ -2,7 +2,7 @@
 //!
 //! Console CPUs are Zen 2, which has SSE4a; Rosetta does not, so each
 //! `insertq` traps and the crash handler's `sse4a` does its job: an
-//! exception under Wine on Rosetta per instruction. Grand Theft Auto VI
+//! exception under Wine on Rosetta per instruction. The title
 //! runs one of them about 2,000 times a second in the world.
 //!
 //! `insertq xmm1, xmm2, imm8 (length), imm8 (index)` (`f2 [rex] 0f 78 /r ib
@@ -26,9 +26,10 @@
 //!
 //! The high quadword of `xmm1` is left as it was, as the handler does (the
 //! instruction leaves it undefined).
+use std::sync::Mutex;
 use victory_pe::{ImageInfo, layout::section_flags::MEM_EXECUTE};
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-use windows_sys::Win32::System::Memory::{MEM_RELEASE, PAGE_EXECUTE_READ, VirtualFree, VirtualProtect};
+use windows_sys::Win32::System::Memory::{MEM_RELEASE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualFree, VirtualProtect};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 /// Room for each site's two masks (32 bytes, 16-byte aligned) and code.
@@ -38,8 +39,8 @@ const MASKS: usize = 32;
 /// An `insertq` with immediates: its length in bytes, the destination and
 /// source registers, and its length and index fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Insertq {
-    len: usize,
+pub(crate) struct Insertq {
+    pub(crate) len: usize,
     dst: u8,
     src: u8,
     bits: u8,
@@ -47,7 +48,7 @@ struct Insertq {
 }
 
 /// The `insertq` that starts `code`, if one does.
-fn decode(code: &[u8]) -> Option<Insertq> {
+pub(crate) fn decode(code: &[u8]) -> Option<Insertq> {
     let (rex, at) = match *code.get(1)? {
         b @ 0x40..=0x4f => (b, 2),
         _ => (0, 1),
@@ -177,6 +178,46 @@ unsafe fn install(base: usize, image_size: usize, sites: &[u32]) -> usize {
         unsafe { VirtualFree(pool.cast(), 0, MEM_RELEASE) };
     }
     patched
+}
+
+/// Translations made where an `insertq` traps (`crate::rewrite`) are made in pools of this many bytes.
+const POOL: usize = 0x1_0000;
+
+/// Pools of translations: where each starts and the bytes it has used.
+static POOLS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// Translates `i`, the `insertq` at `site`, into code within a jump's reach
+/// of it; where that code starts.
+pub(crate) fn translate(site: usize, i: Insertq) -> Option<u64> {
+    let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
+    let room = |&(start, used): &(usize, usize)| start.abs_diff(site) < (1 << 31) - POOL && used + SLOT <= POOL;
+    let index = match pools.iter().position(room) {
+        Some(index) => index,
+        None => {
+            let start = crate::tls::near_image(site & !(POOL - 1), POOL, POOL).ok()?;
+            // SAFETY: our fresh pool; executable before any jump to it.
+            if unsafe { VirtualProtect(start.cast(), POOL, PAGE_EXECUTE_READ, &mut 0) } == 0 {
+                return None;
+            }
+            pools.push((start as usize, 0));
+            pools.len() - 1
+        }
+    };
+    let (start, used) = &mut pools[index];
+    let slot = *start + *used;
+    let code = emit(i, slot as u64, (site + i.len) as u64)?;
+    // SAFETY: a slot of our pool no code jumps to yet; other slots stay
+    // executable while it is written.
+    unsafe {
+        if VirtualProtect(slot as *const _, SLOT, PAGE_EXECUTE_READWRITE, &mut 0) == 0 {
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(code.as_ptr(), slot as *mut u8, code.len());
+        VirtualProtect(slot as *const _, SLOT, PAGE_EXECUTE_READ, &mut 0);
+        FlushInstructionCache(GetCurrentProcess(), slot as *const _, SLOT);
+    }
+    *used += SLOT;
+    Some((slot + MASKS) as u64)
 }
 
 #[cfg(test)]

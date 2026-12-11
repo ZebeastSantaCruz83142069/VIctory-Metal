@@ -1,5 +1,5 @@
 //! Indirect execution on the native side ([`victory_metal_proto::Cmd::ClampIndirect`]):
-//! the title's records bounded on the GPU before Metal reads them, as
+//! The title's records bounded on the GPU before Metal reads them, as
 //! VIctory's own clamp does on the D3D12 path (`victory-gpu`'s
 //! `indirect-clamp.hlsl`, the same bounds), by a kernel Metal compiles at
 //! run time (no toolchain). Metal's indirect argument layouts are D3D12's

@@ -15,7 +15,7 @@
 //! slots, `=1`: 4) a submission that may mark takes a marks slot in turn
 //! and is given without waiting for an earlier one's look. The bitmaps
 //! stay where the lists bind them (a root UAV recorded with each draw on
-//! the title's threads, before the submission is known, so it cannot point
+//! The title's threads, before the submission is known, so it cannot point
 //! elsewhere per flight). Instead the submission's lists are followed, in
 //! an `ExecuteCommandLists` of their own, by the slot's tail: the bitmaps'
 //! written pages copied into the slot's two buffers, then zeroed (the read

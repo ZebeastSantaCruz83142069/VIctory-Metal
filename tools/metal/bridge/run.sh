@@ -12,8 +12,8 @@ DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer} xcrun
 TD=$(cargo metadata --format-version 1 --no-deps | /usr/bin/plutil -extract target_directory raw -o - -)
 HOST="$TD/x86_64-apple-darwin/release/libvictory_metal_host.dylib"
 EXE="$TD/x86_64-pc-windows-gnullvm/release/examples/bridge_smoke.exe"
-WINE=${WINE:-$HOME/VIctory-macOS/target/wine-cx/bin/wine}
-export WINEPREFIX=${WINEPREFIX:-$HOME/VIctory-macOS/target/wineprefix-play}
+WINE=${WINE:-$ROOT/target/wine-cx/bin/wine}
+export WINEPREFIX=${WINEPREFIX:-$ROOT/target/wineprefix-play}
 export WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d"
 export VICTORY_METAL_BOX="$OUT/box.txt"; rm -f "$OUT"/box.*
 /usr/bin/caffeinate -dim /usr/bin/env DYLD_INSERT_LIBRARIES="$HOST" "$WINE" "$EXE" "Z:${OUT//\//\\}\\bridge.metallib"

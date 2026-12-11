@@ -33,8 +33,9 @@ pub(crate) enum Kind {
     Scissors = 10,
     BlendColor = 11,
     StencilRef = 12,
-    /// stage (0 vertex, 1 fragment, 2 mesh, 3 object), arguments
-    /// address, bytes, resource heap, sampler heap.
+    /// stage (0 vertex, 1 fragment, 2 mesh, 3 object, 4 the next mesh
+    /// twin's compute program: bound to no stage, [`Kind::MeshCv`]),
+    /// arguments address, bytes, resource heap, sampler heap.
     Args = 13,
     /// primitive, vertex start, vertex count, instances, base instance.
     Draw = 14,
@@ -63,7 +64,72 @@ pub(crate) enum Kind {
     ClearUav = 25,
     /// GPU-side rectangle-list vertex expansion for an indirect non-indexed draw.
     ExpandRectsIndirect = 26,
+    /// A bilinear upscale of one texture into another.
+    SpatialUpscale = 27,
+    /// A MetalFX temporal (or spatial) upscale: colour, depth, motion, exposure, reactive mask,
+    /// output, the sizes, jitter, motion-vector scale, pre-exposure and sharpness, flags.
+    TemporalUpscale = 28,
+    /// `VICTORY_METAL_RT`: builds a Metal bottom-level structure ([`Stream::build_bottom`]).
+    BuildBottom = 29,
+    /// `VICTORY_METAL_RT`: builds a Metal top-level structure of indirect instances ([`Stream::build_top`]).
+    BuildTop = 30,
+    /// `VICTORY_METAL_RT_VIEW`: traces the map of a top level into the bridge's view texture ([`Stream::rt_view`]).
+    RtView = 31,
+    /// `VICTORY_METAL_RT_DECODE`: decodes a console input format for the build that follows ([`Stream::rt_decode`]).
+    RtDecode = 32,
+    /// `VICTORY_METAL_RT_POSITIONS_MB`: copies a geometry's triangles' positions into the pool ([`Stream::rt_positions`]).
+    RtPositions = 33,
+    /// `VICTORY_METAL_RT_COPY`: copies a Metal structure into another, compacted or not ([`Stream::rt_copy`]).
+    RtCopy = 34,
+    /// `VICTORY_METAL_RT_COMPACT`: writes a structure's compacted size into a buffer ([`Stream::rt_size`]).
+    RtSize = 35,
+    /// `VICTORY_DRAIN_BEFORE`: the command buffer is committed here; with 1, the encoding thread
+    /// waits until the GPU has run it ([`Stream::drain`]).
+    Drain = 42,
+    // 27-42 are WinMac's commands; ours follow them (as in `metal-bridge.sh`).
+    /// `VICTORY_METAL_QUEUE_CHAINS`: the commands after it are a title queue's (chain index, D3D12 list type,
+    /// flags); written by `metal::queue` between segments, never recorded into a list.
+    Chain = 43,
+    /// `VICTORY_METAL_MESH_CV`: the mesh ExecuteIndirect right after it may
+    /// run as its pipeline's twin ([`Stream::mesh_cv`]): compute pipeline,
+    /// vertex + pixel pipeline, threads per group, bytes per group, vertices
+    /// per group, byte of the output address in the compute arguments (the
+    /// stage 4 [`Kind::Args`] before it).
+    MeshCv = 44,
+    /// `VICTORY_METAL_MESH_MERGE=1`: the mesh ExecuteIndirect right after it
+    /// may be drawn with its neighbours as one draw of the pipeline's merged
+    /// twin ([`Stream::mesh_merge`]): twin pipeline, bytes of user data in the
+    /// mesh and pixel stages' arguments, and the byte in each stage's twin
+    /// arguments where the merge table's address goes (`u32::MAX`: none).
+    MeshMerge = 45,
+    /// Diagnostic begin/end of an occlusion scope, recording, heap and index.
+    VisibilityScope = 46,
 }
+
+/// The pass of [`Stream::rt_decode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RtPass {
+    /// Index format 53 as 16-bit indices: 12 bytes a pair of triangles.
+    Indices = 0,
+    /// Vertex format 16 as packed float3: 12 bytes a vertex.
+    Positions = 1,
+}
+
+/// One geometry of a bottom level as the library reads it ([`Stream::build_bottom`]): vertex
+/// buffer, offset, stride, `MTLAttributeFormat`, index buffer, offset, index type (0 none, 1
+/// 16-bit, 2 32-bit), triangles, opaque, transform buffer (0: none), its offset (48 bytes,
+/// row-major), the bytes the build reads of the vertex buffer from its offset, and of the
+/// index buffer (the library builds a geometry whose buffer is shorter with no triangle).
+pub(crate) type RtGeometry = [u64; 13];
+
+/// Operands of a bottom level's build ahead of its geometries ([`Stream::build_bottom`]).
+pub(crate) const RT_BOTTOM_HEAD: usize = 5;
+/// The operands of a positions' copy ahead of its geometry's words.
+pub(crate) const RT_POSITIONS_HEAD: usize = 6;
+/// [`Stream::build_bottom`]'s usage bit for a refit where the structure stands (the library's `RT_REFIT`).
+pub(crate) const RT_REFIT: u64 = 0x100;
+/// Words of a geometry.
+pub(crate) const RT_GEOMETRY: usize = 13;
 
 /// What an indirect execution runs per record ([`Stream::indirect`]).
 pub(crate) enum Indirect<'a> {
@@ -72,6 +138,10 @@ pub(crate) enum Indirect<'a> {
     Dispatch { pipeline: Handle, threads: [u64; 3], heaps: (Handle, Handle), arguments: &'a [u8] },
     Mesh { threads: [u64; 3] },
     Geometry { sizes: GeometrySizes, indices: Option<GeometryIndices> },
+    /// Non-indexed `RECTANGLE_LIST` drawn through a native 6-vertex-per-rect
+    /// vertex shader (`VICTORY_METAL_RECT_VS=1`): clamp converts `count` (3/rect)
+    /// to `(count / 3) * 6` and `start` to `(start / 3) * 6`, drawn as triangles.
+    RectDraw,
 }
 
 /// A render pass attachment: texture, mip level, array slice, load (0 load,
@@ -104,6 +174,9 @@ pub(crate) enum RenderStage {
     Mesh = 2,
     /// A geometry pipeline's vertex program (the converter's emulation).
     Object = 3,
+    /// `VICTORY_METAL_MESH_CV`: a mesh pipeline twin's compute program
+    /// ([`Kind::MeshCv`]); the bridge binds them in its own encoder.
+    CvCompute = 4,
 }
 
 /// A geometry pipeline's draw sizes (`Metal::render_pipeline`): vertices per
@@ -188,6 +261,8 @@ pub(crate) struct Stream {
 impl Stream {
     /// Encoded header word of a standalone `Kind::Barrier` command.
     pub(crate) const BARRIER_WORD: u64 = Kind::Barrier as u64 | (1u64 << 16);
+    /// Header word of a `Kind::Chain` command (three operands follow).
+    pub(crate) const CHAIN_WORD: u64 = Kind::Chain as u64 | (4u64 << 16);
 
     fn push(&mut self, kind: Kind, operands: &[u64]) {
         self.last_barrier = matches!(kind, Kind::Barrier);
@@ -196,6 +271,130 @@ impl Stream {
         self.words.push(kind as u64 | len << 16);
         self.words.extend_from_slice(operands);
         self.commands += 1;
+    }
+
+    pub(crate) fn spatial_upscale(&mut self, src: Handle, dst: Handle, input: [u32; 2], output: [u32; 2]) {
+        self.push(Kind::SpatialUpscale, &[src, dst, input[0].into(), input[1].into(), output[0].into(), output[1].into()]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn temporal_upscale(
+        &mut self,
+        color: Handle,
+        depth: Handle,
+        motion: Handle,
+        exposure: Handle,
+        reactive: Handle,
+        dst: Handle,
+        input: [u32; 2],
+        output: [u32; 2],
+        max_render: [u32; 2],
+        jitter: [f32; 2],
+        mv_scale: [f32; 2],
+        pre_exposure: f32,
+        sharpness: f32,
+        camera: [f32; 4],
+        flags: u64,
+    ) {
+        let pack_u32 = |lo: u32, hi: u32| u64::from(lo) | (u64::from(hi) << 32);
+        let pack_f32 = |lo: f32, hi: f32| pack_u32(lo.to_bits(), hi.to_bits());
+        self.push(
+            Kind::TemporalUpscale,
+            &[
+                color,
+                depth,
+                motion,
+                exposure,
+                reactive,
+                dst,
+                pack_u32(input[0], input[1]),
+                pack_u32(output[0], output[1]),
+                pack_u32(max_render[0], max_render[1]),
+                pack_f32(jitter[0], jitter[1]),
+                pack_f32(mv_scale[0], mv_scale[1]),
+                pack_f32(pre_exposure, sharpness),
+                flags,
+                pack_f32(camera[0], camera[1]),
+                pack_f32(camera[2], camera[3]),
+            ],
+        );
+    }
+
+    /// Builds Metal structure `structure` as a bottom level of `geometries` (in their order: a
+    /// geometry's index is its place), with `scratch` bytes of the library's scratch. A
+    /// geometry's vertex buffer is operands `5 + 13 * i` and `6 + 13 * i`, its index buffer
+    /// `9 + 13 * i` and `10 + 13 * i`, for [`Stream::fix_place`]. `unmapped`: the buffer a
+    /// title address that is no longer mapped resolves to at submission (0: none); a
+    /// geometry that names it is built with no triangle.
+    pub(crate) fn build_bottom(&mut self, structure: Handle, usage: u64, scratch: u64, unmapped: Handle, geometries: &[RtGeometry]) {
+        let mut o = Vec::with_capacity(RT_BOTTOM_HEAD + RT_GEOMETRY * geometries.len());
+        o.extend([structure, usage, scratch, geometries.len() as u64, unmapped]);
+        for g in geometries {
+            o.extend_from_slice(g);
+        }
+        self.push(Kind::BuildBottom, &o);
+    }
+
+    /// Builds Metal structure `structure` as a top level of the indirect instance records at
+    /// `instances` (buffer, offset; 72 bytes each, 3x4 transforms row-major), as many as the
+    /// dword at `count` says and at most `most`.
+    pub(crate) fn build_top(&mut self, structure: Handle, usage: u64, scratch: u64, instances: (Handle, u64), count: (Handle, u64), most: u64) {
+        self.push(Kind::BuildTop, &[structure, usage, scratch, instances.0, instances.1, count.0, count.1, most]);
+    }
+
+    /// Decodes a console input format with a compute pass of the library's (`DECODE`
+    /// and `POSITIONS`), from `source` (buffer, offset: operands 1 and 2, for
+    /// [`Stream::fix_place`]) into `out` (a layer buffer, an offset on 4 bytes). `count`:
+    /// triangles or vertices. `argument`: the corner swap (indices), the vertices' stride
+    /// (positions). `most`: an index of it or more makes its triangle 0 0 0 (0: any index is kept).
+    /// `unmapped`: as for [`Stream::build_bottom`]; such a source is read as zeros.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rt_decode(&mut self, pass: RtPass, source: (Handle, u64), out: (Handle, u64), count: u32, argument: u32, most: u32, unmapped: Handle) {
+        self.push(Kind::RtDecode, &[pass as u64, source.0, source.1, out.0, out.1, u64::from(count), u64::from(argument), u64::from(most), unmapped]);
+    }
+
+    /// Copies Metal structure `from` into `to`: a clone (`to` of `from`'s size or more), or compacted
+    /// (`to` of the compacted size [`Stream::rt_size`] gave, or more).
+    pub(crate) fn rt_copy(&mut self, to: Handle, from: Handle, compact: bool) {
+        self.push(Kind::RtCopy, &[to, from, u64::from(compact)]);
+    }
+
+    /// Writes the compacted size of `structure`, built earlier on this list or before, as a dword
+    /// at `at` (a layer buffer, an offset on 4 bytes).
+    pub(crate) fn rt_size(&mut self, structure: Handle, at: (Handle, u64)) {
+        self.push(Kind::RtSize, &[structure, at.0, at.1]);
+    }
+
+    /// Copies the positions of the triangles of one geometry of a bottom level (`geometry`, its words as
+    /// [`Stream::build_bottom`] takes them: operands [`RT_POSITIONS_HEAD`] on, for [`Stream::fix_place`]) into its
+    /// copy in the positions' pool: `pool` is the pool's buffer and the copy's offset, `header` the bytes of the
+    /// copy's header, `first` the geometry's first triangle in the copy, `vertices` its vertices. `unmapped`: as
+    /// for [`Stream::build_bottom`]; such a source is read as zeros.
+    pub(crate) fn rt_positions(&mut self, pool: (Handle, u64), header: u64, first: u64, vertices: u32, unmapped: Handle, geometry: &RtGeometry) {
+        let mut o = Vec::with_capacity(RT_POSITIONS_HEAD + RT_GEOMETRY);
+        o.extend([pool.0, pool.1, header, first, u64::from(vertices), unmapped]);
+        o.extend_from_slice(geometry);
+        self.push(Kind::RtPositions, &o);
+    }
+
+    /// Traces top level `top` straight down into the library's view texture of `size` texels:
+    /// `view` is the centre's x and y, half the square's side, the z the rays start at, and the
+    /// z range the colours' brightness runs over. `counts` (buffer, offset) gets two dwords
+    /// added to: the rays that hit, and the sum of the hit instances' user IDs.
+    pub(crate) fn rt_view(&mut self, top: Handle, counts: Option<(Handle, u64)>, size: [u32; 2], view: [f32; 6]) {
+        let (buffer, offset) = counts.unwrap_or((0, 0));
+        self.push(
+            Kind::RtView,
+            &[
+                top,
+                buffer,
+                offset,
+                u64::from(size[0]) | u64::from(size[1]) << 32,
+                pair(view[0], view[1]),
+                pair(view[2], view[3]),
+                pair(view[4], view[5]),
+            ],
+        );
     }
 
     /// Copies `arguments` into the stream's bytes; their place, for a patch.
@@ -279,6 +478,7 @@ impl Stream {
                 None => (4, [sizes[0], sizes[1], sizes[2], 0, 0, 0, 0, 0]),
                 Some(i) => (5, [sizes[0], sizes[1], sizes[2], if i.wide { 2 } else { 1 }, i.address, 0, 0, 0]),
             },
+            Indirect::RectDraw => (6, [3, 0, 0, 0, 0, 0, 0, 0]),
         };
         let (count, count_at) = count.unwrap_or((0, 0));
         let words = [
@@ -416,11 +616,74 @@ impl Stream {
         self.push(Kind::StencilRef, &[u64::from(front), u64::from(back)]);
     }
 
+    /// Commits the command buffer here ([`Kind::Drain`]); `wait`: and waits for the GPU to run it.
+    pub(crate) fn drain(&mut self, wait: bool) {
+        self.push(Kind::Drain, &[u64::from(wait)]);
+    }
+
     /// One stage's root arguments (at buffer 2) and heaps (at 0 and 1).
     pub(crate) fn args(&mut self, stage: RenderStage, heaps: (Handle, Handle), arguments: &[u8]) {
         let at = self.keep(arguments);
         self.patches.push((self.words.len() + 2, at));
         self.push(Kind::Args, &[stage as u64, 0, arguments.len() as u64, heaps.0, heaps.1]);
+    }
+
+    /// `VICTORY_METAL_MESH_CV`: the next mesh ExecuteIndirect or direct mesh
+    /// draw may run as the twin `compute` + `render` ([`Kind::MeshCv`]); its
+    /// compute arguments are the stage 4 [`Kind::Args`] before this.
+    /// When `igroup_bytes != 0`, draws indexed (`drawIndexedPrimitives`) with
+    /// `vgroup_bytes` per group of vertices and `igroup_bytes` per group of
+    /// 32-bit indices; otherwise draws non-indexed using `block`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mesh_cv(
+        &mut self,
+        compute: Handle,
+        render: Handle,
+        threads: u32,
+        block: u32,
+        group_vertices: u32,
+        out_at: u32,
+        vgroup_bytes: u32,
+        igroup_bytes: u32,
+    ) {
+        let indexed_pack = u64::from(vgroup_bytes) | (u64::from(igroup_bytes) << 32);
+        self.push(
+            Kind::MeshCv,
+            &[compute, render, u64::from(threads), u64::from(block), u64::from(group_vertices), u64::from(out_at), indexed_pack],
+        );
+    }
+
+    /// `VICTORY_METAL_MESH_MERGE=1`: the next mesh ExecuteIndirect may be
+    /// merged with its neighbours ([`Kind::MeshMerge`];
+    /// `crate::pipeline::metal::MergeTwin`).
+    pub(crate) fn mesh_merge(&mut self, twin: Handle, user_bytes: [u32; 2], table_at: [u32; 2]) {
+        self.push(
+            Kind::MeshMerge,
+            &[twin, u64::from(user_bytes[0]), u64::from(user_bytes[1]), u64::from(table_at[0]), u64::from(table_at[1])],
+        );
+    }
+
+    pub(crate) fn visibility_scope(&mut self, begin: bool, recording: u64, heap: u64, index: u32) {
+        self.push(Kind::VisibilityScope, &[u64::from(begin), recording, heap, u64::from(index)]);
+    }
+
+    /// A diagnostic marker cannot make a segment with no original GPU work
+    /// require a new command buffer for its existing completion writes.
+    pub(crate) fn discard_visibility_only(&mut self) {
+        let commands = self.words.chunks_exact(5);
+        if commands.remainder().is_empty()
+            && commands.into_iter().all(|words| words[0] == (Kind::VisibilityScope as u64 | 5 << 16))
+        {
+            *self = Self::default();
+        }
+    }
+
+    /// `VICTORY_METAL_MESH_CV`: a [`Kind::MeshCv`] of compute pipeline 0: the
+    /// next mesh draw's pipeline has no twin made yet (or a refused one), so
+    /// the bridge draws no twins from the frame after this one's until a frame
+    /// without one has passed (`crate::pipeline::metal::CvDraw::Hold`).
+    pub(crate) fn mesh_cv_hold(&mut self) {
+        self.push(Kind::MeshCv, &[0; 7]);
     }
 
     /// Non-indexed draw: `MTLPrimitiveType`, first vertex, vertices,
@@ -626,6 +889,34 @@ impl Stream {
         );
     }
 
+    /// [`Stream::download`] of one plane of a depth-stencil texture: its
+    /// depth (`stencil` false, four bytes a texel for Depth32Float_Stencil8)
+    /// or its stencil (one byte), as Metal's blit options
+    /// `DepthFromDepthStencil` (1) and `StencilFromDepthStencil` (2) read
+    /// them. The option rides in a 14th operand.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn download_plane(
+        &mut self,
+        texture: Handle,
+        level: u32,
+        slice: u32,
+        origin: [u32; 3],
+        size: [u32; 3],
+        buffer: Handle,
+        offset: u64,
+        row: u64,
+        image: u64,
+        stencil: bool,
+    ) {
+        let o = origin.map(u64::from);
+        let n = size.map(u64::from);
+        let option = if stencil { 2 } else { 1 };
+        self.push(
+            Kind::Download,
+            &[texture, u64::from(level), u64::from(slice), o[0], o[1], o[2], n[0], n[1], n[2], buffer, offset, row, image, option],
+        );
+    }
+
     /// Commands recorded.
     #[cfg(test)]
     pub(crate) fn commands(&self) -> usize {
@@ -746,6 +1037,48 @@ impl Stream {
         &self.words
     }
 
+    /// Explicit buffer reads for the guest query census. Fixups name title
+    /// addresses and the submitted words identify surviving native operands.
+    pub(crate) fn visibility_query_inputs(
+        &self,
+        words: &[u64],
+        mut visit: impl FnMut(usize, crate::query::metal_census::consumers::Use, crate::query::metal_census::consumers::Region),
+    ) {
+        use crate::query::metal_census::consumers::{Region, Use};
+        let mut places = self.fixups.iter().filter_map(|f| match f.fix {
+            Fix::Place { handle, .. } => Some((handle, f)),
+            _ => None,
+        }).peekable();
+        let mut command = 0;
+        while let Some(&header) = words.get(command) {
+            let len = ((header >> 16) & 0xffff) as usize;
+            let kind = header as u16;
+            let end = command + len;
+            if len == 0 || end > words.len() {
+                return;
+            }
+            while let Some(&(handle, fix)) = places.peek() {
+                if handle >= end {
+                    break;
+                }
+                places.next();
+                if handle <= command || words[handle] == 0 {
+                    continue;
+                }
+                let usage = match (kind, len, handle - command) {
+                    (k, 6, 1) if k == Kind::Copy as u16 && words[command + 3] != 0 => Use::BufferCopy,
+                    (k, 17, 2) if k == Kind::Indirect as u16 => Use::IndirectRecords,
+                    (k, 17, 6) if k == Kind::Indirect as u16 => Use::IndirectCount,
+                    _ => continue,
+                };
+                if let Some(region) = Region::new(fix.va, fix.len) {
+                    visit(command, usage, region);
+                }
+            }
+            command = end;
+        }
+    }
+
     /// The words, with the argument addresses written in: valid while
     /// `self` lives unchanged (its buffers do not move when it does).
     pub(crate) fn sealed(&mut self) -> &[u64] {
@@ -836,5 +1169,33 @@ mod tests {
         // SAFETY: the sealed address points at the stream's own bytes.
         let copied = unsafe { std::slice::from_raw_parts(w[9] as *const u8, 20) };
         assert_eq!(copied, &[1u8; 20]);
+    }
+
+    #[test]
+    fn structure_builds_are_framed_with_their_geometries_and_fix_ups() {
+        // A bottom level of two geometries, a top level, the view.
+        let mut s = Stream::default();
+        let g: RtGeometry = [7, 16, 12, 30, 8, 4, 1, 2, 1, 0, 0, 36, 12];
+        s.build_bottom(40, 0, 4096, 77, &[g, [9; 13]]);
+        s.fix_place(RT_BOTTOM_HEAD + RT_GEOMETRY, RT_BOTTOM_HEAD + RT_GEOMETRY + 1, 0x5000, 64);
+        s.build_top(41, 2, 512, (50, 128), (50, 64), 3);
+        s.rt_view(41, None, [384, 256], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        let w = s.words();
+        assert_eq!(w[0], 29 | 32 << 16);
+        assert_eq!(&w[1..6], &[40, 0, 4096, 2, 77]);
+        assert_eq!(&w[6..19], &g);
+        assert_eq!(s.fixups[0].fix, Fix::Place { handle: 19, offset: 20 }, "the second geometry's vertex buffer");
+        assert_eq!(w[32], 30 | 9 << 16);
+        assert_eq!(&w[33..41], &[41, 2, 512, 50, 128, 50, 64, 3]);
+        assert_eq!(w[41], 31 | 8 << 16);
+        assert_eq!(w[45], 384 | 256 << 32);
+        assert_eq!(w[46], u64::from(1.0f32.to_bits()) | u64::from(2.0f32.to_bits()) << 32);
+        // A decode pass: its source is title memory, fixed up as a build's buffers are.
+        s.rt_decode(RtPass::Positions, (7, 48), (60, 256), 100, 8, 0, 77);
+        s.fix_place(1, 2, 0x6000, 832);
+        let w = s.words();
+        assert_eq!(w[49], 32 | 10 << 16);
+        assert_eq!(&w[50..59], &[1, 7, 48, 60, 256, 100, 8, 0, 77]);
+        assert_eq!(s.fixups[1].fix, Fix::Place { handle: 51, offset: 52 }, "the pass's source");
     }
 }

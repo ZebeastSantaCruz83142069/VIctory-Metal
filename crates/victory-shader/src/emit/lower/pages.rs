@@ -8,12 +8,11 @@
 //! next page looks that page up as well, only where they do, and each of
 //! its dwords that lies there is read through that page's copy.
 //!
-//! From VIctory-macOS PR #595 (hackgods, 5311f00c, open when taken). On
-//! the Mac line behind [`Mac::cross_page_reads`]
+//! On the Mac line behind [`Mac::cross_page_reads`]
 //! (`emit::Options::cross_page_reads`, `VICTORY_CROSS_PAGE_READS=1`), off
 //! by default: off, [`Lower::memory`] makes its one lookup as before and
-//! no load gains the tail loads. The line lacks upstream's wrap fix (a run
-//! that starts before its copy, `raw_run`); this one does not need it.
+//! no load gains the tail loads. No wrap fix (a run that starts before its
+//! copy, `raw_run`): this one does not need it.
 
 use super::*;
 

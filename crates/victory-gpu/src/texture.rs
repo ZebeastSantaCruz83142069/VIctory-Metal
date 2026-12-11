@@ -131,8 +131,7 @@ struct Last {
 impl Last {
     /// Whether subresource `i`'s `bytes`, just read, differ from those last
     /// detiled for it, its state left saying what they are now: hashed, or
-    /// with `VICTORY_NMT_TEX=compare` (from notmytempo
-    /// victory-texture-checks.patch) compared with the bytes kept from then
+    /// with `VICTORY_NMT_TEX=compare` compared with the bytes kept from then
     /// and kept, hashed as before where there is no room to keep them
     /// ([`crate::nmt_tex::changed`]).
     fn changed(&mut self, i: usize, bytes: &[u8]) -> bool {
@@ -754,15 +753,15 @@ pub(crate) type Upload = (ID3D12Resource, u64, Vec<Sub>);
 /// slice) if only those were.
 pub(crate) type Sub = (u32, Option<std::ops::Range<u32>>);
 
-/// From notmytempo (`VICTORY_NMT_COPIES=wide`, `crate::nmt_copies::cut`):
+/// `VICTORY_NMT_COPIES=wide` (`crate::nmt_copies::cut`):
 /// the texture workers, for the pieces of a big copy.
 pub(crate) fn worker_pool() -> Option<&'static rayon::ThreadPool> {
     workers()
 }
 
 /// The texture workers: a quarter of the CPUs, four at most, unless
-/// `VICTORY_TEXTURE_WORKERS` asks for another count (from ScarlettMac
-/// 4921b7e6, `crate::mac_switches::texture_workers`); none where that is
+/// `VICTORY_TEXTURE_WORKERS` asks for another count
+/// (`crate::mac_switches::texture_workers`); none where that is
 /// fewer than two, the work then running on the submitting thread. The same
 /// threads run the parallel refreshes and copy-backs of buffer copies and
 /// the placed views' slots ([`in_parallel`]).
@@ -1137,12 +1136,12 @@ impl Staging {
             let last = &mut *guard;
             // Most refreshes find nothing: the tracker's dense bit says so
             // without its lock (123,000 refreshes a frame, run evict3).
-            // mac: VIctory-macOS #415 with `VICTORY_UNMAPPED_SPLIT=1` only
+            // mac: the unmapped split, with `VICTORY_UNMAPPED_SPLIT=1` only
             // ([`split_unmapped`]); off, the changed runs are taken whole and
             // every touched subresource is read and hashed, as before.
             let split = split_unmapped();
             let take = || if split { t.take_split(start, start + size) } else { (t.take(start, start + size), Vec::new()) };
-            // VIctory-macOS #417: after a background upload was dropped as
+            // After a background upload was dropped as
             // stale (`invalidate`, `VICTORY_HEAP_WORKER=1` only), the whole
             // memory again, its changes taken.
             let (copy, zero) = if forced {
@@ -1154,7 +1153,7 @@ impl Staging {
                 }
                 take()
             };
-            // mac: VIctory-macOS #416 with `VICTORY_DIRTY_ROWS=1` only
+            // mac: dirty rows, with `VICTORY_DIRTY_ROWS=1` only
             // ([`dirty_rows_enabled`]): the parts of the range on memory the
             // tracker does not follow count as changed too, own pages detile
             // only their rows, and a refresh with no staging space gives its
@@ -1218,7 +1217,7 @@ impl Staging {
             // it, only the rows whose tiled bytes the change touches are read
             // and detiled (one page written into mip 0 of a 4K texture re-read
             // and detiled all 16 MiB of it). Pages it shares with other data
-            // the title writes (small textures): its own bytes decide, and it
+            // The title writes (small textures): its own bytes decide, and it
             // is detiled whole. (Hashing a movie frame cost 8 ms a frame.)
             let own = |i: usize| {
                 let (a, b) = span(i);
@@ -1342,7 +1341,7 @@ impl Staging {
             let buffer =
                 crate::nmt_tex::timed(crate::nmt_tex::C::DetileNs, self.detiled_bytes(&fresh), || detile(self, read, &fresh));
             if buffer.is_none() {
-                // mac: with `VICTORY_DIRTY_ROWS=1` only (#416).
+                // mac: with `VICTORY_DIRTY_ROWS=1` only.
                 if rows_on {
                     let taken: Vec<(usize, usize)> = copy.iter().chain(&zero).copied().collect();
                     t.retry(&taken);
@@ -1474,7 +1473,7 @@ impl Staging {
     }
 
     /// Detiles `subresources` of `tiled` into staging space returned by
-    /// `alloc` (VIctory-macOS #417: the background uploader's own space).
+    /// `alloc` (the background uploader's own space).
     fn detile_into(
         &self,
         tiled: &[u8],
@@ -1921,13 +1920,13 @@ pub(crate) fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<St
 
 #[cfg(test)]
 thread_local! {
-    /// Tests of VIctory-macOS #415's path: [`split_unmapped`] on for this
+    /// Tests of the unmapped split's path: [`split_unmapped`] on for this
     /// thread, whatever the environment says.
     static SPLIT_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// mac: whether a tracked texture's refresh takes the changed runs on pages
-/// with nothing mapped apart (VIctory-macOS #415, 46c23ca3): they read as
+/// with nothing mapped apart: they read as
 /// zeros with no kernel copy tried, a subresource left all zeros over them
 /// is not read, hashed or detiled again, and an all-zero one is not hashed.
 /// `VICTORY_UNMAPPED_SPLIT=1`; off by default.
@@ -1955,15 +1954,14 @@ fn split_unmapped() -> bool {
 
 #[cfg(test)]
 thread_local! {
-    /// Tests of VIctory-macOS #416's path: [`dirty_rows_enabled`] on for
+    /// Tests of the dirty rows' path: [`dirty_rows_enabled`] on for
     /// this thread, whatever the environment says.
     pub(crate) static ROWS_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// mac: whether tracked writes into a subresource that owns a changed page
-/// detile and upload only the touched rows, with the other #416 parts
-/// (VIctory-macOS #416, bfe988b4; on by default there, `VICTORY_DIRTY_ROWS=0`
-/// off): `VICTORY_DIRTY_ROWS=1`, off by default.
+/// detile and upload only the touched rows, with the other dirty-row parts:
+/// `VICTORY_DIRTY_ROWS=1`, off by default.
 ///
 /// mac: `VICTORY_AB` (`crate::ab`) flips it per refresh: either way the
 /// host texture ends whole.
@@ -1991,7 +1989,7 @@ fn dirty_rows_from_env(value: Option<&std::ffi::OsStr>) -> bool {
 
 /// Opt-in (`VICTORY_TEXTURE_ONCE_PER_FRAME=1`): check already-uploaded
 /// untracked textures at most once per presented frame instead of on every
-/// command-list submission (~35x/frame in GTA VI under Rosetta/Wine where
+/// command-list submission (~35x/frame in the title under Rosetta/Wine where
 /// watch tracking is off). Newly created or not-yet-readable textures are
 /// still checked on every submission until their first real upload lands.
 ///
@@ -2039,7 +2037,7 @@ pub(crate) mod tests {
 
     #[test]
     fn dirty_rows_switch_is_off_unless_set() {
-        // mac: off by default here (on by default in #416).
+        // mac: off by default.
         use std::ffi::OsStr;
         assert!(!dirty_rows_from_env(None));
         assert!(dirty_rows_from_env(Some(OsStr::new("1"))));
@@ -2048,7 +2046,7 @@ pub(crate) mod tests {
 
     #[test]
     fn single_page_write_in_bc7_mip_uploads_only_touched_block_rows() {
-        // mac: #416's path is behind `VICTORY_DIRTY_ROWS`.
+        // mac: the dirty rows' path is behind `VICTORY_DIRTY_ROWS`.
         ROWS_IN_TEST.set(true);
         let Some(_host) = host() else {
             return; // no host GPU here
@@ -2760,7 +2758,7 @@ pub(crate) mod tests {
     /// remapping a subresource reads and uploads the new bytes.
     #[test]
     fn tracked_refresh_skips_fallbacks_and_redundant_zero_uploads() {
-        // mac: #415's path is behind `VICTORY_UNMAPPED_SPLIT`.
+        // mac: the unmapped split's path is behind `VICTORY_UNMAPPED_SPLIT`.
         SPLIT_IN_TEST.set(true);
         let page = crate::watch::PAGE;
         let mut mem = PlaceholderPages::new(2);
@@ -2824,9 +2822,9 @@ pub(crate) mod tests {
     /// unmapped—then reads both pages once the tail is mapped.
     #[test]
     fn tracked_refresh_partial_subresource_reads_mapped_prefix_and_zeroes_tail() {
-        // mac: #415's path is behind `VICTORY_UNMAPPED_SPLIT`.
+        // mac: the unmapped split's path is behind `VICTORY_UNMAPPED_SPLIT`.
         SPLIT_IN_TEST.set(true);
-        // and #416's form of this test reads the rows of the page mapped alone
+        // and the dirty rows' form of this test reads the rows of the page mapped alone
         // (`VICTORY_DIRTY_ROWS`).
         ROWS_IN_TEST.set(true);
         let page = crate::watch::PAGE;

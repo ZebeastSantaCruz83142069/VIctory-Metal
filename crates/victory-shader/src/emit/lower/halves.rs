@@ -17,7 +17,7 @@
 //! * within a half, exact: DPP (rows of 16, DPP8 groups of 8), `ds_swizzle`
 //!   (groups of 32 or quads), and `ds_bpermute_b32`, which in wave64 permutes
 //!   each half on its own (RDNA2 ISA, "Data Share Operations"; measured on
-//!   RDNA2 in upstream PR #573, banbanzhige's). A lane's own bit of a mask
+//!   RDNA2). A lane's own bit of a mask
 //!   held as a number (a constant, data loaded or computed by scalar code),
 //!   `v_writelane_b32` (the lane named takes the scalar) and the row a DPP
 //!   row mask names (rows 2 and 3 are the upper half's) are decided by the
@@ -54,9 +54,8 @@
 //! covers the half. Exact where a wave's halves never needed each other
 //! (a lane's own bit, counts and prefixes below a lane within the half, a
 //! read of a lane the reader's half holds), an approximation elsewhere: a
-//! count over the wave is the half's, a wave's one result becomes two. The
-//! idea is upstream PR #2711's (moe-miau), written there on #2176's halves,
-//! whose lanes are numbered 0 to 31 in both halves. Here the upper half's
+//! count over the wave is the half's, a wave's one result becomes two. Lanes
+//! are not numbered 0 to 31 in both halves: the upper half's
 //! lanes stay console lanes 32 to 63, so its ballot goes into the mask's
 //! high dword instead of leaving that dword 0.
 //!
@@ -68,14 +67,11 @@
 //! fewer are one host wave. [`super::lds_order`] finds an exact order for some of
 //! the refused ones (`emit::Options::lds_order`).
 //!
-//! Approach after DexNom's fork (DexNom/Victory 5f4c3df, `set_host_max_wave`
-//! and the thread relabelling into halves) and upstream PR #2176
-//! (n-romanovich: the setting keyed in the shader cache); here the setting
-//! is a translation option ([`super::super::Options::host_wave32`]), and
+//! The threads are relabelled into halves, and the setting is a
+//! translation option ([`super::super::Options::host_wave32`]), and
 //! cross-half reads are refused where they are lowered instead of by
 //! instruction name. Which values are the same in every lane of the console
-//! wave ([`lane_uniform`]): justrealyme's analysis (chippy01/VIctory#1),
-//! ported from fxceless/victory-fork (#497 there).
+//! wave: [`lane_uniform`].
 
 use super::*;
 
@@ -368,8 +364,8 @@ impl Lower<'_> {
     }
 
     /// Whether the Mac port's hand-over between the halves
-    /// ([`Lower::across_here`], [`Lower::across_at`]; VIctory-macOS #309,
-    /// #360, #376) answers a read across them before half-local reads do:
+    /// ([`Lower::across_here`], [`Lower::across_at`])
+    /// answers a read across them before half-local reads do:
     /// where it is asked for ([`Mac::across`]), and where there are no
     /// half-local reads, so that nothing else would answer and the read
     /// would be refused. With half-local reads and without the switch a
@@ -567,13 +563,21 @@ fn wave_tid(x: &Parts) -> Option<Value> {
 /// them (a branch on alike values does not). The analysis runs to a fixed
 /// point from nothing, so a loop-carried value that needs itself to be
 /// alike never is.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn lane_uniform(x: &Parts) -> HashSet<Value> {
+    lane_uniform_with(x, None)
+}
+
+pub(super) fn lane_uniform_with(
+    x: &Parts,
+    lockstep: Option<&super::super::lockstep::Plan>,
+) -> HashSet<Value> {
     let (p, st) = (x.p, x.st);
     let wave_tid = wave_tid(x);
     let regions = branch_regions(st);
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     let per_lane = |v: Value| x.res.waterfall.reads.contains(&v);
-    // From trustno1 #2389 (FIocker): three inputs that differ between lanes
+    // Three inputs that differ between lanes
     // are not taken as one value per wave (`emit::Options::halves_uniform_strict`).
     let strict = x.mac.uniform_strict;
     let mut same: HashSet<Value> = HashSet::new();
@@ -594,7 +598,9 @@ pub(super) fn lane_uniform(x: &Parts) -> HashSet<Value> {
                     let LaneExit::Branch { when, .. } = st.exits[*d] else {
                         continue;
                     };
-                    if alike_bool(&same, when) {
+                    if lockstep.is_some_and(|l| l.branches.contains_key(d))
+                        || alike_bool(&same, when)
+                    {
                         continue;
                     }
                     for (b, r) in region.iter().enumerate() {
@@ -790,7 +796,7 @@ mod tests {
 
     /// A wave64 group of 64, for [`super::lane_uniform`]: `v0` is the
     /// thread id, `v8` 1.0 in every lane. Then the three kinds of input
-    /// trustno1 #2389 (FIocker) names as taken for one value per wave:
+    /// otherwise taken for one value per wave:
     /// `v_div_fmas`'s VCC (a per-lane compare), the inline sources VCCZ and
     /// SCC, and a MAC's accumulator and a swap's other side (the thread id
     /// in `v1` and `v2`). The results go to registers below the operands'
@@ -890,9 +896,8 @@ mod tests {
         );
     }
 
-    /// Without the switch the three inputs are taken as one value per wave
-    /// (trustno1 #2389's holes); with it, they are not. A constant and the
-    /// thread id are as before either way.
+    /// Without the switch the three inputs are taken as one value per wave;
+    /// with it, they are not. A constant and the thread id are as before either way.
     #[test]
     fn lane_dependent_inputs_are_not_one_value_per_wave_when_strict() {
         let old = alike_writes(false);
@@ -925,8 +930,7 @@ mod tests {
     /// Whole, console lane 33 is bit 1 of the ballot's second word and is
     /// read at lane 33. In halves the host wave has 32 lanes and one ballot
     /// word: the lane asked about and the lane read are the same lane of
-    /// the host wave's own half (after upstream PR #2711's
-    /// `a_half_scans_ballot_bit_is_the_lane_it_reads`).
+    /// the host wave's own half.
     #[test]
     fn a_ballot_is_asked_about_the_lane_that_is_read() {
         assert_eq!(ballot_bit(33, false), (1, 1, 33));

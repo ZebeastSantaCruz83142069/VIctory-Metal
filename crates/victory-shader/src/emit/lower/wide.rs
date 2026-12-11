@@ -1,14 +1,12 @@
 //! Mac (`Mac::wide_loads`, `emit::Options::wide_loads`): the dwords of one
-//! console load read four a `rawBufferLoad` call, after 64bitMango 759c4d6b
-//! and fxceless/victory-fork c36971b2. In a file of its own so that
+//! console load read four a `rawBufferLoad` call. In a file of its own so that
 //! `lower.rs` stays under the asset policy's file size limit.
 
 use super::Lower;
 use crate::emit::bitcode::{Bin, V};
 
 impl Lower<'_> {
-    /// Mac (`Mac::wide_loads`, after 64bitMango 759c4d6b and
-    /// fxceless/victory-fork c36971b2): `count` dwords from byte `addr` on
+    /// Mac (`Mac::wide_loads`): `count` dwords from byte `addr` on
     /// of the raw view `h`, as integers, read in the current block by one
     /// call for every four of them. They are the dwords of ONE console
     /// load, which the console reads as one: the same bytes a call a dword

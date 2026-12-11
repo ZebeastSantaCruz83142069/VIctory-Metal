@@ -461,8 +461,8 @@ fn the_test_programs_are_what_their_comments_say() {
 #[test]
 fn reads_across_halves_are_refused_without_the_setting_and_translate_with_it() {
     for (what, words, refusal) in across() {
-        // Each was refused with `refusal` until VIctory-macOS's hand-over
-        // was merged (its #309 and #360, `lower::halves`): every lane of
+        // Each was refused with `refusal` until the hand-over
+        // came in (`lower::halves`): every lane of
         // the group runs these reads together, so that answers now.
         let _ = refusal;
         let off = lowered(&words, 64, 0, true, false)

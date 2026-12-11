@@ -516,11 +516,8 @@ fn program(wide: bool) -> Vec<u32> {
     w
 }
 
-fn build(wide: bool, memory: bool) -> HostShader {
-    build_with(wide, memory, Default::default())
-}
-
-/// [`build`] with the Mac line's settings `mac`.
+/// The test program, `wide` with 64-bit node pointers, its nodes in title
+/// memory with `memory`, lowered with the Mac line's settings `mac`.
 fn build_with(wide: bool, memory: bool, mac: lower::Mac) -> HostShader {
     let native = NativeProgram {
         stage: HwStage::Cs,
@@ -643,6 +640,9 @@ fn to_half(x: f32) -> u32 {
         return 0;
     }
     let bits = x.to_bits();
+    if !x.is_finite() {
+        return (bits >> 16 & 0x8000) | if x.is_nan() { 0x7E00 } else { 0x7C00 };
+    }
     let e = (bits >> 23 & 0xFF) as i32 - 127 + 15;
     (bits >> 16 & 0x8000) | (e as u32) << 10 | (bits >> 13 & 0x3FF)
 }
@@ -691,6 +691,9 @@ fn case(rng: &mut Rng) -> (Vec<u32>, u32, Ray) {
                     // A plane through the origin (rays with a zero direction
                     // component lie in it).
                     1 => b[rng.below(6) as usize] = origin[rng.below(3) as usize],
+                    // A NaN or infinite plane (empty children hold such
+                    // boxes).
+                    2 => b[rng.below(6) as usize] = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY][rng.below(3) as usize],
                     _ => {}
                 }
                 if ty == 4 {
@@ -733,7 +736,13 @@ fn run_cases(wide: bool, batches: usize, memory: bool) {
 /// [`run_cases`]; with `miss`, the lowering of `lower::Mac::bvh_miss`,
 /// against every node's miss.
 fn run_cases_with(wide: bool, batches: usize, memory: bool, miss: bool) {
-    let shader = build_with(wide, memory, lower::Mac { bvh_miss: miss, ..Default::default() });
+    run_cases_mac(wide, batches, memory, lower::Mac { bvh_miss: miss, ..Default::default() });
+}
+
+/// [`run_cases`] lowered with the Mac line's switches `mac`.
+fn run_cases_mac(wide: bool, batches: usize, memory: bool, mac: lower::Mac) {
+    let miss = mac.bvh_miss;
+    let shader = build_with(wide, memory, mac);
     // A program with the BVH instruction reads its root SRV as title
     // memory too.
     assert!(shader.memory);
@@ -849,6 +858,21 @@ fn intersections_with_64_bit_pointers_on_the_gpu_equal_the_reference() {
     run_cases(true, 8, false);
 }
 
+/// With `Mac::bvh_branch` (`VICTORY_BVH_BRANCH`) 1, each test in a branch
+/// on the node's kind, and 2, the box bounds decoded on
+/// a branch per layout too: the same results, in both
+/// pointer widths and from title memory.
+#[test]
+fn intersections_branched_by_node_kind_equal_the_reference() {
+    for branch in [1, 2] {
+        let mac = lower::Mac { bvh_branch: branch, ..Default::default() };
+        run_cases_mac(false, 8, false, mac);
+        run_cases_mac(true, 4, false, mac);
+        run_cases_mac(false, 4, true, mac);
+        run_cases_mac(true, 4, true, mac);
+    }
+}
+
 /// The title address of the rays and nodes in the title-memory runs.
 const TITLE: u64 = 0x12_3450_0000;
 
@@ -881,7 +905,14 @@ fn intersections_on_nodes_in_title_memory_equal_the_reference() {
 /// through their node's first lookup; both equal the reference.
 #[test]
 fn box32_nodes_across_a_page_boundary_equal_the_reference() {
-    let shader = build(false, true);
+    // Also with the tail read on the box32 branch (`Mac::bvh_branch` 2).
+    for branch in [0, 2] {
+        box32_nodes_across_a_page_boundary_with(branch);
+    }
+}
+
+fn box32_nodes_across_a_page_boundary_with(branch: u8) {
+    let shader = build_with(false, true, lower::Mac { bvh_branch: branch, ..Default::default() });
     let mut rng = Rng(17);
     let cases: Vec<(Vec<u32>, u32, Ray)> = std::iter::repeat_with(|| case(&mut rng))
         .filter(|c| c.1 == 5)

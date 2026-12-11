@@ -13,6 +13,10 @@ use std::fmt::Write as _;
 
 /// Return addresses kept with a bucket for the callers' table.
 pub(crate) const CALLERS: usize = 3;
+/// mac: return addresses kept of a waiting sample, and the chains kept of
+/// one set of samples.
+pub(crate) const WAIT_CALLERS: usize = 6;
+const MAX_WAITS: usize = 1 << 12;
 
 /// Caller chains kept at most (each 40 bytes and a count).
 const MAX_CHAINS: usize = 1 << 18;
@@ -217,6 +221,9 @@ pub(crate) struct Totals {
     pub(crate) chains: Option<HashMap<[u64; CALLERS + 1], Count>>,
     /// Running samples left out of `chains` for want of room.
     pub(crate) chains_dropped: u64,
+    /// mac: waiting samples by the return addresses above the wait (up to
+    /// [`WAIT_CALLERS`]): who a thread waits for, by who asked.
+    pub(crate) waits: HashMap<[u64; WAIT_CALLERS], Count>,
 }
 
 impl Totals {
@@ -243,6 +250,15 @@ impl Totals {
             bucket(rip) | 1
         };
         self.functions.entry(function).or_default().add(s);
+        if !s.running && !s.io && !s.unseen && s.frames.len() > 1 {
+            let mut key = [0; WAIT_CALLERS];
+            for (k, &f) in key.iter_mut().zip(&s.frames[1..]) {
+                *k = f;
+            }
+            if self.waits.len() < MAX_WAITS || self.waits.contains_key(&key) {
+                self.waits.entry(key).or_default().add(s.us);
+            }
+        }
         if s.running
             && let Some(chains) = &mut self.chains
         {
@@ -817,6 +833,16 @@ pub(crate) fn render(
             5,
             name,
         );
+        // mac: what the thread waits for, by who asked: the waits that take most, each with the return addresses above it.
+        let mut waits: Vec<(&[u64; WAIT_CALLERS], &Count)> = t.totals.waits.iter().collect();
+        waits.sort_unstable_by(|a, b| b.1.us.cmp(&a.1.us).then(a.0.cmp(b.0)));
+        if waits.first().is_some_and(|w| scale.per(w.1.us) >= 0.05) {
+            let _ = writeln!(out, "  waits, by the return addresses above them");
+            for (key, count) in waits.into_iter().take(8) {
+                let callers: Vec<String> = key.iter().take_while(|&&f| f != 0).map(|&f| name(f)).collect();
+                let _ = writeln!(out, "    {:8.2} {}  <- {}", scale.per(count.us), scale.unit(), callers.join(" <- "));
+            }
+        }
     }
     if !quiet.is_empty() {
         let _ = writeln!(out, "waiting in every sample: {}", quiet.join(", "));
@@ -881,7 +907,7 @@ mod tests {
             module("ntdll.dll", 0x6fff_ffc0_0000, 0x20_0000, Kind::System),
             module("victory.exe", 0x1_4000_0000, 0x300_0000, Kind::Runtime),
             module(
-                "victory-image-b99f876b74d4a77f.dll",
+                "victory-image-0123456789abcdef.dll",
                 0x6fff_ed55_0000,
                 0x800_0000,
                 Kind::Title,
@@ -934,6 +960,24 @@ mod tests {
             io: false,
             unseen: false,
         }
+    }
+
+    /// mac: a waiting sample is kept by the return addresses above its
+    /// wait; a running one, one in file I/O and one with no return address
+    /// are not.
+    #[test]
+    fn waiting_samples_are_kept_by_who_asked() {
+        let mut t = Totals::default();
+        let stack = [0x6fff_ffc0_ea40, 0x6fff_ff35_1000, 0x1_4000_2000, 0x1_4000_3000];
+        t.add(&sample(&stack, 0, 700, false, false));
+        t.add(&sample(&stack, 0, 300, false, false));
+        t.add(&sample(&stack, 0, 900, true, false));
+        t.add(&Sample { io: true, ..sample(&stack, 0, 100, false, false) });
+        t.add(&sample(&[0x6fff_ffc0_ea40], 0, 50, false, false));
+        assert_eq!(t.waits.len(), 1);
+        let (key, count) = t.waits.iter().next().unwrap();
+        assert_eq!(key[..4], [0x6fff_ff35_1000, 0x1_4000_2000, 0x1_4000_3000, 0]);
+        assert_eq!(*count, Count { samples: 2, us: 1000 });
     }
 
     /// mac: samples not looked at and samples in file I/O are counted on
@@ -1063,8 +1107,8 @@ mod tests {
         let mut thread = Totals::default();
         // A hot title loop, alone; a runtime function; a wait in ntdll.
         for i in 0..50 {
-            let frames = [0x6fff_ed55_0000 + 0x221_5c35 + (i % 3), 0x1_4012_3455];
-            let s = sample(&frames, 0x6fff_ed55_0000 + 0x221_5c00, 1000, true, true);
+            let frames = [0x6fff_ed55_0000 + 0x123_4c35 + (i % 3), 0x1_4012_3455];
+            let s = sample(&frames, 0x6fff_ed55_0000 + 0x123_4c00, 1000, true, true);
             all.add(&s);
             thread.add(&s);
         }
@@ -1117,22 +1161,22 @@ mod tests {
         let text = render(&header, &m, &all, &threads, &marks, &|at| m.place(at));
         // 50 ms of the title's loop over two frames.
         assert!(
-            text.contains("     25.00  71.4%    25.00       50  victory-image-b99f876b74d4a77f.dll+0x2215c00 (function start)"),
+            text.contains("     25.00  71.4%    25.00       50  victory-image-0123456789abcdef.dll+0x1234c00 (function start)"),
             "{text}"
         );
         assert!(
-            text.contains("victory-image-b99f876b74d4a77f.dll+0x2215c00\n"),
+            text.contains("victory-image-0123456789abcdef.dll+0x1234c00\n"),
             "{text}"
         );
         assert!(text.contains("<- victory.exe+0x123455"), "{text}");
         assert!(text.contains("runtime (victory.exe)"), "{text}");
         assert!(text.contains("== 4 KiB pages"), "{text}");
         assert!(
-            text.contains("victory-image-b99f876b74d4a77f.dll+0x2215000\n"),
+            text.contains("victory-image-0123456789abcdef.dll+0x1234000\n"),
             "{text}"
         );
         assert!(
-            text.contains("thread 1234 \"\" started at victory-image-b99f876b74d4a77f.dll+0x100"),
+            text.contains("thread 1234 \"\" started at victory-image-0123456789abcdef.dll+0x100"),
             "{text}"
         );
         assert!(text.contains("frame 7 at 33.5 ms: 40 30 20"), "{text}");

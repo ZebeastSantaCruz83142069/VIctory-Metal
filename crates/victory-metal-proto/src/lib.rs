@@ -568,7 +568,7 @@ pub enum Cmd<'a> {
     },
     /// Texture `id`, 2D, private, as a render target and shader resource:
     /// DXGI `format`, a color or a depth one (the bridge's own, for tests
-    /// until title textures have native identity, #29).
+    /// until title textures have native identity).
     MakeTexture {
         id: u32,
         format: u32,

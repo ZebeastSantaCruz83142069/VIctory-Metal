@@ -12,16 +12,24 @@
 //! `victory translate --cache` fills the same cache ahead of a run, through
 //! [`host_shader`].
 //!
-//! The entry is our own encoding of [`HostShader`]; this file's text is part
-//! of the key, so changing the encoding invalidates every entry.
+//! The entry is our own encoding of [`HostShader`]. Only the codec source is
+//! part of the format key, so changes to cache policy keep valid entries.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, UserData};
+use victory_shader::emit::HostShader;
+#[cfg(test)]
+use victory_shader::emit::{StaticSampler, UserData};
+#[cfg(test)]
 use victory_shader::{HwStage, RootType};
+
+mod codec;
+use codec::{decode, encode};
+#[cfg(any(windows, test))]
+use codec::{decode_linked, encode_linked};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -51,7 +59,7 @@ pub fn counts() -> (u64, u64) {
 
 /// What a translation depends on besides its container: the translator
 /// (`victory_shader::SOURCE_HASH`: its sources, manifest, the lock file and
-/// the compiler), the entry's encoding (this file's text) and the
+/// the compiler), the entry's codec source and the
 /// translation settings (the loop limit, which a diagnostics build can
 /// change at run time, and whether the host's waves are 32 lanes at most,
 /// [`host_wave32`]).
@@ -76,13 +84,21 @@ fn host_wave32() -> bool {
     crate::metal::on() || crate::host::host().is_some_and(crate::host::Host::wave32)
 }
 
-/// This file, whose `encode` and `decode` define the entries.
-const ENCODING: &[u8] = include_bytes!("shader_cache.rs");
+const ENCODING: &[u8] = include_bytes!("shader_cache/codec.rs");
+
+// The extracted codec is byte-for-byte compatible with the 987faea8 cache.
+// Preserve that namespace only while the codec matches this exact source.
+const ORIGINAL_CODEC_HASH: &str = "b856c0d05b168d07863a96a59617439e2001cc836614dd4ea1830269110928fe";
+const LEGACY_ENCODING_HASH: &str = "2e167f8ff99a82d0b9fd2f10f13d4d9c8eee2633e3fe8b7d426ec6f64c58769d";
 
 fn key(translator: &str, encoding: &[u8], limit: u32, wave32: bool) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(translator.as_bytes());
-    h.update(blake3::hash(encoding).as_bytes());
+    let mut encoding_hash = blake3::hash(encoding);
+    if encoding_hash.to_hex().as_str() == ORIGINAL_CODEC_HASH {
+        encoding_hash = blake3::Hash::from_hex(LEGACY_ENCODING_HASH).expect("valid legacy codec hash");
+    }
+    h.update(encoding_hash.as_bytes());
     h.update(&limit.to_le_bytes());
     h.update(&[u8::from(wave32)]);
     *h.finalize().as_bytes()
@@ -102,7 +118,7 @@ fn atomic_locks() -> bool {
 
 /// Whether the lanes of a wave first try their 64-bit atomics' locks in
 /// rounds before the lanes still not done take turns (`emit`, "Atomic
-/// locks"; #240): wherever [`atomic_locks`] are on. In the game the rounds
+/// locks"): wherever [`atomic_locks`] are on. In the game the rounds
 /// took a world frame from 7.9 to 2.5 s on an M2 Max, from 5.29 to 0.71 s
 /// on an M4 Pro and from 2.9 to 0.88 s on an M4, and left no GPU resets.
 /// `VICTORY_ATOMIC_LOCK_ROUNDS=0` goes back to the turns alone.
@@ -116,7 +132,7 @@ fn atomic_lock_rounds() -> bool {
 
 /// Whether a glc-clear 64-bit `umax` first reduces each texel's lanes of
 /// a wave to their maximum key, one representative locking (`emit`,
-/// "Atomic locks"; #240): opt-in while it is measured,
+/// "Atomic locks"): opt-in while it is measured,
 /// `VICTORY_ATOMIC_UMAX=1`. Only with [`atomic_lock_rounds`].
 fn atomic_umax() -> bool {
     static UMAX: OnceLock<bool> = OnceLock::new();
@@ -132,7 +148,7 @@ fn rounds_on(locks: bool, var: Option<&str>) -> bool {
 }
 
 /// Whether compute shaders' biased samples run as scaled gradient samples:
-/// under Wine, whose D3DMetal ignores the bias there (#30).
+/// under Wine, whose D3DMetal ignores the bias there.
 /// `VICTORY_BIAS_AS_GRADIENTS=0` or `1` overrides.
 fn bias_as_gradients() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -227,7 +243,7 @@ pub fn halves_walk() -> bool {
     crate::mac_switches::walk()
 }
 
-/// From ScarlettMac 4921b7e6: whether a descriptor's dwords a program only
+/// Whether a descriptor's dwords a program only
 /// reads as numbers come from the descriptor's source instead of stopping
 /// the program (`victory_shader::emit::Options::descriptor_as_data`; the
 /// host then fills a buffer's record count into the view addresses,
@@ -394,6 +410,15 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         options.uav_size_level0,
         options.halves_walk,
     );
+    // And the minimum gathers of one program (`conservative_hiz`); off, nothing.
+    let key = if options.min_gather_samples {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"min gather samples");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the Mac port's hand-over before half-local reads
     // (`VICTORY_HALVES_ACROSS=1`); off, it adds nothing.
     let key = if options.halves_across {
@@ -423,6 +448,24 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And the shorter exact f16 roundings (`VICTORY_F16_LEAN=1`); off, nothing.
+    let key = if options.f16_lean {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"f16 lean");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And native binary16 arithmetic (`VICTORY_NATIVE_F16=1`); off, nothing.
+    let key = if options.native_f16 {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"native f16");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And typed accesses adding their view's gap (`VICTORY_METAL_TYPED_FOLD=1`);
     // off, nothing.
     let key = if options.typed_gap {
@@ -443,11 +486,31 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And the minimum gathers of one program (`conservative_hiz`); off, nothing.
+    let key = if options.min_gather_samples {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"min gather samples");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the BVH tests that all miss (`VICTORY_BVH_MISS=1`); off, nothing.
     let key = if options.bvh_miss {
         let mut h = blake3::Hasher::new();
         h.update(&key);
         h.update(b"bvh miss");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And the BVH node test by node kind (`VICTORY_BVH_BRANCH=1|2`); off,
+    // nothing.
+    let key = if options.bvh_branch != 0 {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"bvh branch");
+        h.update(&[options.bvh_branch]);
         *h.finalize().as_bytes()
     } else {
         key
@@ -583,6 +646,16 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And EXEC balloted where it is written within a half
+    // (`VICTORY_HALVES_EXEC_BALLOT=1`); off, nothing.
+    let key = if options.halves_exec_ballot {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"halves exec ballot");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And no flush of values that cannot be denormals
     // (`VICTORY_FAST_FLUSH=1`); off, nothing.
     let key = if options.fast_flush {
@@ -602,6 +675,14 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         let mut h = blake3::Hasher::new();
         h.update(&key);
         h.update(b"no view marks");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    let key = if options.halves_group_skip {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"halves group skip");
         *h.finalize().as_bytes()
     } else {
         key
@@ -668,18 +749,24 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         lds_order: crate::mac_switches::lds_order(),
         halves_exchange: crate::mac_switches::exchange(),
         uav_size_level0: crate::mac_switches::uav_size_level0(),
+        // Per program (`host_shader_with`, `VICTORY_CONSERVATIVE_HIZ`).
+        min_gather_samples: false,
         halves_walk: crate::mac_switches::walk(),
         halves_across: crate::mac_switches::across(),
         wide_loads: crate::mac_switches::wide_loads(),
         f16_host: crate::mac_switches::f16_host(),
+        native_f16: crate::mac_switches::native_f16(),
+        f16_lean: crate::mac_switches::f16_lean(),
         typed_gap: crate::mac_switches::typed_gap(),
         quad_swap: crate::mac_switches::quad_swap(),
         bvh_miss: crate::mac_switches::bvh_miss(),
+        bvh_branch: crate::mac_switches::bvh_branch(),
         lds_rounds: crate::mac_switches::lds_rounds(),
         descriptor_as_data: descriptor_as_data(),
         halves_whole_wave: crate::mac_switches::whole_wave(),
         // Per program (`host_shader_with`, `VICTORY_HALVES_WHOLE_WAVE_LDS`).
         halves_whole_wave_no_lds: false,
+        halves_group_skip: crate::mac_switches::group_skip(),
         code_table_loads: crate::mac_switches::code_table_loads(),
         cross_page_reads: crate::mac_switches::cross_page_reads(),
         // Per program (`host_shader_with`, `VICTORY_EXPOSURE_REALTIME`).
@@ -692,6 +779,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         shader_clean: crate::mac_switches::shader_clean(),
         fast_math: crate::mac_switches::fast_math(),
         halves_fast_first: crate::mac_switches::fast_first(),
+        halves_exec_ballot: crate::mac_switches::exec_ballot(),
         fast_flush: crate::mac_switches::fast_flush(),
         // mac (prep115): `VICTORY_READ_MARKS`, `VICTORY_WRITE_MARKS`.
         no_read_marks: crate::marks::read_marks() == crate::marks::ReadMarks::Off,
@@ -699,6 +787,21 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         host_read_marks: crate::marks::host_on(),
         read_marks_verify: crate::marks::read_marks() == crate::marks::ReadMarks::Verify,
     }
+}
+
+/// `VICTORY_CONSERVATIVE_HIZ=1` (off by default; game-specific, after WinMac's `WINMAC_CONSERVATIVE_HIZ`,
+/// GPL-3.0-or-later, github.com/sahib453/WinMac): the program that makes the first level of the occlusion depth
+/// pyramid (`2dc60219`) takes 3x3 point taps of the depth per texel, which covers a texel's footprint only when the
+/// depth is exactly 3 times the pyramid. At other sizes (1280x720 into 512x256) a texel misses up to a column and a
+/// row of the pixels it covers and can hold a nearer depth than they do, so objects behind thin gaps (distant trees)
+/// may be culled on some frames and not others as the camera jitter moves them. Each tap read as the minimum of the
+/// 2x2 texels around it (`Options::min_gather_samples`) covers every pixel of the footprint (and a few beyond, which
+/// only keeps more objects).
+fn conservative_hiz(container: &[u8]) -> bool {
+    const BUILD: &str = "2dc60219";
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_CONSERVATIVE_HIZ").is_ok_and(|v| v == "1"))
+        && blake3::hash(container).to_hex().starts_with(BUILD)
 }
 
 /// The translation of a console shader container, from the cache when
@@ -716,6 +819,11 @@ pub(crate) fn host_shader_with(
     let mut options = options;
     // One program at a time, if the switch lists hashes (mac).
     options.uav_size_level0 = crate::mac_switches::uav_size_level0_for(container);
+    // The depth pyramid build's taps as minimum gathers (`VICTORY_CONSERVATIVE_HIZ`).
+    options.min_gather_samples = conservative_hiz(container);
+    if options.min_gather_samples {
+        tracing::info!("VICTORY_CONSERVATIVE_HIZ: depth pyramid build, taps read as minimum gathers");
+    }
     // The whole-wave switch's LDS part, if a list leaves this program out.
     options.halves_whole_wave_no_lds =
         options.halves_whole_wave && !crate::mac_switches::whole_wave_lds_for(container);
@@ -728,6 +836,15 @@ pub(crate) fn host_shader_with(
     let translate =
         |c: &[u8]| victory_shader::emit::translate_with(c, options).map_err(|e| e.to_string());
     let build = translation_build(options);
+    // A program `VICTORY_SHADER_REPLACE` names: its translation under a key of its own, with its
+    // replacement's bytes in it (`crate::shader_replace::cache_key`); unset, the key is as before.
+    let replaced = crate::shader_replace::cache_key(container).map(|replacement| {
+        let mut h = blake3::Hasher::new();
+        h.update(build);
+        h.update(&replacement);
+        *h.finalize().as_bytes()
+    });
+    let build = replaced.as_ref().unwrap_or(build);
     match CACHE.get() {
         Some(cache) => cached(cache, build, container, translate),
         None => (translate(container), false),
@@ -936,286 +1053,22 @@ fn cached(
     )
 }
 
-const MAGIC: &[u8; 4] = b"VSH2";
-#[cfg(any(windows, test))]
-const LINKED_MAGIC: &[u8; 4] = b"VSL1";
-/// A container that does not translate: the reason follows.
-const REFUSED: &[u8; 4] = b"VSHE";
-const STAGES: [HwStage; 8] = [
-    HwStage::Ls,
-    HwStage::Hs,
-    HwStage::Es,
-    HwStage::Gs,
-    HwStage::Vs,
-    HwStage::Ps,
-    HwStage::Ms,
-    HwStage::Cs,
-];
-
-fn root_code(r: RootType) -> u32 {
-    match r {
-        RootType::Constants => 0,
-        RootType::Descriptor => 1,
-        RootType::Table => 2,
-        RootType::ImmediateSampler => 3,
-        RootType::ResourceHeap => 4,
-        RootType::SamplerHeap => 5,
-        RootType::Other(x) => 6 + x,
-    }
-}
-
-fn root_type(code: u32) -> RootType {
-    match code {
-        0 => RootType::Constants,
-        1 => RootType::Descriptor,
-        2 => RootType::Table,
-        3 => RootType::ImmediateSampler,
-        4 => RootType::ResourceHeap,
-        5 => RootType::SamplerHeap,
-        x => RootType::Other(x - 6),
-    }
-}
-
-/// Little-endian words and length-prefixed lists; a refusal is its
-/// reason's text.
-fn encode(translation: &Result<HostShader, String>) -> Vec<u8> {
-    match translation {
-        Ok(s) => encode_host(s),
-        Err(reason) => [REFUSED.as_slice(), reason.as_bytes()].concat(),
-    }
-}
-
-fn encode_host(s: &HostShader) -> Vec<u8> {
-    // Every field by name: a field added to `HostShader` must be added here
-    // (and to `decode`).
-    let HostShader {
-        stage,
-        dxil,
-        user_data,
-        samplers,
-        static_samplers,
-        root_cbvs,
-        root_srvs,
-        root_uavs,
-        root_srv_bytes,
-        memory,
-        memory_writes,
-        view_addresses,
-        heap,
-        heap_writes,
-        view_marks,
-        host_reads,
-    } = s;
-    let mut out = MAGIC.to_vec();
-    let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
-    let stage = STAGES.iter().position(|x| x == stage).unwrap_or(0) as u32;
-    word(&mut out, stage);
-    word(&mut out, dxil.len() as u32);
-    out.extend(dxil);
-    word(&mut out, user_data.len() as u32);
-    for u in user_data {
-        for v in [u.index, u32::from(u.slot), root_code(u.root), u.dword] {
-            word(&mut out, v);
-        }
-    }
-    word(&mut out, samplers.len() as u32);
-    for sampler in samplers {
-        for &v in sampler {
-            word(&mut out, v);
-        }
-    }
-    word(&mut out, static_samplers.len() as u32);
-    for t in static_samplers {
-        let [u, v, w] = t.address;
-        let words = [
-            t.filter,
-            u,
-            v,
-            w,
-            t.mip_lod_bias.to_bits(),
-            t.max_anisotropy,
-            t.comparison,
-            t.border,
-            t.min_lod.to_bits(),
-            t.max_lod.to_bits(),
-        ];
-        for v in words {
-            word(&mut out, v);
-        }
-    }
-    for slots in [root_cbvs, root_srvs, root_uavs] {
-        word(&mut out, slots.len() as u32);
-        out.extend(slots);
-    }
-    word(&mut out, root_srv_bytes.len() as u32);
-    for &(slot, end) in root_srv_bytes {
-        word(&mut out, u32::from(slot));
-        word(&mut out, end);
-    }
-    word(
-        &mut out,
-        u32::from(*memory)
-            | u32::from(*memory_writes) << 1
-            | u32::from(*view_addresses) << 2
-            | u32::from(*heap) << 3
-            | u32::from(*heap_writes) << 4
-            | u32::from(*view_marks) << 5,
-    );
-    // mac (prep115): the read marks the host sets at a draw.
-    word(&mut out, host_reads.len() as u32);
-    for program in host_reads.iter() {
-        word(&mut out, program.len() as u32);
-        for &w in program {
-            word(&mut out, w);
-        }
-    }
-    out
-}
-
-fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
-    struct Reader<'a>(&'a [u8]);
-    impl<'a> Reader<'a> {
-        fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-            let (head, rest) = self.0.split_at_checked(n)?;
-            self.0 = rest;
-            Some(head)
-        }
-        fn word(&mut self) -> Option<u32> {
-            Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
-        }
-        fn list(&mut self) -> Option<Vec<u8>> {
-            let n = self.word()? as usize;
-            Some(self.take(n)?.to_vec())
-        }
-    }
-    if let Some(reason) = bytes.strip_prefix(REFUSED) {
-        return Some(Err(String::from_utf8(reason.to_vec()).ok()?));
-    }
-    let mut r = Reader(bytes);
-    if r.take(4)? != MAGIC {
-        return None;
-    }
-    let stage = *STAGES.get(r.word()? as usize)?;
-    let dxil = r.list()?;
-    let n = r.word()? as usize;
-    let mut user_data = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        user_data.push(UserData {
-            index: r.word()?,
-            slot: u8::try_from(r.word()?).ok()?,
-            root: root_type(r.word()?),
-            dword: r.word()?,
-        });
-    }
-    let n = r.word()? as usize;
-    let mut samplers = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        samplers.push([r.word()?, r.word()?, r.word()?, r.word()?]);
-    }
-    let n = r.word()? as usize;
-    let mut static_samplers = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        static_samplers.push(StaticSampler {
-            filter: r.word()?,
-            address: [r.word()?, r.word()?, r.word()?],
-            mip_lod_bias: f32::from_bits(r.word()?),
-            max_anisotropy: r.word()?,
-            comparison: r.word()?,
-            border: r.word()?,
-            min_lod: f32::from_bits(r.word()?),
-            max_lod: f32::from_bits(r.word()?),
-        });
-    }
-    let root_cbvs = r.list()?;
-    let root_srvs = r.list()?;
-    let root_uavs = r.list()?;
-    let n = r.word()? as usize;
-    let mut root_srv_bytes = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        root_srv_bytes.push((u8::try_from(r.word()?).ok()?, r.word()?));
-    }
-    let memory = r.word()?;
-    let n = r.word()? as usize;
-    let mut host_reads = Vec::with_capacity(n.min(64));
-    for _ in 0..n {
-        let len = r.word()? as usize;
-        host_reads.push((0..len.min(4096)).map(|_| r.word()).collect::<Option<Vec<u32>>>()?);
-    }
-    r.0.is_empty().then_some(Ok(HostShader {
-        stage,
-        dxil,
-        user_data,
-        samplers,
-        static_samplers,
-        root_cbvs,
-        root_srvs,
-        root_uavs,
-        root_srv_bytes,
-        memory: memory & 1 != 0,
-        memory_writes: memory & 2 != 0,
-        view_addresses: memory & 4 != 0,
-        heap: memory & 8 != 0,
-        heap_writes: memory & 16 != 0,
-        view_marks: memory & 32 != 0,
-        host_reads: std::sync::Arc::new(host_reads),
-    }))
-}
-
-#[cfg(any(windows, test))]
-fn encode_linked(translation: &Result<(HostShader, Option<HostShader>), String>) -> Vec<u8> {
-    let (ms, ps) = match translation {
-        Ok(pair) => pair,
-        Err(reason) => return [REFUSED.as_slice(), reason.as_bytes()].concat(),
-    };
-    let ms_bytes = encode_host(ms);
-    let ps_bytes = ps.as_ref().map(encode_host);
-    let mut out = Vec::with_capacity(
-        4 + 4 + ms_bytes.len() + 1 + ps_bytes.as_ref().map_or(0, |b| 4 + b.len()),
-    );
-    out.extend_from_slice(LINKED_MAGIC);
-    out.extend_from_slice(&(ms_bytes.len() as u32).to_le_bytes());
-    out.extend_from_slice(&ms_bytes);
-    match ps_bytes {
-        Some(b) => {
-            out.push(1);
-            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-            out.extend_from_slice(&b);
-        }
-        None => out.push(0),
-    }
-    out
-}
-
-#[cfg(any(windows, test))]
-fn decode_linked(bytes: &[u8]) -> Option<Result<(HostShader, Option<HostShader>), String>> {
-    if let Some(reason) = bytes.strip_prefix(REFUSED) {
-        return Some(Err(String::from_utf8(reason.to_vec()).ok()?));
-    }
-    let rest = bytes.strip_prefix(LINKED_MAGIC)?;
-    let (len, rest) = rest.split_at_checked(4)?;
-    let ms_len = u32::from_le_bytes(len.try_into().ok()?) as usize;
-    let (ms_raw, rest) = rest.split_at_checked(ms_len)?;
-    let ms = decode(ms_raw)?.ok()?;
-    let (&has_ps, rest) = rest.split_first()?;
-    let (ps, rest) = match has_ps {
-        0 => (None, rest),
-        1 => {
-            let (len, rest) = rest.split_at_checked(4)?;
-            let ps_len = u32::from_le_bytes(len.try_into().ok()?) as usize;
-            let (ps_raw, rest) = rest.split_at_checked(ps_len)?;
-            (Some(decode(ps_raw)?.ok()?), rest)
-        }
-        _ => return None,
-    };
-    rest.is_empty().then_some(Ok((ms, ps)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn extracted_codec_preserves_the_player_cache_namespace() {
+        let limit = victory_shader::emit::DEFAULT_LOOP_LIMIT;
+        let player_key = key("9c29c7173bc66797", ENCODING, limit, true);
+        assert_eq!(&blake3::Hash::from(player_key).to_hex()[..16], "397fc917ed705b1d");
+        let mut revised_codec = ENCODING.to_vec();
+        revised_codec.push(b' ');
+        assert_ne!(key("9c29c7173bc66797", &revised_codec, limit, true), player_key);
+    }
+
     /// The rounds are on wherever the locks are, `VICTORY_ATOMIC_LOCK_ROUNDS=0`
-    /// turns them off, and without the locks there are none (#240).
+    /// turns them off, and without the locks there are none.
     #[test]
     fn lock_rounds_are_on_with_the_locks_unless_turned_off() {
         assert!(rounds_on(true, None), "on by default with the locks");
@@ -1233,6 +1086,29 @@ mod tests {
         let on = victory_shader::emit::Options { bvh_miss: true, ..off };
         assert_ne!(translation_build(off), translation_build(on));
         assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { bvh_miss: false, ..off }));
+    }
+
+    /// The depth pyramid build's minimum gathers change its translation, so
+    /// the cache keys on them; off, the key is the one without them.
+    #[test]
+    fn the_cache_keys_on_min_gather_samples() {
+        let off = victory_shader::emit::Options::default();
+        let on = victory_shader::emit::Options { min_gather_samples: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { min_gather_samples: false, ..off }));
+    }
+
+    /// `VICTORY_BVH_BRANCH` changes the translation, so the cache keys on
+    /// it, each value apart; off, the key is the one without it.
+    #[test]
+    fn the_cache_keys_on_bvh_branch() {
+        let off = victory_shader::emit::Options::default();
+        let one = victory_shader::emit::Options { bvh_branch: 1, ..off };
+        let two = victory_shader::emit::Options { bvh_branch: 2, ..off };
+        assert_ne!(translation_build(off), translation_build(one));
+        assert_ne!(translation_build(off), translation_build(two));
+        assert_ne!(translation_build(one), translation_build(two));
+        assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { bvh_branch: 0, ..off }));
     }
 
     /// `VICTORY_DESCRIPTOR_AS_DATA` changes the translation, so the cache
@@ -1592,7 +1468,7 @@ mod tests {
             options_key(&k, false, [false; 2], false, true, [false, false]),
             *narrow.finalize().as_bytes()
         );
-        // The encoding part is this file as built.
+        // The encoding part is the actual codec as built.
         assert!(
             std::str::from_utf8(ENCODING)
                 .unwrap()

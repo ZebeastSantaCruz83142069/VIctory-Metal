@@ -42,6 +42,11 @@ fn queue<'a>(this: This) -> &'a Queue {
     unsafe { &*this.cast::<Queue>() }
 }
 
+/// The D3D12 list type of a queue of ours (0 direct, 2 compute, 3 copy).
+pub(crate) fn kind_of(this: This) -> u32 {
+    queue(this).kind
+}
+
 pub(crate) extern "system" fn create(
     _: This,
     desc: *const QueueDesc,
@@ -181,7 +186,11 @@ fn held() -> std::sync::MutexGuard<'static, Holding> {
 /// Runs held work that may run now (`why` for the frame line).
 pub(crate) fn pump_held(why: Why) {
     #[cfg(windows)]
-    pump(&mut held(), why);
+    if crate::metal::on() && crate::metal::queue::held_poll() {
+        crate::metal::queue::run_ready();
+    } else {
+        pump(&mut held(), why);
+    }
     #[cfg(not(windows))]
     let _ = why;
 }
@@ -190,7 +199,9 @@ pub(crate) fn pump_held(why: Why) {
 /// value, our timer).
 pub(crate) fn pump_held_if_free(why: Why) {
     #[cfg(windows)]
-    if let Ok(mut held) = HELD.try_lock() {
+    if crate::metal::on() && crate::metal::queue::held_poll() {
+        crate::metal::queue::run_ready_if_free();
+    } else if let Ok(mut held) = HELD.try_lock() {
         pump(&mut held, why);
     }
     #[cfg(not(windows))]
@@ -294,7 +305,7 @@ fn pump(held: &mut Holding, why: Why) {
         }
         finished
     };
-    // mac: `VICTORY_COALESCE_PIECES=1` (VIctory-macOS #419): ready heads of
+    // mac: `VICTORY_COALESCE_PIECES=1`: ready heads of
     // every queue join one piece (`crate::hold::joined`).
     type Joined = (std::sync::Arc<crate::host::HostList>, bool);
     let leaves = |s: &std::sync::Arc<crate::host::HostList>, wait: &crate::hold::ValueWait| s.leaves(wait);
@@ -345,7 +356,7 @@ fn pump(held: &mut Holding, why: Why) {
         owed: &mut owed,
         ahead: unwaited::prewarms(),
         // mac (`VICTORY_LANDER=2`): a value a flight's landing will leave
-        // there meets it (from notmytempo's `late_met`).
+        // there meets it.
         met_ahead: &|wait| crate::host::relay::on() && crate::host::relay::met_ahead(wait),
         joining,
     });
@@ -518,7 +529,7 @@ extern "system" fn signal2_x(
 /// Markers and events only matter to profilers.
 extern "system" fn marker(_: This) {}
 /// At once, or behind the work the queue holds (its fence, and the memory
-/// the title reads it at, move only once that work has run).
+/// The title reads it at, move only once that work has run).
 extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
@@ -557,7 +568,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
 /// The queue's later work waits until the fence reaches `value`.
 ///
 /// shortcut: the fence is not kept alive while the queue waits for it;
-/// Grand Theft Auto VI makes no queue wait for a fence.
+/// The title makes no queue wait for a fence.
 extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
@@ -712,7 +723,7 @@ fn plane_resources(planes: u32, plane: *const Plane) -> Vec<Vec<This>> {
 }
 
 /// Logs what the title presents whenever it changes: each plane's
-/// resources as (width, height, host format) (#15: the first plane held a
+/// resources as (width, height, host format) (the first plane held a
 /// black 1920x1080 texture while a larger render target held the picture).
 #[cfg(windows)]
 fn log_planes(frame: u64, planes: u32, found: &[Vec<This>], shown: usize) {
@@ -753,7 +764,7 @@ fn log_planes(frame: u64, planes: u32, found: &[Vec<This>], shown: usize) {
 
 /// The plane whose first resource is shown: `VICTORY_PRESENT_PLANE=<n>`
 /// (counted from 0) when that plane was found, else the plane whose first
-/// resource has the most pixels (#15: on Series S plane 0 is a 1920x1080
+/// resource has the most pixels (on Series S plane 0 is a 1920x1080
 /// overlay and plane 1 the 3840x2160 picture). Ties keep the earlier plane.
 #[cfg(windows)]
 fn shown_plane(found: &[Vec<This>]) -> usize {
@@ -829,13 +840,18 @@ extern "system" fn present(
         if crate::metal::on() { crate::list::title_draws() } else { crate::draw::drawn() },
     );
     // mac: the auto-exposure's step (`VICTORY_EXPOSURE_REALTIME`).
-    crate::exposure_rate::presented();
+    crate::exposure_rate::presented(crate::exposure_rate::PresentEvent::Title);
     // mac: `VICTORY_RENDER_SIZE_LOG=1` (`crate::render_size`): its 5 s line.
     crate::render_size::presented(frame);
     // mac: `VICTORY_AB` (`crate::ab`): the frame's lines name the side its
     // work ran on, and the side may flip here for the frames after.
+    // On the Metal route the host draws nothing: the title's draws arm it.
     #[cfg(windows)]
-    crate::ab::present(frame, crate::draw::drawn, crate::mac_switches::ab_blocked);
+    crate::ab::present(
+        frame,
+        || if crate::metal::on() { crate::list::title_draws() } else { crate::draw::drawn() },
+        crate::mac_switches::ab_blocked,
+    );
     #[cfg(windows)]
     account_frame(frame);
     #[cfg(windows)]
@@ -920,7 +936,7 @@ extern "system" fn present(
         let state = crate::resource::host_transition(resource, COPY_SOURCE)
             .map_or(COPY_SOURCE, |(_, before)| before);
         // The other plane's first resource, blended over the picture when
-        // `VICTORY_PRESENT_COMPOSITE=1` (#15: a 1080p overlay on Series S).
+        // `VICTORY_PRESENT_COMPOSITE=1` (a 1080p overlay on Series S).
         let other = (found.len() == 2)
             .then(|| found[1 - shown].first().copied())
             .flatten()
@@ -1027,8 +1043,8 @@ const PAGE: u64 = 64 << 10;
 
 /// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: maps
 /// pages of a pool (memory the title mapped physical pages into) at the
-/// batches' addresses. Grand Theft Auto VI streams textures into pool pages
-/// and maps them into its tiled heap this way (title+0xf2c470, ranges of
+/// batches' addresses. The title streams textures into pool pages
+/// and maps them into its tiled heap this way (ranges of
 /// one constant page or of unmapped pages). Done at once.
 ///
 /// shortcut: done ahead of work the queue still holds (counted in the frame
@@ -1149,10 +1165,10 @@ const METHODS: [(usize, *const ()); 15] = [
 /// Newer titles' queues have two more methods before Signal, which moved
 /// from 0x70 to 0x80: every slot from 0x70 on is two later (taken here as
 /// starting exactly at 0x70, the methods before it kept in place).
-/// Inferred from Grand Theft Auto VI's calls: Signal 0x80 `(fence,
-/// value)`, timestamp frequency 0x90 (title+0x24841a6), suspend and resume
+/// Inferred from the title's calls: Signal 0x80 `(fence,
+/// value)`, timestamp frequency 0x90, suspend and resume
 /// 0xb8/0xc0, PresentX 0x100, the frame-token submission 0x118 `(count,
-/// lists, token, flags)` (title+0x24821dd).
+/// lists, token, flags)`.
 const fn newer_slot(slot: usize) -> usize {
     if slot >= 14 { slot + 2 } else { slot }
 }
@@ -1250,7 +1266,7 @@ mod tests {
     fn queue_signals_complete_at_once() {
         // Signals complete at once only without `VICTORY_ASYNC_SUBMIT` and
         // `VICTORY_FLIGHT1`, which are off unless the environment sets them
-        // (this fork has no mode lock for tests, `ModeGuard`).
+        // (this line has no mode lock for tests).
         let null = std::ptr::null();
         let desc = QueueDesc {
             kind: 0,
@@ -1277,7 +1293,7 @@ mod tests {
         assert_eq!(slot::<extern "system" fn(This) -> u32>(q, 0x10)(q), 0);
     }
 
-    /// Grand Theft Auto VI's compute queue: `{COMPUTE, 0, pipe 1, queue 0}`.
+    /// The title's compute queue: `{COMPUTE, 0, pipe 1, queue 0}`.
     #[test]
     fn console_queues_are_created_as_on_pc() {
         let null = std::ptr::null();

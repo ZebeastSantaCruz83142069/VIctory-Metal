@@ -109,6 +109,16 @@ pub(crate) struct Plan {
     /// Whether `barriers` already order all intra-wave LDS accesses of a
     /// one-wave group (so `Lower::new` marks LDS as synced).
     pub syncs_lds: bool,
+    /// The branches are `s_cbranch_execz` skips kept for the group (`emit::walk`, `Options::halves_group_skip`):
+    /// the analyses of what every lane runs take them as the group's.
+    pub keeps_skips: bool,
+}
+
+impl Plan {
+    /// `plan` where it keeps skips, else none: what those analyses are given.
+    pub(crate) fn of_skips(plan: Option<&Plan>) -> Option<&Plan> {
+        plan.filter(|p| p.keeps_skips)
+    }
 }
 
 /// `input`'s program translated with single-console-wave regions lowered in
@@ -198,6 +208,7 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
         branches: Map::default(),
         barriers: Set::default(),
         syncs_lds: false,
+        keeps_skips: false,
     };
     let mut branch_specs: Vec<(usize, usize, usize)> = Vec::new();
     let mut lockstep_branch_flags = vec![false; n];
@@ -481,6 +492,7 @@ fn one_wave_exact(
         branches: Map::default(),
         barriers: Set::default(),
         syncs_lds: cs.lds_bytes() > 0,
+        keeps_skips: false,
     };
 
     // Classify every reachable branch block.

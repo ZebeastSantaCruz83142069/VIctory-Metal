@@ -487,7 +487,7 @@ fn worker() {
                 if let Some(next) = heaps.pop() {
                     break next;
                 }
-                heaps = job.wake.wait(heaps).unwrap_or_else(|e| e.into_inner());
+                heaps = crate::cv::wait_watched(&job.wake, heaps);
             }
         };
         if READY_BYTES.load(Relaxed) >= MAX_READY_BYTES {
@@ -530,7 +530,7 @@ fn process_heap(heap: &Heap) {
     let mut batch = Batch::new(heap);
     let mut handled_resources = std::collections::HashSet::new();
 
-    // 1. Queued texture slots: Tier-0 GPU read-marks first, then PR #1246 fair
+    // 1. Queued texture slots: Tier-0 GPU read-marks first, then fair
     //    1:1 interleaving of retries and fresh slots.
     let due = host.texture_slots_due(frame, 4096);
     for (index, write) in due {

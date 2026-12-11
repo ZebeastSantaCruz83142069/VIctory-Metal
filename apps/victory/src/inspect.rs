@@ -167,7 +167,7 @@ mod tests {
 
     #[test]
     fn dll_flags_names_every_bit_the_title_sets() {
-        // The title executable of Series 1.0.2.1 carries 0x8160.
+        // A Series title executable can carry 0x8160.
         assert_eq!(
             dll_flags(0x8160),
             "  (high-entropy-va, dynamic-base, nx, terminal-server-aware)"

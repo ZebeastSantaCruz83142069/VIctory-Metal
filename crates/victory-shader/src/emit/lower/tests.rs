@@ -1457,7 +1457,7 @@ fn a_read_after_another_lanes_write_syncs_in_a_split_wave() {
 
 #[test]
 fn a_divergent_write_syncs_at_the_join_before_the_read() {
-    // 34d88edf583f3778's shape: lanes with v0 = 0 write, all read.
+    // A shape seen in a title program: lanes with v0 = 0 write, all read.
     let mut w = vec![V_LSHLREV_V1_2_V0, SAVE_EXEC, CMPX_V0_EQ_0, skip(2)];
     w.extend(DS_WRITE_V1_V0);
     w.push(RESTORE_EXEC);
@@ -1848,6 +1848,11 @@ const fn global(op: u32, vdst: u8, vaddr: u8, saddr: u8, offset: u32) -> [u32; 2
 /// root constants s[0:1] (and s2, s3), the raw UAV of table entry 0 (s4) in
 /// s[8:11], around `body`.
 fn lower_memory(body: &[u32]) -> Lowered {
+    lower_memory_mac(body, Default::default())
+}
+
+/// [`lower_memory`] with the Mac line's switches `mac`.
+fn lower_memory_mac(body: &[u32], mac: super::Mac) -> Lowered {
     let mut words = vec![
         0xBE85_0380, // s_mov_b32 s5, 0
         0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
@@ -1869,10 +1874,12 @@ fn lower_memory(body: &[u32]) -> Lowered {
         user_data: 4,
         slot: 1,
     };
-    let l = lower_with(
+    let l = lower_mac(
         &words,
         vec![constants, root(RootType::Table, 4, 1)],
         vec![buffer],
+        false,
+        mac,
     )
     .expect("lower");
     assert!(l.memory);
@@ -1911,6 +1918,14 @@ fn the_null_pair_is_read_once_in_the_entry_block() {
 /// its own.
 #[test]
 fn a_box32_nodes_tail_reuses_its_heads_lookup() {
+    for branch in [0, 2] {
+        a_box32_nodes_tail_reuses_its_heads_lookup_with(branch);
+    }
+}
+
+/// [`a_box32_nodes_tail_reuses_its_heads_lookup`] with `Mac::bvh_branch` =
+/// `branch`; at 2 the packed bounds are widened only on the box16 branch.
+fn a_box32_nodes_tail_reuses_its_heads_lookup_with(branch: u8) {
     // The descriptor in s[12:15], based at the pointer.
     let mut w = vec![
         0x908C_8800, // s_lshr_b64 s[12:13], s[0:1], 8
@@ -1926,7 +1941,10 @@ fn a_box32_nodes_tail_reuses_its_heads_lookup() {
     w.extend([0xF198_9F01, 20 << 8 | (12 >> 2) << 16 | 2]);
     // buffer_store_dwordx4 v[20:23], off, s[8:11], 0
     w.extend([0xE078_0000, 0x8002_1400]);
-    let l = lower_memory(&w);
+    let l = lower_memory_mac(&w, super::Mac { bvh_branch: branch, ..Default::default() });
+    if branch == 2 {
+        assert_eq!(l.guarded_half_decodes, 24);
+    }
     let [loads, table] = &l.raw_loads;
     let at = |b: usize| loads.iter().filter(|&&x| x == b).count();
     assert_eq!(table.len(), 1 + 2 + 2, "{table:?}");
@@ -1942,7 +1960,7 @@ fn a_box32_nodes_tail_reuses_its_heads_lookup() {
 /// immediate) of a raw SRV at table dword 0 (s0), each dword stored to the
 /// raw UAV at table dword 4 so all are read, lowered with
 /// `Mac::wide_loads` = `wide`: the `rawBufferLoad` calls, as their offset
-/// and mask (after 64bitMango 759c4d6b's test).
+/// and mask.
 fn scalar_load_raw_loads(count: u32, offset: i32, wide: bool) -> Vec<(Option<u32>, Option<u32>)> {
     let op = match count {
         4 => 10,
@@ -2043,7 +2061,7 @@ fn a_scalar_load_wrapping_past_32_bits_is_read_a_dword_a_call() {
     assert_eq!(wide, [(Some(0xffff_fff0), Some(0xF))]);
 }
 
-/// Mac (`Mac::cross_page_reads`, VIctory-macOS #595): a scalar load of four
+/// Mac (`Mac::cross_page_reads`): a scalar load of four
 /// dwords from title memory (a pointer in root constants) gains the next
 /// page's lookup (in a block only lanes whose read crosses run)
 /// (its level-1 block and its entry, two loads) and a one-dword load
@@ -2191,4 +2209,111 @@ fn only_the_named_constant_dword_is_the_host_frame_time() {
     assert!(frame_seconds_reads(ResourceType::Srv, 0x3a0, Some(0x3a4)).0.is_empty());
     // At the load's first dword too.
     assert_eq!(frame_seconds_reads(ResourceType::Cbv, 0x3a4, Some(0x3a4)).0.len(), 1);
+}
+
+/// Wave64 compute shaders split into 32-lane halves (`host_wave32`) hoist
+/// `EXEC` ballots for intra-half cross-lane ops (`ds_swizzle_b32`,
+/// `ds_bpermute_b32`, `v_permlanex16_b32`) out of divergent branches into
+/// `EXEC`'s defining block (block 0), avoiding in-branch ballots.
+#[test]
+fn wave64_halves_hoist_exec_ballots_out_of_divergent_branches() {
+    // s_mov_b64 s[2:3], exec
+    const SAVE_EXEC: u32 = 0xBE82_047E;
+    // s_mov_b64 exec, s[2:3]
+    const RESTORE_EXEC: u32 = 0xBEFE_0402;
+    // v_cmpx_lt_u32 exec, 5, v0 (narrow EXEC to lanes > 5)
+    const NARROW_EXEC: u32 = 0x7DA2_0085;
+    // s_cbranch_execz +n words
+    let execz = |n: u32| 0xBF88_0000 | n;
+
+    let cases: [(&str, &[u32]); 3] = [
+        // ds_swizzle_b32 v2, v1 offset:0x80B1 (quad xor-1 swizzle)
+        ("ds_swizzle_b32", &[0xD8D4_80B1, 0x0200_0001]),
+        // ds_bpermute_b32 v2, v3, v1 (opcode 0x0b3 -> 0xD800_0000 | 0x0b3 << 18)
+        ("ds_bpermute_b32", &[0xDACC_0000, 0x0200_0103]),
+        // v_permlanex16_b32 v2, v1, s6, s7 (opcode 0x378, FI=0, BOUND_CTRL=1)
+        ("v_permlanex16_b32", &[0xD778_1002, 0x001C_0D01]),
+    ];
+
+    for (name, op) in cases {
+        let mut words = vec![
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xFA00_0000,
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xBE86_0380, // s_mov_b32 s6, 0
+            0xBE87_0380, // s_mov_b32 s7, 0
+            0x7E02_0281, // v_mov_b32 v1, 1
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x7E06_0280, // v_mov_b32 v3, 0
+            SAVE_EXEC,
+            NARROW_EXEC,
+            execz(op.len() as u32),
+        ];
+        words.extend_from_slice(op);
+        words.extend_from_slice(&[
+            RESTORE_EXEC,
+            0xE070_0000, // buffer_store_dword v2, off, s[8:11], 0
+            0x8002_0200,
+            S_ENDPGM,
+        ]);
+
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 8,
+            layout: vec![root(RootType::Table, 0, 0)],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [64, 1, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, true, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let lowered = lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+            atomic_locks: false,
+            halves_local: super::HalvesLocal::default(),
+            mac: super::Mac { exec_half_ballot: true, ..Default::default() },
+            atomic_lock_rounds: false,
+            atomic_umax: false,
+            bias_as_gradients: false,
+            narrow_waves: false,
+            host_wave32: true,
+            view_marks: false,
+        })
+        .unwrap_or_else(|e| panic!("{name}: lower failed: {e}"));
+        assert!(
+            !lowered.wave_ballot_blocks.is_empty(),
+            "{name}: expected hoisted waveActiveBallot"
+        );
+        assert!(
+            lowered.wave_ballot_blocks.iter().all(|&b| b == 0),
+            "{name}: waveActiveBallot must be hoisted to entry block 0, got {:?}",
+            lowered.wave_ballot_blocks
+        );
+    }
 }

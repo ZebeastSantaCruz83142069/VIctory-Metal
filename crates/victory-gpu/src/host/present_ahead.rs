@@ -1,5 +1,4 @@
-//! mac (`VICTORY_LANDER=2`, the present sent ahead, 30 November; from
-//! notmytempo `late_free_present`, ryriiiigh): with the relay the present
+//! mac (`VICTORY_LANDER=2`, the present sent ahead): with the relay the present
 //! no longer waits for the flights in the air. The picture's copy to the
 //! back buffer (and the blend pass) is a list of its own, sent to the queue
 //! behind them under the submission lock, in send order, and not waited

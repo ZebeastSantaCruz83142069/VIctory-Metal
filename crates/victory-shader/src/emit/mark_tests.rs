@@ -230,7 +230,7 @@ fn repeated_heap_reads_mark_once_with_host_read_marks() {
 }
 
 /// Mac (prep115): an image load of the texture view whose heap byte offset
-/// the program reads from title memory, as Grand Theft Auto VI's material
+/// the program reads from title memory, as the title's material
 /// reads do: the dword at byte 16 of the buffer view at heap byte 64
 /// (slot 2), then the texture descriptor at that heap byte.
 fn heap_read_by_table(mac: lower::Mac) -> lower::Lowered {

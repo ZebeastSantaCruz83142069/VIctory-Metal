@@ -50,7 +50,7 @@ impl Cache {
     ///
     /// Asks for no file's or folder's metadata, which under Wine is a call
     /// to its mount manager: the pipeline workers look up every shader here,
-    /// and such calls have hung them (VIctory-macOS issue #50).
+    /// and such calls have hung them.
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
         let key = CacheKey::new(converter, input);
         let path = self.path_for(&key);

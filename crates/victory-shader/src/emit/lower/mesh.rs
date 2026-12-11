@@ -1,8 +1,22 @@
 //! Mesh shader output signatures, counts and lane indices.
 
-use super::{Attr, Bin, HashMap, Lower, SigElement, V, Why, pred};
+use super::{Attr, Bin, Cast, HashMap, Lower, SigElement, V, Why, pred};
+use crate::emit::mesh_cv::{CV_SLOT, CvShape};
 use crate::emit::mesh_size;
 use crate::emit::shader::Mesh;
+
+/// Mac (`Mac::mesh_cv`): a mesh program lowered as compute
+/// (`emit::mesh_cv`): the output buffer, the byte where the group's block
+/// starts (non-indexed) or where its vertices/indices start (indexed), and
+/// what the block holds.
+pub(super) struct Cv {
+    handle: V,
+    block: V,
+    vblock: V,
+    iblock: V,
+    vbase_idx: V,
+    pub(super) shape: CvShape,
+}
 
 /// Semantic key `(UPPERCASE_NAME, index)` -> 4-bit absolute channel mask of
 /// arbitrary (`kind == 0`) inputs read by the paired pixel shader.
@@ -71,7 +85,7 @@ pub(super) const CLIP_NAME: &str = "VCLIP";
 /// that whole `float4` rows come first, then three, two and one components:
 /// Metal lays the rows out in register order, a `float4` on a 16-byte
 /// boundary and three components packed in 12 bytes, so a `float4` after an
-/// odd number of `xyz` rows costs 4 bytes of padding (notes/mesh-size.md).
+/// odd number of `xyz` rows costs 4 bytes of padding.
 ///
 /// With `distances_last` as well, rows that hold only clip or cull distances
 /// take the last registers, after the arbitrary rows. This alone saves
@@ -813,22 +827,222 @@ impl Lower<'_> {
             self.s.m.i32(mesh.max_vertices),
             self.s.m.i32(mesh.max_primitives),
         );
-        self.s
-            .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        if self.x.mac.mesh_cv {
+            self.cv_begin(threads, mesh);
+        } else {
+            self.s
+                .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        }
         let flat = self.mesh_thread();
         let guard = (threads > mesh.max_primitives).then(|| self.s.m.cmp(e, pred::IULT, flat, p));
         let at = self.begin_guarded(guard);
         let z = self.s.m.i32(0);
-        self.s.op(
-            self.cur,
-            "emitIndices",
-            Attr::NoUnwind,
-            void,
-            169,
-            &[flat, z, z, z],
-        );
+        if self.cv.is_some() {
+            self.cv_store_indices([z, z, z]);
+        } else {
+            self.s.op(
+                self.cur,
+                "emitIndices",
+                Attr::NoUnwind,
+                void,
+                169,
+                &[flat, z, z, z],
+            );
+        }
         self.end_guarded(at, &[]);
         Ok(())
+    }
+
+    /// Mac (`Mac::mesh_cv`): the output buffer and the group's block, in
+    /// the entry block. The group is the dispatch's flattened by the counts
+    /// in the buffer's header.
+    fn cv_begin(&mut self, threads: u32, mesh: Mesh) {
+        let shape =
+            CvShape::of(threads, mesh.max_vertices, mesh.max_primitives, &self.s.outputs, &self.s.prims, mesh.topology == 1);
+        let e = self.s.entry;
+        let i32t = self.s.t.i32;
+        let h = self.s.root_uav_handle(CV_SLOT, false);
+        let undef = self.s.m.undef(i32t);
+        // Header: [0]=gx, [1]=gy, [2]=gz, [3]=index_rel_off (indexed mode).
+        let mask = if shape.is_indexed() { 15u8 } else { 3u8 };
+        let args = [h, self.s.m.i32(0), undef, self.s.m.i8(mask), self.s.m.i32(4)];
+        let r = self.s.op(e, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &args);
+        let hdr_u32 = |m: &mut super::super::bitcode::Module, k: u32| {
+            let f = m.extract(e, r, k);
+            m.cast(e, Cast::Bitcast, f, i32t)
+        };
+        let gx = hdr_u32(&mut self.s.m, 0);
+        let gy = hdr_u32(&mut self.s.m, 1);
+        let ids: Vec<V> = (0..3u32)
+            .map(|k| {
+                let k = self.s.m.i32(k);
+                self.s.op(e, "groupId.i32", Attr::ReadNone, i32t, 94, &[k])
+            })
+            .collect();
+        let g = self.s.m.bin(e, Bin::Mul, gy, ids[2]);
+        let g = self.s.m.bin(e, Bin::Add, g, ids[1]);
+        let g = self.s.m.bin(e, Bin::Mul, gx, g);
+        let g = self.s.m.bin(e, Bin::Add, g, ids[0]);
+        if shape.is_indexed() {
+            let index_rel_off = hdr_u32(&mut self.s.m, 3);
+            let max_v = self.s.m.i32(shape.max_vertices);
+            let vbase_idx = self.s.m.bin(e, Bin::Mul, g, max_v);
+            let vstride = self.s.m.i32(shape.vertex_bytes);
+            let voff = self.s.m.bin(e, Bin::Mul, vbase_idx, vstride);
+            let vstart = self.s.m.i32(CvShape::INDEXED_VERTS_OFFSET);
+            let vblock = self.s.m.bin(e, Bin::Add, voff, vstart);
+            let igroup = self.s.m.i32(shape.igroup_bytes());
+            let ioff = self.s.m.bin(e, Bin::Mul, g, igroup);
+            let iblock = self.s.m.bin(e, Bin::Add, index_rel_off, ioff);
+            self.cv = Some(Cv { handle: h, block: vblock, vblock, iblock, vbase_idx, shape });
+        } else {
+            let bytes = self.s.m.i32(shape.block_bytes());
+            let block = self.s.m.bin(e, Bin::Mul, g, bytes);
+            let header = self.s.m.i32(CvShape::HEADER);
+            let block = self.s.m.bin(e, Bin::Add, block, header);
+            self.cv = Some(Cv { handle: h, block, vblock: block, iblock: block, vbase_idx: self.s.m.i32(0), shape });
+        }
+    }
+
+    /// Mac (`Mac::mesh_cv`): raw store of `values` (1..=4 dwords) at byte `off`
+    /// in the CV output UAV.
+    fn cv_raw_store(&mut self, off: V, values: &[V]) {
+        let h = self.cv.as_ref().expect("mesh as compute").handle;
+        let c = self.cur;
+        let undef = self.s.m.undef(self.s.t.i32);
+        let mut args = vec![h, off, undef];
+        args.extend(values);
+        args.resize(3 + 4, undef);
+        args.push(self.s.m.i8((1u8 << values.len()) - 1));
+        args.push(self.s.m.i32(4));
+        let void = self.s.t.void;
+        self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+    }
+
+    /// Mac (`Mac::mesh_cv`): dwords at the lane's `stride`-byte slot `at`
+    /// bytes into the group's block, plus `byte`; a lane at or past `slots`
+    /// stores to the trash bytes instead (never past its allocation).
+    fn cv_store(&mut self, at: u32, stride: u32, byte: u32, slots: u32, values: &[V]) {
+        let (indexed, block, vblock, trash_at) = {
+            let cv = self.cv.as_ref().expect("mesh as compute");
+            (cv.shape.is_indexed(), cv.block, cv.vblock, cv.shape.trash_at())
+        };
+        let flat = self.mesh_thread();
+        let c = self.cur;
+        let stride_v = self.s.m.i32(stride);
+        let off = self.s.m.bin(c, Bin::Mul, flat, stride_v);
+        let slots_v = self.s.m.i32(slots);
+        let inside = self.s.m.cmp(c, pred::IULT, flat, slots_v);
+        let off = if indexed {
+            // `at` is 0 for vertex stores in indexed mode.
+            let off = if byte != 0 {
+                let k = self.s.m.i32(byte);
+                self.s.m.bin(c, Bin::Add, off, k)
+            } else {
+                off
+            };
+            let off = self.s.m.bin(c, Bin::Add, vblock, off);
+            let trash = self.s.m.i32(CvShape::TRASH_OFFSET);
+            self.s.m.select(c, inside, off, trash)
+        } else {
+            let k = self.s.m.i32(at + byte);
+            let off = self.s.m.bin(c, Bin::Add, off, k);
+            let trash = self.s.m.i32(trash_at);
+            let off = self.s.m.select(c, inside, off, trash);
+            self.s.m.bin(c, Bin::Add, off, block)
+        };
+        self.cv_raw_store(off, values);
+    }
+
+    /// Mac (`Mac::mesh_cv`): coalesced stores for one export instruction's
+    /// ready `(element, col, suffix, value)` list — contiguous dwords within
+    /// a 16-byte row become a single `rawBufferStore.i32` (up to `vec4`).
+    pub(super) fn cv_store_outputs(&mut self, primitive: bool, ready: &[(usize, u8, &str, V)]) {
+        let (at, stride, slots, indexed) = {
+            let shape = &self.cv.as_ref().expect("mesh as compute").shape;
+            let (at, stride, slots) = if primitive {
+                (shape.prim_at(), shape.prim_bytes, shape.max_primitives)
+            } else {
+                (0, shape.vertex_bytes, shape.max_vertices)
+            };
+            (at, stride, slots, shape.is_indexed())
+        };
+        if indexed && primitive {
+            return;
+        }
+        let mut items: Vec<(u32, usize, V)> = Vec::with_capacity(ready.len());
+        for (seq, &(id, col, suffix, x)) in ready.iter().enumerate() {
+            let Some(byte) = self.cv.as_ref().expect("mesh as compute").shape.byte(primitive, id, col) else {
+                continue;
+            };
+            let x = if suffix == ".f32" { self.as_int(x) } else { x };
+            items.push((byte, seq, x));
+        }
+        // Sort by byte offset, keeping the latest write if the same channel appears twice.
+        items.sort_by_key(|&(byte, seq, _)| (byte, seq));
+        let mut dedup: Vec<(u32, V)> = Vec::with_capacity(items.len());
+        for (byte, _, x) in items {
+            if let Some(last) = dedup.last_mut()
+                && last.0 == byte
+            {
+                last.1 = x;
+            } else {
+                dedup.push((byte, x));
+            }
+        }
+        let mut i = 0;
+        while i < dedup.len() {
+            let b0 = dedup[i].0;
+            let row0 = b0 / 16;
+            let mut vals = [dedup[i].1; 4];
+            let mut n = 1usize;
+            while i + n < dedup.len() && n < 4 {
+                let bk = dedup[i + n].0;
+                if bk / 16 != row0 || bk != b0 + 4 * n as u32 {
+                    break;
+                }
+                vals[n] = dedup[i + n].1;
+                n += 1;
+            }
+            self.cv_store(at, stride, b0, slots, &vals[..n]);
+            i += n;
+        }
+    }
+
+    /// Mac (`Mac::mesh_cv`): the lane's primitive's three vertex indices.
+    pub(super) fn cv_store_indices(&mut self, indices: [V; 3]) {
+        let (indexed, iblock, vbase_idx, max_v, max_p, index_at) = {
+            let cv = self.cv.as_ref().expect("mesh as compute");
+            (
+                cv.shape.is_indexed(),
+                cv.iblock,
+                cv.vbase_idx,
+                cv.shape.max_vertices,
+                cv.shape.max_primitives,
+                cv.shape.index_at(),
+            )
+        };
+        if indexed {
+            let flat = self.mesh_thread();
+            let c = self.cur;
+            let last = self.s.m.i32(max_v.saturating_sub(1));
+            let mut gidx = [indices[0]; 3];
+            for k in 0..3 {
+                let over = self.s.m.cmp(c, pred::IUGT, indices[k], last);
+                let clamped = self.s.m.select(c, over, last, indices[k]);
+                gidx[k] = self.s.m.bin(c, Bin::Add, vbase_idx, clamped);
+            }
+            let twelve = self.s.m.i32(12);
+            let off = self.s.m.bin(c, Bin::Mul, flat, twelve);
+            let off = self.s.m.bin(c, Bin::Add, iblock, off);
+            let slots_v = self.s.m.i32(max_p);
+            let inside = self.s.m.cmp(c, pred::IULT, flat, slots_v);
+            let trash = self.s.m.i32(CvShape::TRASH_OFFSET);
+            let off = self.s.m.select(c, inside, off, trash);
+            self.cv_raw_store(off, &gidx);
+        } else {
+            self.cv_store(index_at, 12, 0, max_p, &indices);
+        }
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and

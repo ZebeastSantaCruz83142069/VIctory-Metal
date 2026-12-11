@@ -143,3 +143,59 @@ fn writes_the_emitters_mesh_program_for_the_wine_test() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(std::path::Path::new(&dir).join("emitted_ms.dxil"), &ms.dxil).unwrap();
 }
+
+/// `bin_fast(Bin::SDiv, 1.0, x, 0x1F)` (used by `VICTORY_FAST_RCP=1` for `v_rcp_f32`)
+/// produces valid LLVM 3.7 DXIL bitcode that Metal Shader Converter accepts.
+#[test]
+fn the_converter_accepts_fast_rcp_fdiv() {
+    use super::bitcode::{Attr, Bin, Term};
+    use super::container::SigElement;
+    use super::shader::Shader;
+    use victory_metal_proto::STAGE_VERTEX;
+
+    let mut s = Shader::new(false);
+    let b = s.entry;
+    s.inputs = vec![SigElement {
+        name: "SV_VertexID".into(),
+        index: 0,
+        kind: 1,
+        comp: 5,
+        interp: 0,
+        row: Some(0),
+        col: 0,
+        cols: 1,
+        usage: 1,
+        half: false,
+    }];
+    s.outputs = vec![SigElement {
+        name: "SV_Position".into(),
+        index: 0,
+        kind: 3,
+        comp: 9,
+        interp: 0,
+        row: Some(0),
+        col: 0,
+        cols: 4,
+        usage: 0xF,
+        half: false,
+    }];
+    let undef = s.m.undef(s.t.i32);
+    let args = [s.m.i32(0), s.m.i32(0), s.m.i8(0), undef];
+    let vid = s.op(b, "loadInput.i32", Attr::ReadNone, s.t.i32, 4, &args);
+    let vf = s.m.cast(b, super::bitcode::Cast::UiToFp, vid, s.t.f32);
+    let one = s.m.f32(1.0f32.to_bits());
+    let denom = s.m.bin(b, Bin::Add, vf, one);
+    let rcp = s.m.bin_fast(b, Bin::SDiv, one, denom, 0x1F);
+    for col in 0..4u8 {
+        let v = if col == 0 { rcp } else { one };
+        let args = [s.m.i32(0), s.m.i32(0), s.m.i8(col), v];
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
+    }
+    s.m.terminate(b, Term::Ret);
+    let dxil = s.finish();
+    let Some(made) = convert(&dxil, STAGE_VERTEX) else {
+        return;
+    };
+    let made = made.unwrap_or_else(|e| panic!("fdiv fast rejected by MSC: {e}"));
+    assert!(!made.metallib.is_empty());
+}

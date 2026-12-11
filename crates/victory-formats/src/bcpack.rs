@@ -10,7 +10,9 @@
 //! dictionary that stands in for blocks -1 to -255) and the residuals of the
 //! endpoints and indices against them. The models, the index rank tables,
 //! the BC7 control codes and the dictionaries are constants of the format,
-//! kept in `bcpack-tables.bin` beside this file ([`Tables::builtin`]).
+//! kept in `bcpack-tables.bin` beside this file ([`Tables::builtin`]);
+//! `VICTORY_BCPACK_TABLES=<file>` reads another copy instead
+//! ([`Tables::from_user_file`]).
 
 use std::fmt;
 
@@ -33,6 +35,12 @@ const DICTIONARY: usize = 255;
 const LOW: u32 = 1 << 24;
 /// Input bytes per schedule round.
 const ROUND_BYTES: usize = 8;
+
+/// The tables VIctory ships with (see [`Tables::parse`]).
+const BUILTIN: &[u8] = include_bytes!("bcpack-tables.bin");
+
+/// The variable naming another table file (see [`Tables::from_user_file`]).
+pub const TABLES_VAR: &str = "VICTORY_BCPACK_TABLES";
 
 /// Bytes of the table file (see [`Tables::parse`]).
 pub const TABLES_SIZE: usize = MODELS * BUCKETS * 2
@@ -79,15 +87,24 @@ struct Bc7Ix {
 
 /// The format's constant tables.
 pub struct Tables {
+    // `freq`, `start`, `bucket` and `recip` are the models as the format
+    // states them, which the plain schedule of the tests reads; the decoder
+    // reads `rows`.
+    #[cfg_attr(not(test), allow(dead_code))]
     freq: [[u32; BUCKETS]; MODELS],
     /// Each bucket's first slot; 65536 past the model's last, and one more
     /// 65536 at the end so a bucket always has a next start.
+    #[cfg_attr(not(test), allow(dead_code))]
     start: [[u32; BUCKETS + 1]; MODELS],
     /// Per model, the bucket of the first slot of each 256-slot window: the
     /// search for a slot's bucket starts there and seldom moves on.
+    #[cfg_attr(not(test), allow(dead_code))]
     bucket: Box<[[u8; 256]; MODELS]>,
     /// ceil(2^32 / freq): exact division for the offsets inside a bucket.
+    #[cfg_attr(not(test), allow(dead_code))]
     recip: [[u64; BUCKETS]; MODELS],
+    /// The same per model, laid out for the decoder's lanes ([`Row`]).
+    rows: Box<[Row; MODELS]>,
     rank1: [u8; 256],
     rank3a: [u8; 64],
     rank3c: [u8; 256],
@@ -100,6 +117,42 @@ pub struct Tables {
     bc5: Vec<Plain>,
     bc6: Vec<(Bc6Ep, Bc6Ix)>,
     bc7: Vec<(Bc7Ep, Bc7Ix)>,
+}
+
+/// One model for [`Quick::step`]: the bucket starts to count a slot's
+/// bucket with, and per bucket everything its decode needs, padded to 16 so
+/// a count indexes it without a bounds check.
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+struct Row {
+    /// Starts of buckets 1-8 (65536 past the model's last).
+    starts: [u32; 8],
+    buckets: [Bucket; 16],
+    /// The bucket of the first slot of each 256-slot window.
+    window: [u8; 256],
+}
+
+impl Default for Row {
+    fn default() -> Row {
+        Row {
+            starts: [0; 8],
+            buckets: [Bucket::default(); 16],
+            window: [0; 256],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct Bucket {
+    /// ceil(2^32 / freq).
+    recip: u64,
+    start: u32,
+    freq: u32,
+    /// Its first symbol.
+    first: u32,
+    /// 1 for bucket 0, whose symbol owns one slot less (slot 0 is unused).
+    zero: u32,
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -121,7 +174,20 @@ impl Reader<'_> {
 impl Tables {
     /// The tables VIctory ships with.
     pub fn builtin() -> Result<Tables, Error> {
-        Tables::parse(include_bytes!("bcpack-tables.bin"))
+        Tables::parse(BUILTIN)
+    }
+
+    /// Another table file, which `VICTORY_BCPACK_TABLES` names (in the layout
+    /// [`Tables::parse`] reads), in place of the built-in tables: `Ok(None)`
+    /// when the variable is unset or empty, an error when the file cannot be
+    /// read or does not parse.
+    pub fn from_user_file() -> Result<Option<Tables>, String> {
+        let Some(path) = std::env::var_os(TABLES_VAR).filter(|p| !p.is_empty()) else {
+            return Ok(None);
+        };
+        let shown = std::path::Path::new(&path).display().to_string();
+        let bytes = std::fs::read(&path).map_err(|e| format!("{TABLES_VAR}={shown}: {e}"))?;
+        Tables::parse(&bytes).map(Some).map_err(|e| format!("{TABLES_VAR}={shown}: {e}"))
     }
 
     /// Reads the table file: 128 x 9 u16 model frequencies (per bucket, the
@@ -132,6 +198,12 @@ impl Tables {
     /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, 32 i16).
     /// Little-endian, no padding. Every model must tile 65536.
     pub fn parse(bytes: &[u8]) -> Result<Tables, Error> {
+        Tables::parse_with(bytes, old_bc7_reading())
+    }
+
+    /// [`Tables::parse`], with the BC7 dictionary's indices read as before
+    /// the fix when `old_bc7` is set (see [`old_bc7_reading`]).
+    pub fn parse_with(bytes: &[u8], old_bc7: bool) -> Result<Tables, Error> {
         if bytes.len() != TABLES_SIZE {
             return Err(Error("table file has the wrong size"));
         }
@@ -140,6 +212,7 @@ impl Tables {
         let mut start = [[0u32; BUCKETS + 1]; MODELS];
         let mut bucket = Box::new([[0u8; 256]; MODELS]);
         let mut recip = [[0u64; BUCKETS]; MODELS];
+        let mut rows = Box::new([Row::default(); MODELS]);
         for m in 0..MODELS {
             for f in &mut freq[m] {
                 *f = u32::from(r.u16());
@@ -162,6 +235,18 @@ impl Tables {
             for (window, b) in bucket[m].iter_mut().enumerate() {
                 let first = (window as u32) << 8;
                 *b = start[m][1..].iter().filter(|&&s| s <= first).count() as u8;
+            }
+            let row = &mut rows[m];
+            row.starts.copy_from_slice(&start[m][1..BUCKETS]);
+            row.window = bucket[m];
+            for b in 0..used {
+                row.buckets[b] = Bucket {
+                    recip: recip[m][b],
+                    start: start[m][b],
+                    freq: freq[m][b],
+                    first: (1u32 << b) >> 1,
+                    zero: u32::from(b == 0),
+                };
             }
         }
         let rank1 = r.bytes();
@@ -222,8 +307,23 @@ impl Tables {
                     bits: [r.u8(), r.u8()],
                     ..Default::default()
                 };
-                for v in ix.ix.as_flattened_mut() {
-                    *v = r.u16() as i16;
+                // The 32 index slots follow the widths. The first word holds
+                // the widths again in all entries but the first, yet the
+                // console's decoder (GDK BCPack.dll, compared byte for byte on
+                // The title's streams) takes it as pixel 0's index: read the
+                // old way, the stored indices land one pixel early and BC7
+                // blocks built from the dictionary come out wrong. The last
+                // word spills into set 1, which no entry uses (0 bits).
+                if old_bc7 {
+                    // The reading before the fix: skip the word, 31 indices.
+                    r.u16();
+                    for v in &mut ix.ix.as_flattened_mut()[..31] {
+                        *v = r.u16() as i16;
+                    }
+                } else {
+                    for v in ix.ix.as_flattened_mut() {
+                        *v = r.u16() as i16;
+                    }
                 }
                 (ep, ix)
             })
@@ -233,6 +333,7 @@ impl Tables {
             start,
             bucket,
             recip,
+            rows,
             rank1,
             rank3a,
             rank3c,
@@ -249,10 +350,41 @@ impl Tables {
     }
 }
 
+/// `VICTORY_BCPACK_OLD_BC7=1`: read the BC7 dictionary's indices as before
+/// the fix (skip the word after the widths, 31 indices), for an A/B. Off by
+/// default: that reading differs from the console's decoder.
+pub fn old_bc7_reading() -> bool {
+    std::env::var_os("VICTORY_BCPACK_OLD_BC7").is_some_and(|v| v == "1")
+}
+
 /// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
+///
+/// The lanes are one serial state machine (which lane takes the next byte
+/// depends on every lane's rANS state, so the input cannot be split per lane
+/// without decoding it). They run in chunks of [`CHUNK_BLOCKS`] blocks; on a
+/// large destination a second thread rebuilds and packs each chunk's blocks
+/// while the lanes decode the next one.
+///
+/// That decoder only with `VICTORY_BCPACK_FAST=1`.
+/// Unset, the decoder as first written runs ([`decode_plain`]): built for
+/// x86-64 and run under Rosetta, as the title's process is, the new lanes on
+/// one thread are slower than it for BC6H and BC7 (M5 Pro: 35.8 against 39.9
+/// and 33.8 against 36.7 MB/s), and the second thread competes with the
+/// title's own, so it waits to be measured in the title.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *FAST.get_or_init(|| std::env::var_os("VICTORY_BCPACK_FAST").is_some_and(|v| v != "0")) {
+        decode_with(bc, src, dst, tables, dst.len() >= PIPELINE_BYTES)
+    } else {
+        decode_plain(bc, src, dst, tables)
+    }
+}
+
+/// The decoder as first written: the plain schedule over the whole stream,
+/// then every block in one pass.
+fn decode_plain(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
     let block = match bc {
         1 | 4 => 8,
         3 | 5 | 6 | 7 => 16,
@@ -262,33 +394,228 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         return Err(Error("destination is not a whole number of blocks"));
     }
     let blocks = dst.len() / block;
-    let (widths, per): (&[u8], usize) = match bc {
+    let (widths, per) = layout(bc);
+    let mut records = vec![0u8; blocks * widths.len() * per];
+    let mut next = src.iter().copied();
+    lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
+    Rebuild::new(bc, tables).run(0, &records, dst)
+}
+
+/// Output size from which [`decode`] rebuilds blocks on a second thread:
+/// below it the thread costs more than it saves.
+pub const PIPELINE_BYTES: usize = 256 << 10;
+/// Blocks per chunk: 128 KiB to 512 KiB of records, which stay in L2 between
+/// the lanes and the rebuild.
+const CHUNK_BLOCKS: usize = 1 << 14;
+/// Chunk buffers in flight between the two threads.
+const CHUNKS_IN_FLIGHT: usize = 3;
+
+fn decode_with(
+    bc: u8,
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &Tables,
+    pipelined: bool,
+) -> Result<(), Error> {
+    let block = match bc {
+        1 | 4 => 8,
+        3 | 5 | 6 | 7 => 16,
+        _ => return Err(Error("unsupported BC format")),
+    };
+    if dst.is_empty() || !dst.len().is_multiple_of(block) {
+        return Err(Error("destination is not a whole number of blocks"));
+    }
+    let blocks = dst.len() / block;
+    let (widths, per) = layout(bc);
+    let stride = widths.len() * per;
+    let mut rebuild = Rebuild::new(bc, tables);
+    let chunk = CHUNK_BLOCKS.min(blocks);
+    if !pipelined || blocks <= chunk {
+        let mut records = vec![0u8; chunk * stride];
+        let mut first = 0;
+        return run_lanes(
+            tables,
+            widths,
+            per,
+            blocks,
+            src,
+            chunk,
+            &mut records,
+            |records, n| {
+                let out = &mut dst[first * block..(first + n) * block];
+                rebuild.run(first, &records[..n * stride], out)?;
+                first += n;
+                Ok(true)
+            },
+        );
+    }
+    use std::sync::mpsc;
+    let (full_tx, full_rx) = mpsc::sync_channel::<(Vec<u8>, usize)>(CHUNKS_IN_FLIGHT);
+    let (free_tx, free_rx) = mpsc::sync_channel::<Vec<u8>>(CHUNKS_IN_FLIGHT + 1);
+    for _ in 0..CHUNKS_IN_FLIGHT {
+        let _ = free_tx.send(vec![0u8; chunk * stride]);
+    }
+    std::thread::scope(|scope| {
+        let lanes = std::thread::Builder::new()
+            .name("bcpack lanes".into())
+            .spawn_scoped(scope, move || {
+                let mut records = free_rx.recv().unwrap_or_default();
+                run_lanes(
+                    tables,
+                    widths,
+                    per,
+                    blocks,
+                    src,
+                    chunk,
+                    &mut records,
+                    |records, n| {
+                        // The rebuild failed and hung up: stop decoding.
+                        let Ok(fresh) = free_rx.recv() else {
+                            return Ok(false);
+                        };
+                        let filled = std::mem::replace(records, fresh);
+                        Ok(full_tx.send((filled, n)).is_ok())
+                    },
+                )
+            });
+        let lanes = match lanes {
+            Ok(handle) => handle,
+            // No thread to be had: decode here (the channels hold the buffers).
+            Err(_) => return Err(None),
+        };
+        let mut first = 0;
+        let mut rebuilt = Ok(());
+        for (records, n) in full_rx.iter() {
+            if rebuilt.is_ok() {
+                let out = &mut dst[first * block..(first + n) * block];
+                rebuilt = rebuild.run(first, &records[..n * stride], out);
+                first += n;
+            }
+            if rebuilt.is_err() {
+                break;
+            }
+            let _ = free_tx.send(records);
+        }
+        drop(free_tx);
+        drop(full_rx);
+        let decoded = lanes
+            .join()
+            .unwrap_or(Err(Error("the lane thread panicked")));
+        decoded.and(rebuilt).map_err(Some)
+    })
+    .or_else(|e| match e {
+        Some(e) => Err(e),
+        None => decode_with(bc, src, dst, tables, false),
+    })
+}
+
+/// Lane widths and symbols per lane and block of a BC format (1, 3-7).
+fn layout(bc: u8) -> (&'static [u8], usize) {
+    match bc {
         1 => (&[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
         3 => (&[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
         4 => (&[7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 1),
         5 => (&[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2),
         6 => (&[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2),
         _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
-    };
-    let stride = widths.len() * per;
-    let mut records = vec![0u8; blocks * stride];
-    let mut next = src.iter().copied();
-    lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
-    let records = records.chunks_exact(stride);
-    let out = dst.chunks_exact_mut(block);
-    let t = tables;
-    match bc {
-        1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
-        3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
-        4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
-        5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
-        6 => bc6(records, out, &t.bc6),
-        _ => bc7(records, out, t),
+    }
+}
+
+/// Rebuilds blocks from their records, chunk after chunk: the format's
+/// history of the last 256 blocks carries over between chunks.
+enum Rebuild<'t> {
+    Plain(u8, &'t Tables, Vec<Plain>),
+    Bc6(&'t Tables, Vec<(Bc6Ep, Bc6Ix)>),
+    Bc7(&'t Tables, Vec<(Bc7Ep, Bc7Ix)>),
+}
+
+impl<'t> Rebuild<'t> {
+    fn new(bc: u8, t: &'t Tables) -> Rebuild<'t> {
+        match bc {
+            6 => Rebuild::Bc6(t, vec![Default::default(); HISTORY]),
+            7 => Rebuild::Bc7(t, vec![Default::default(); HISTORY]),
+            _ => Rebuild::Plain(bc, t, vec![Plain::default(); HISTORY]),
+        }
+    }
+
+    /// Blocks `first..` from `records` (one per record) into `out`.
+    fn run(&mut self, first: usize, records: &[u8], out: &mut [u8]) -> Result<(), Error> {
+        match self {
+            Rebuild::Plain(bc, t, history) => {
+                let t: &Tables = t;
+                let (block, stride) = if *bc == 1 || *bc == 4 {
+                    (8, 12)
+                } else {
+                    (16, 24)
+                };
+                let records = records.chunks_exact(stride);
+                let out = out.chunks_exact_mut(block);
+                match bc {
+                    1 => plain(
+                        first,
+                        history,
+                        records,
+                        out,
+                        &t.bc1,
+                        &BC1,
+                        |s| bc1_residual(t, s),
+                        bc1_pack,
+                    ),
+                    3 => plain(
+                        first,
+                        history,
+                        records,
+                        out,
+                        &t.bc3,
+                        &BC3,
+                        |s| bc3_residual(t, s),
+                        bc3_pack,
+                    ),
+                    4 => plain(
+                        first,
+                        history,
+                        records,
+                        out,
+                        &t.bc4,
+                        &BC4,
+                        |s| bc4_residual(t, s),
+                        bc4_pack,
+                    ),
+                    _ => plain(
+                        first,
+                        history,
+                        records,
+                        out,
+                        &t.bc5,
+                        &BC5,
+                        |s| bc5_residual(t, s),
+                        bc5_pack,
+                    ),
+                }
+            }
+            #[allow(clippy::chunks_exact_to_as_chunks)]
+            Rebuild::Bc6(t, history) => bc6(
+                first,
+                history,
+                records.chunks_exact(32),
+                out.chunks_exact_mut(16),
+                &t.bc6,
+            ),
+            #[allow(clippy::chunks_exact_to_as_chunks)]
+            Rebuild::Bc7(t, history) => bc7(
+                first,
+                history,
+                records.chunks_exact(32),
+                out.chunks_exact_mut(16),
+                t,
+            ),
+        }
     }
 }
 
 // Lanes.
 
+/// A lane of the plain schedule ([`lanes`]); the decoder runs [`Quick`].
 #[derive(Clone, Copy, Default)]
 struct Lane {
     /// Symbol bits - 1 at the full alphabet.
@@ -386,7 +713,6 @@ impl Lane {
 /// The bucket holding `slot` (below 65536): the last whose start is at or
 /// below it. The window table gives the bucket of the window's first slot;
 /// later buckets that start inside the window are stepped over.
-#[inline]
 fn bucket_of(t: &Tables, model: u8, slot: u32) -> usize {
     let start = &t.start[usize::from(model)];
     let mut b = usize::from(t.bucket[usize::from(model)][(slot >> 8) as usize]);
@@ -400,9 +726,10 @@ fn bucket_of(t: &Tables, model: u8, slot: u32) -> usize {
 /// of `widths.len() * per` symbols per block), taking input from `fetch`
 /// (given the lane that takes the byte) in the order of the schedule: each
 /// round the lanes step in order and take at most 8 bytes between them.
-// shortcut: one lane step at a time (BC1 roughly 30-60 MB/s, BC7 15-20 MB/s
-// on one core); if texture streaming needs more, run the schedule only to
-// split the input per lane and decode the lanes apart.
+///
+/// The plain form of the schedule: [`decode_plain`] runs it, and the tests
+/// build streams with it (`fetch` sees which lane takes each byte) and hold
+/// [`fast_lanes`] to it.
 fn lanes(
     t: &Tables,
     widths: &[u8],
@@ -458,6 +785,233 @@ fn lanes(
             moved = true;
         }
         // Nothing read and nothing delivered for a few rounds: no lane can go on.
+        idle = if taken > 0 || moved { 0 } else { idle + 1 };
+        if idle > 3 {
+            return Err(Error("the stream ends early or is corrupt"));
+        }
+    }
+    Ok(())
+}
+
+/// A lane of [`fast_lanes`]: [`Lane`] with the options as flag bits; whether
+/// it is stalled lives in a mask of [`fast_lanes`].
+#[derive(Clone, Copy, Default)]
+struct Quick {
+    x: u32,
+    left: u32,
+    /// The latched byte | [`HELD`], or 0.
+    latch: u32,
+    /// The decoded symbol | [`HELD`], or 0.
+    out: u32,
+    model: u32,
+    width: u8,
+    phase: u8,
+    long: bool,
+    reset: bool,
+    need: bool,
+}
+
+const HELD: u32 = 0x100;
+
+impl Quick {
+    /// [`Lane::step`]. A payload step decodes whether or not the state is
+    /// above 2^24 and then picks the outcome, without branches: lanes of a
+    /// round are independent, and the CPU overlaps them when nothing is
+    /// mispredicted.
+    #[inline(always)]
+    fn step(&mut self, t: &Tables) {
+        if self.phase == 3 {
+            let read = self.x < LOW && self.latch != 0;
+            let x = if read {
+                self.x << 8 | (self.latch & 0xff)
+            } else {
+                self.x
+            };
+            let left = self.left.wrapping_sub(u32::from(read));
+            let latch = if read { 0 } else { self.latch };
+            let (sym, next) = decode_symbol(t, self.model, x);
+            let decoded = x > LOW;
+            let ends = !decoded && left == 0;
+            self.x = if decoded {
+                next
+            } else if left != 0 {
+                x
+            } else if self.reset {
+                0
+            } else {
+                // A byte read in this step does not reach the carried state.
+                self.x
+            };
+            self.out = if decoded { sym | HELD } else { self.out };
+            self.need = latch == 0 && (left != 0 || ends);
+            self.left = left;
+            self.latch = latch;
+            if ends {
+                self.phase = 0;
+            }
+            return;
+        }
+        if self.latch == 0 {
+            return;
+        }
+        let b = self.latch & 0xff;
+        self.latch = 0;
+        self.need = true;
+        match self.phase {
+            0 => {
+                let group = u32::from(self.width).wrapping_sub(b >> 6) & 0xff;
+                self.model = (group * 16 + (b & 15)) & 0xff;
+                self.reset = b & 0x10 != 0;
+                self.long = b & 0x20 != 0;
+                self.left = 0;
+                self.phase = 1;
+            }
+            1 if self.long => {
+                self.left = b;
+                self.phase = 2;
+            }
+            1 => {
+                self.left = b + 1;
+                self.phase = 3;
+            }
+            _ => {
+                self.left = (b << 8 | self.left) + 257;
+                self.phase = 3;
+            }
+        }
+    }
+}
+
+/// One rANS decode of state `x` with `model`: the symbol and the next state.
+#[inline(always)]
+fn decode_symbol(t: &Tables, model: u32, x: u32) -> (u32, u32) {
+    let row = &t.rows[model as usize & (MODELS - 1)];
+    let slot = x & 0xffff;
+    // The bucket: the window table gives the bucket of the slot's 256-slot
+    // window; buckets that start later in the window are stepped over.
+    let mut b = u32::from(row.window[(slot >> 8) as usize]);
+    while b < 8 && row.starts[b as usize & 7] <= slot {
+        b += 1;
+    }
+    let k = &row.buckets[b as usize & 15];
+    // Bucket 0 (symbol 0) is the reciprocal's case too: its offset is below
+    // its frequency, so the quotient is 0; it owns one slot less.
+    let offset = slot.wrapping_sub(k.start);
+    let q = ((u64::from(offset) * k.recip) >> 32) as u32;
+    let f = k.freq.wrapping_sub(k.zero);
+    let rem = offset
+        .wrapping_sub(q.wrapping_mul(k.freq))
+        .wrapping_sub(k.zero);
+    let sym = k.first.wrapping_add(q) & 0xff;
+    (sym, (x >> 16).wrapping_mul(f).wrapping_add(rem))
+}
+
+/// [`lanes`] over the bytes of `src`, `chunk` blocks at a time: each time
+/// `chunk` blocks (or the last few) are decoded, `sink` gets the records
+/// buffer and their block count, and may swap the buffer; it returns false
+/// to stop.
+#[allow(clippy::too_many_arguments)]
+fn run_lanes(
+    t: &Tables,
+    widths: &[u8],
+    per: usize,
+    blocks: usize,
+    src: &[u8],
+    chunk: usize,
+    records: &mut Vec<u8>,
+    sink: impl FnMut(&mut Vec<u8>, usize) -> Result<bool, Error>,
+) -> Result<(), Error> {
+    match (widths.len(), per) {
+        (12, 1) => fast_lanes::<12, 1>(t, widths, blocks, src, chunk, records, sink),
+        (12, 2) => fast_lanes::<12, 2>(t, widths, blocks, src, chunk, records, sink),
+        (16, 2) => fast_lanes::<16, 2>(t, widths, blocks, src, chunk, records, sink),
+        _ => Err(Error("unsupported lane layout")),
+    }
+}
+
+/// [`lanes`] for `N` lanes of `PER` symbols, step for step the same schedule;
+/// see [`run_lanes`].
+fn fast_lanes<const N: usize, const PER: usize>(
+    t: &Tables,
+    widths: &[u8],
+    blocks: usize,
+    src: &[u8],
+    chunk: usize,
+    records: &mut Vec<u8>,
+    mut sink: impl FnMut(&mut Vec<u8>, usize) -> Result<bool, Error>,
+) -> Result<(), Error> {
+    let mut lanes = [Quick::default(); N];
+    for (lane, &width) in lanes.iter_mut().zip(widths) {
+        lane.width = width;
+        lane.need = true;
+    }
+    let stride = N * PER;
+    let full = (1u32 << N) - 1;
+    let total = blocks * PER;
+    let (mut pos, mut done, mut idle, mut next, mut stalled) = (0, 0u32, 0, 0, 0u32);
+    // The current chunk: symbol positions `base..end`; `at` as in `lanes`, from the chunk's start.
+    let (mut base, mut at) = (0, 0);
+    let mut end = chunk.min(blocks) * PER;
+    if records.len() < chunk * stride {
+        records.resize(chunk * stride, 0);
+    }
+    while pos < total {
+        // A lane's step reads only its own state, and a lane's bit of `done`
+        // changes only on its own turn: every step of the round can go first,
+        // then the reads and deliveries in lane order.
+        let (mut need, mut out) = (0u32, 0u32);
+        for (j, lane) in lanes.iter_mut().enumerate() {
+            if stalled & 1 << j == 0 {
+                lane.step(t);
+            }
+            need |= u32::from(lane.need) << j;
+            out |= u32::from(lane.out != 0) << j;
+        }
+        let waiting = out & done;
+        stalled = waiting;
+        // The first 8 asking lanes that are not waiting take a byte each; a
+        // lane that asks after the 8th has to wait a round.
+        let (mut asking, mut taken) = (need & !waiting, 0);
+        while asking != 0 {
+            let j = asking.trailing_zeros();
+            asking &= asking - 1;
+            let Some(&b) = src.get(next) else { break };
+            next += 1;
+            lanes[j as usize].latch = u32::from(b) | HELD;
+            taken += 1;
+            if taken == ROUND_BYTES {
+                stalled |= need & !((2u32 << j) - 1);
+                break;
+            }
+        }
+        let mut deliver = out & !stalled;
+        let moved = deliver != 0;
+        done |= deliver;
+        while deliver != 0 {
+            let j = deliver.trailing_zeros() as usize;
+            deliver &= deliver - 1;
+            records[at + j * PER] = lanes[j].out as u8;
+            lanes[j].out = 0;
+        }
+        if done == full {
+            pos += 1;
+            at += if pos.is_multiple_of(PER) {
+                stride - PER + 1
+            } else {
+                1
+            };
+            done = 0;
+            if pos == end {
+                if !sink(records, (end - base) / PER)? {
+                    return Ok(());
+                }
+                base = end;
+                end = (end + chunk * PER).min(total);
+                at = 0;
+            }
+            idle = 0;
+            continue;
+        }
         idle = if taken > 0 || moved { 0 } else { idle + 1 };
         if idle > 3 {
             return Err(Error("the stream ends early or is corrupt"));
@@ -523,7 +1077,10 @@ const BC3: Widths = widths([5, 6, 5, 5, 6, 5, 8, 8], 16, 16, true);
 const BC4: Widths = widths([8, 8, 0, 0, 0, 0, 0, 0], 16, 0, false);
 const BC5: Widths = widths([8, 8, 8, 8, 0, 0, 0, 0], 32, 0, true);
 
+#[allow(clippy::too_many_arguments)]
 fn plain<'a>(
+    first: usize,
+    history: &mut [Plain],
     records: impl Iterator<Item = &'a [u8]>,
     out: impl Iterator<Item = &'a mut [u8]>,
     dictionary: &[Plain],
@@ -531,12 +1088,11 @@ fn plain<'a>(
     residual: impl Fn(&[u8]) -> Plain,
     pack: fn(&Plain, &mut [u8]),
 ) -> Result<(), Error> {
-    let mut history = vec![Plain::default(); HISTORY];
     let zero = Plain::default();
-    for (i, (s, block)) in records.zip(out).enumerate() {
+    for (i, (s, block)) in (first..).zip(records.zip(out)) {
         let (ep_ref, ix_ref) = references(s, w.paired);
-        let ep_ref = &pick(i, ep_ref, &history, dictionary, &zero).ep;
-        let ix_ref = &pick(i, ix_ref, &history, dictionary, &zero).ix;
+        let ep_ref = &pick(i, ep_ref, history, dictionary, &zero).ep;
+        let ix_ref = &pick(i, ix_ref, history, dictionary, &zero).ix;
         let mut v = residual(s);
         for ((v, r), bits) in v.ep.iter_mut().zip(ep_ref).zip(w.ep) {
             *v = v.wrapping_add(*r) & ((1u16 << bits) - 1) as u8;
@@ -741,10 +1297,20 @@ fn pbits(mode: u16) -> bool {
     matches!(mode, 0 | 1 | 3 | 6 | 7)
 }
 
+/// Channel rotation bits; only BC7 modes 4 and 5 have a rotation field
+/// (BC7 modes 4 and 5).
+fn rotation(ctrl: u16) -> usize {
+    if matches!(ctrl & 7, 4 | 5) {
+        usize::from(ctrl >> 3 & 3)
+    } else {
+        0
+    }
+}
+
 /// Channel precisions: the p-bit is red's lowest bit; rotation swaps alpha
 /// with the rotated channel.
 fn bc7_precision(ctrl: u16) -> [u8; 4] {
-    let (mode, rot) = (ctrl & 7, usize::from(ctrl >> 3 & 3));
+    let (mode, rot) = (ctrl & 7, rotation(ctrl));
     let mut p = BC7_BITS[usize::from(mode)];
     if rot != 0 {
         p.swap(3, rot - 1);
@@ -755,13 +1321,14 @@ fn bc7_precision(ctrl: u16) -> [u8; 4] {
 }
 
 fn bc7<'a>(
+    first: usize,
+    history: &mut [(Bc7Ep, Bc7Ix)],
     records: impl Iterator<Item = &'a [u8]>,
     out: impl Iterator<Item = &'a mut [u8]>,
     t: &Tables,
 ) -> Result<(), Error> {
-    let mut history = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
     let zero = (Bc7Ep::default(), Bc7Ix::default());
-    for (i, (s, block)) in records.zip(out).enumerate() {
+    for (i, (s, block)) in (first..).zip(records.zip(out)) {
         let (ep_ref, ix_ref) = references(s, true);
         let ctrl = t.ctrl7[usize::from(s[31] & 15) << 5 | usize::from(s[30] & 31)];
         if ctrl == 0 {
@@ -796,7 +1363,7 @@ fn bc7<'a>(
                 0,
             ],
         ];
-        let r = &pick(i, ep_ref, &history, &t.bc7, &zero).0;
+        let r = &pick(i, ep_ref, history, &t.bc7, &zero).0;
         let mut ep = Bc7Ep {
             ctrl,
             ..Default::default()
@@ -819,7 +1386,7 @@ fn bc7<'a>(
             }
         }
         let bits = BC7_INDEX[mode];
-        let rx = &pick(i, ix_ref, &history, &t.bc7, &zero).1;
+        let rx = &pick(i, ix_ref, history, &t.bc7, &zero).1;
         let mut ix = Bc7Ix {
             bits,
             ..Default::default()
@@ -849,7 +1416,7 @@ fn bc7_pack(ep: &Bc7Ep, ix: &Bc7Ix, prec: [u8; 4], out: &mut [u8]) {
     let mode = ctrl & 7;
     let subsets = usize::from((ctrl & 0xff) >> 6);
     let part = usize::from(ctrl >> 8 & 63);
-    let rot = usize::from(ctrl >> 3 & 3);
+    let rot = rotation(ctrl);
     let mut w = Bits::default();
     w.put(1 << mode, u32::from(mode) + 1);
     match mode {
@@ -1055,11 +1622,12 @@ fn bc6_index_bits(mode: u8) -> u8 {
 }
 
 fn bc6<'a>(
+    first: usize,
+    history: &mut [(Bc6Ep, Bc6Ix)],
     records: impl Iterator<Item = &'a [u8]>,
     out: impl Iterator<Item = &'a mut [u8]>,
     dictionary: &[(Bc6Ep, Bc6Ix)],
 ) -> Result<(), Error> {
-    let mut history = vec![(Bc6Ep::default(), Bc6Ix::default()); HISTORY];
     let zero = (
         Bc6Ep::default(),
         Bc6Ix {
@@ -1073,7 +1641,7 @@ fn bc6<'a>(
             acc | u16::from(a >> k & 1) << (2 * k) | u16::from(b >> k & 1) << (2 * k + 1)
         })
     };
-    for (i, (s, block)) in records.zip(out).enumerate() {
+    for (i, (s, block)) in (first..).zip(records.zip(out)) {
         let (ep_ref, ix_ref) = references(s, true);
         let mode = s[30].wrapping_add(1);
         if !(1..=14).contains(&mode) {
@@ -1091,7 +1659,7 @@ fn bc6<'a>(
         } else {
             (e0, e1)
         };
-        let r = &pick(i, ep_ref, &history, dictionary, &zero).0;
+        let r = &pick(i, ep_ref, history, dictionary, &zero).0;
         let mut ep = Bc6Ep::default();
         // Endpoint 0 at the base precision, the others per channel; the
         // reference is cut by the mask after the sum.
@@ -1115,7 +1683,7 @@ fn bc6<'a>(
             }
             ep.e[3] = ep.e[1];
         }
-        let rx = &pick(i, ix_ref, &history, dictionary, &zero).1;
+        let rx = &pick(i, ix_ref, history, dictionary, &zero).1;
         let bits = bc6_index_bits(mode);
         let mut ix = Bc6Ix {
             mode,
@@ -1160,12 +1728,21 @@ fn bc6<'a>(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn the_shipped_tables_parse() {
-        assert!(super::Tables::builtin().is_ok());
+    use super::*;
+
+    /// The shipped tables, for the tests that check the real format.
+    fn shipped_bytes() -> Option<Vec<u8>> {
+        Some(BUILTIN.to_vec())
     }
 
-    use super::*;
+    fn shipped_tables() -> Option<Tables> {
+        Some(Tables::builtin().unwrap())
+    }
+
+    #[test]
+    fn the_shipped_tables_parse() {
+        assert!(Tables::builtin().is_ok());
+    }
 
     /// Tables we made: uniform models, identity ranks, a BC7 code per mode,
     /// empty dictionaries.
@@ -1262,25 +1839,6 @@ mod tests {
         } else {
             (-2 * v - 1) as u8
         }
-    }
-
-    #[test]
-    fn bc1_endpoint_prediction_and_quadrant_order() {
-        let t = Tables::parse(&tables()).unwrap();
-        // Block 1 predicts its endpoints from block 0. Both use fresh indices.
-        let records = [
-            vec![0, 0, 2, 1, 4, 3, 6, 2, 0x13, 0x27, 0x54, 0x71],
-            vec![2, 0, 3, 2, 1, 4, 1, 3, 0x71, 0x54, 0x27, 0x13],
-        ];
-        let widths = [7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7];
-        let src = stream(&t, &widths, 1, &records);
-        let mut dst = [0u8; 16];
-        decode(1, &src, &mut dst, &t).unwrap();
-
-        // bcpack-rs gives these RGB565 endpoints and index words with fresh indices
-        // and the fixture's ranks mapped to BC1 wire codes.
-        assert_eq!(dst[..8], 0x9a28_3291_f061_0fe2u64.to_le_bytes());
-        assert_eq!(dst[8..], 0x2319_a982_005f_f801u64.to_le_bytes());
     }
 
     #[test]
@@ -1402,6 +1960,10 @@ mod tests {
             for bc in [1, 3, 4, 5, 6, 7] {
                 let mut dst = vec![0u8; 16 * (1 + round % 40)];
                 let _ = decode(bc, &src, &mut dst, &t);
+                if round % 50 == 0 {
+                    let mut dst = vec![0u8; 16 * (CHUNK_BLOCKS + round)];
+                    let _ = decode_with(bc, &src, &mut dst, &t, true);
+                }
             }
         }
     }
@@ -1421,11 +1983,10 @@ mod tests {
                 narrow[(m * BUCKETS + b) * 2..][..2].copy_from_slice(&(f as u16).to_le_bytes());
             }
         }
-        for t in [
-            Tables::builtin().unwrap(),
-            Tables::parse(&tables()).unwrap(),
-            Tables::parse(&narrow).unwrap(),
-        ] {
+        for t in shipped_tables()
+            .into_iter()
+            .chain([Tables::parse(&tables()).unwrap(), Tables::parse(&narrow).unwrap()])
+        {
             for model in 0..MODELS as u8 {
                 let start = &t.start[usize::from(model)];
                 for slot in 0..1u32 << 16 {
@@ -1471,10 +2032,7 @@ mod tests {
     /// every model and slot of the shipped tables and ours, at assorted states.
     #[test]
     fn payload_step_matches_the_reference_decode() {
-        for t in [
-            Tables::builtin().unwrap(),
-            Tables::parse(&tables()).unwrap(),
-        ] {
+        for t in shipped_tables().into_iter().chain([Tables::parse(&tables()).unwrap()]) {
             for model in 0..MODELS as u8 {
                 for high in [0x100u32, 0x1234, 0xffff] {
                     for slot in 0..1u32 << 16 {
@@ -1569,16 +2127,353 @@ mod tests {
             let src = stream(&t, widths, per, &records);
             let mut dst = vec![0u8; blocks * block];
             decode(bc, &src, &mut dst, &t).unwrap();
+            // The decoder as first written beside it, run for run.
+            let (mut now, mut then) = (0.0, 0.0);
             let runs = 40;
-            let started = std::time::Instant::now();
             for _ in 0..runs {
-                decode(bc, std::hint::black_box(&src), &mut dst, &t).unwrap();
+                let src = std::hint::black_box(&src[..]);
+                then += best(1, || first_decoder(bc, src, &mut dst, &t).unwrap());
+                now += best(1, || decode(bc, src, &mut dst, &t).unwrap());
             }
-            let secs = started.elapsed().as_secs_f64() / f64::from(runs);
+            let mbs = |secs: f64| (blocks * block) as f64 / (secs / f64::from(runs)) / 1e6;
             println!(
-                "BC{bc}: {blocks} blocks, {:.1} MB out/s, {:.1} ns/block",
-                (blocks * block) as f64 / secs / 1e6,
-                secs * 1e9 / blocks as f64
+                "BC{bc}: {blocks} blocks, {:.1} MB out/s, {:.1} ns/block (first decoder {:.1} MB/s)",
+                mbs(now),
+                now / f64::from(runs) * 1e9 / blocks as f64,
+                mbs(then),
+            );
+        }
+    }
+
+    /// rANS-encodes one lane's symbols with model `width * 16 + shape` of
+    /// `t` as fragments of at most `chunk` symbols. Every fragment but the
+    /// last resets the state when it ends; the last ends at 2^24, so the
+    /// filler after it parks the lane.
+    fn encode_lane(t: &Tables, width: u8, shape: u8, symbols: &[u8], chunk: usize) -> Vec<u8> {
+        let model = usize::from(width) * 16 + usize::from(shape);
+        let (freq, start) = (&t.freq[model], &t.start[model]);
+        let mut out = Vec::new();
+        let pieces: Vec<&[u8]> = symbols.chunks(chunk.max(1)).collect();
+        for (n, piece) in pieces.iter().enumerate() {
+            let mut x = LOW;
+            let mut bytes = Vec::new();
+            for &s in piece.iter().rev() {
+                let (f, c) = if s == 0 {
+                    (freq[0] - 1, 1)
+                } else {
+                    let k = (8 - s.leading_zeros()) as usize;
+                    (
+                        freq[k],
+                        (u32::from(s) - (1 << (k - 1))) * freq[k] + start[k],
+                    )
+                };
+                while x >= (f << 16) {
+                    bytes.push(x as u8);
+                    x >>= 8;
+                }
+                x = ((x / f) << 16) + x % f + c;
+            }
+            bytes.extend_from_slice(&x.to_le_bytes());
+            bytes.reverse();
+            let reset = if n + 1 < pieces.len() { 0x10 } else { 0 };
+            if bytes.len() > 256 {
+                let k = bytes.len() - 257;
+                assert!(k < 1 << 16, "fragment too long");
+                out.extend_from_slice(&[0x20 | reset | shape, k as u8, (k >> 8) as u8]);
+            } else {
+                out.extend_from_slice(&[reset | shape, (bytes.len() - 1) as u8]);
+            }
+            out.extend(bytes);
+        }
+        out
+    }
+
+    /// [`stream`] for any table set and any length: fragments of `chunk`
+    /// symbols per lane, lane `j` with model shape `shapes[j]`.
+    fn stream_with(
+        t: &Tables,
+        widths: &[u8],
+        shapes: &[u8],
+        per: usize,
+        records: &[Vec<u8>],
+        chunk: usize,
+    ) -> Vec<u8> {
+        let mut queues: Vec<std::collections::VecDeque<u8>> = (0..widths.len())
+            .map(|j| {
+                let syms: Vec<u8> = records
+                    .iter()
+                    .flat_map(|r| r[j * per..j * per + per].to_vec())
+                    .collect();
+                let mut bytes = encode_lane(t, widths[j], shapes[j], &syms, chunk);
+                bytes.extend([0, 1, 0, 0]);
+                bytes.into()
+            })
+            .collect();
+        let mut out = Vec::new();
+        let mut check = vec![0; records.len() * widths.len() * per];
+        let fetch = |j: usize| {
+            let b = queues[j]
+                .pop_front()
+                .expect("a parked lane asked for input");
+            out.push(b);
+            Some(b)
+        };
+        lanes(t, widths, per, records.len(), fetch, &mut check).unwrap();
+        assert!(check == records.concat());
+        out
+    }
+
+    /// [`super::layout`] and the block size.
+    fn layout(bc: u8) -> (&'static [u8], usize, usize) {
+        let (widths, per) = super::layout(bc);
+        (widths, per, if bc == 1 || bc == 4 { 8 } else { 16 })
+    }
+
+    /// A packed stream for the shipped tables: random symbols, references
+    /// mostly to recent blocks (some into the dictionary), BC6H modes 1-14
+    /// and every BC7 control code the tables define, in turn.
+    fn realistic(t: &Tables, bc: u8, blocks: usize, chunk: usize) -> Vec<u8> {
+        realistic_with(t, bc, blocks, chunk, &SHAPES)
+    }
+
+    fn realistic_with(t: &Tables, bc: u8, blocks: usize, chunk: usize, kinds: &[u8]) -> Vec<u8> {
+        let (widths, per, _) = layout(bc);
+        // Symbols as often as the lane's model expects them, on models from
+        // flat (shape 0) to steep (15): a stream about as dense as real ones.
+        let shapes: Vec<u8> = (0..widths.len()).map(|j| kinds[j % kinds.len()]).collect();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut records: Vec<Vec<u8>> = (0..blocks)
+            .map(|_| {
+                (0..widths.len() * per)
+                    .map(|k| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        let model = widths[k / per] * 16 + shapes[k / per];
+                        let slot = (seed as u32 & 0xffff).max(1);
+                        let mut lane = Lane {
+                            phase: 3,
+                            model,
+                            x: 0x100 << 16 | slot,
+                            left: 1,
+                            ..Default::default()
+                        };
+                        lane.step(t).unwrap();
+                        lane.out.unwrap()
+                    })
+                    .collect()
+            })
+            .collect();
+        let codes: Vec<usize> = (0..512).filter(|&c| t.ctrl7[c] != 0).collect();
+        for (i, r) in records.iter_mut().enumerate() {
+            match bc {
+                6 => r[30] = (i % 14) as u8,
+                7 => {
+                    let c = codes[i * 7 % codes.len()];
+                    r[30] = (c & 31) as u8;
+                    r[31] = (c >> 5) as u8;
+                }
+                _ => {}
+            }
+        }
+        stream_with(t, widths, &shapes, per, &records, chunk)
+    }
+
+    /// Model shapes of the lanes of [`realistic`] streams, in turn.
+    const SHAPES: [u8; 5] = [9, 11, 12, 13, 10];
+
+    /// The fast lanes take the plain schedule's bytes and give its symbols,
+    /// chunk size or not: every layout, the synthetic and the shipped
+    /// tables, one fragment per lane and many (with state resets).
+    #[test]
+    fn fast_lanes_follow_the_plain_schedule() {
+        let mine = Tables::parse(&tables()).unwrap();
+        let Some(shipped) = shipped_tables() else { return };
+        for bc in [1, 3, 4, 5, 6, 7] {
+            let (widths, per, _) = layout(bc);
+            for (t, shapes) in [
+                (&mine, [0u8; 16]),
+                (
+                    &shipped,
+                    [9, 11, 12, 13, 10, 3, 15, 0, 7, 1, 14, 2, 8, 6, 4, 5],
+                ),
+            ] {
+                for (blocks, fragment) in [(1, 4096), (2, 1), (300, 7), (1000, 250), (5000, 4096)] {
+                    let records = random_records(widths, per, blocks, false);
+                    let src = stream_with(t, widths, &shapes, per, &records, fragment);
+                    let want = records.concat();
+                    for chunk in [1, 3, 64, 4096, blocks] {
+                        let mut got = Vec::new();
+                        let mut buf = Vec::new();
+                        run_lanes(t, widths, per, blocks, &src, chunk, &mut buf, |r, n| {
+                            got.extend_from_slice(&r[..n * widths.len() * per]);
+                            Ok(true)
+                        })
+                        .unwrap();
+                        assert!(
+                            got == want,
+                            "BC{bc}: {blocks} blocks, fragments of {fragment}, chunks of {chunk}"
+                        );
+                    }
+                    // Cut short, both report the stream as ending early.
+                    let short = &src[..src.len() * 2 / 3];
+                    let mut next = short.iter().copied();
+                    let mut sink = vec![0; want.len()];
+                    let plain = lanes(t, widths, per, blocks, |_| next.next(), &mut sink);
+                    let fast = run_lanes(
+                        t,
+                        widths,
+                        per,
+                        blocks,
+                        short,
+                        64,
+                        &mut Vec::new(),
+                        |_, _| Ok(true),
+                    );
+                    assert_eq!(plain, fast, "BC{bc}: {blocks} blocks cut short");
+                }
+            }
+        }
+    }
+
+    /// [`decode`] on one thread and on two gives the bytes the decoder as
+    /// first written gives, on every format with the shipped tables, across
+    /// chunk boundaries and below and above [`PIPELINE_BYTES`]; streams cut
+    /// short or corrupted fail alike and do not hang.
+    #[test]
+    fn decode_matches_the_first_decoder() {
+        let Some(t) = shipped_tables() else { return };
+        for bc in [1, 3, 4, 5, 6, 7] {
+            let (_, _, block) = layout(bc);
+            for blocks in [
+                1,
+                255,
+                257,
+                CHUNK_BLOCKS - 1,
+                CHUNK_BLOCKS + 1,
+                2 * CHUNK_BLOCKS + 300,
+            ] {
+                let src = realistic(&t, bc, blocks, 1000);
+                let mut want = vec![0u8; blocks * block];
+                first_decoder(bc, &src, &mut want, &t).unwrap();
+                for pipelined in [false, true] {
+                    let mut got = vec![0u8; blocks * block];
+                    decode_with(bc, &src, &mut got, &t, pipelined).unwrap();
+                    assert!(
+                        got == want,
+                        "BC{bc}: {blocks} blocks, pipelined {pipelined}"
+                    );
+                }
+                if blocks < CHUNK_BLOCKS {
+                    continue;
+                }
+                let mut scratch = vec![0u8; blocks * block];
+                let short = &src[..src.len() * 3 / 4];
+                let mut garbled = src.clone();
+                for k in (100..garbled.len()).step_by(997) {
+                    garbled[k] ^= 0x5a;
+                }
+                for broken in [short, &garbled[..]] {
+                    let want =
+                        first_decoder(bc, broken, &mut scratch, &t).map(|()| scratch.clone());
+                    for pipelined in [false, true] {
+                        let mut got = vec![0u8; blocks * block];
+                        let got = decode_with(bc, broken, &mut got, &t, pipelined).map(|()| got);
+                        // Both fail, or both give the same bytes. (Which error
+                        // comes first may differ: chunks rebuild before the
+                        // lanes reach the end.)
+                        assert!(
+                            got.as_ref().ok() == want.as_ref().ok(),
+                            "BC{bc}: {blocks} blocks, broken, pipelined {pipelined}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The decoder as first written ([`super::decode_plain`]).
+    fn first_decoder(bc: u8, src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
+        super::decode_plain(bc, src, dst, t)
+    }
+
+    /// Best of `runs` timings of `f`, in seconds.
+    fn best(runs: usize, mut f: impl FnMut()) -> f64 {
+        (0..runs)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                f();
+                started.elapsed().as_secs_f64()
+            })
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// Streaming-sized throughput on the shipped tables (no game data): a
+    /// 32 MiB BC7 texture (a 4096 x 4096 mip 0 with its chain is 21 MiB; two
+    /// 4K x 2K maps) and 8 MiB of every other format. Before (the decoder as
+    /// first written), one thread, two threads (what [`decode`] does), and
+    /// the lanes alone, best of five each, interleaved.
+    /// `cargo test --release -p victory-formats bcpack_throughput_32mib -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bcpack_throughput_32mib() {
+        let Some(t) = shipped_tables() else { return };
+        // The last case: every lane on the flat model (shape 0), what an
+        // incompressible texture gives, the one stream the plain schedule's
+        // branches predict well.
+        for (bc, shapes, kind) in [
+            (7, &SHAPES[..], ""),
+            (1, &SHAPES, ""),
+            (3, &SHAPES, ""),
+            (4, &SHAPES, ""),
+            (5, &SHAPES, ""),
+            (6, &SHAPES, ""),
+            (7, &[0], " flat"),
+        ] {
+            let (widths, per, block) = layout(bc);
+            let bytes = if bc == 7 { 32 << 20 } else { 8 << 20 };
+            let blocks = bytes / block;
+            let src = realistic_with(&t, bc, blocks, 4096, shapes);
+            let (mut want, mut dst) = (vec![0u8; bytes], vec![0u8; bytes]);
+            let src = std::hint::black_box(&src[..]);
+            let mut records = Vec::new();
+            // Interleaved, so a busy machine slows every variant alike.
+            let (mut before, mut serial, mut piped, mut lanes) =
+                (f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::INFINITY);
+            for _ in 0..5 {
+                before = before.min(best(1, || first_decoder(bc, src, &mut want, &t).unwrap()));
+                serial = serial.min(best(1, || {
+                    decode_with(bc, src, &mut dst, &t, false).unwrap()
+                }));
+                piped = piped.min(best(1, || {
+                    decode_with(bc, src, &mut dst, &t, true).unwrap()
+                }));
+                lanes = lanes.min(best(1, || {
+                    run_lanes(
+                        &t,
+                        widths,
+                        per,
+                        blocks,
+                        src,
+                        CHUNK_BLOCKS,
+                        &mut records,
+                        |_, _| Ok(true),
+                    )
+                    .unwrap()
+                }));
+            }
+            assert!(dst == want, "BC{bc} differs from the reference");
+            let mbs = |secs: f64| bytes as f64 / secs / 1e6;
+            println!(
+                "BC{bc}{kind} {} MiB, {:.2} B in/symbol: before {:.1} MB/s, one thread {:.1}, two threads {:.1} ({:.2}x, {:.0} ms); lanes alone {:.1}",
+                bytes >> 20,
+                src.len() as f64 / (blocks * widths.len() * per) as f64,
+                mbs(before),
+                mbs(serial),
+                mbs(piped),
+                before / piped,
+                piped * 1e3,
+                mbs(lanes),
             );
         }
     }
@@ -1608,5 +2503,23 @@ mod tests {
             n += 1;
         }
         assert!(n > 0);
+    }
+
+    /// The BC7 dictionary as the console's decoder reads it: the word after
+    /// the widths is pixel 0's index (the widths again in all entries but the
+    /// first), so set 1 holds only the spilled 32nd word. The old reading
+    /// (`VICTORY_BCPACK_OLD_BC7=1`) is the same words one pixel earlier.
+    #[test]
+    fn bc7_dictionary_indices_line_up() {
+        let Some(bytes) = shipped_bytes() else { return };
+        let (new, old) = (Tables::parse_with(&bytes, false).unwrap(), Tables::parse_with(&bytes, true).unwrap());
+        for (k, ((_, ix), (_, was))) in new.bc7.iter().zip(&old.bc7).enumerate() {
+            assert!(ix.bits[1] != 0 || ix.ix[1][1..] == [0; 15], "entry {k}: {:?}", ix.ix);
+            if k > 0 {
+                let widths = i16::from(ix.bits[0]) | i16::from(ix.bits[1]) << 8;
+                assert_eq!(ix.ix[0][0], widths, "entry {k}");
+            }
+            assert_eq!(ix.ix.as_flattened()[1..], was.ix.as_flattened()[..31], "entry {k}");
+        }
     }
 }

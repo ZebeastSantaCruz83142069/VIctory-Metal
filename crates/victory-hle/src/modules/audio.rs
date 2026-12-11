@@ -12,7 +12,7 @@
 //! Mixed audio leaves through the host's WASAPI, which titles and
 //! middleware reach through COM like on PC. fmod's console build sets up
 //! the coprocessor inside `System_Create` and waits there for its first
-//! command to be acknowledged. Grand Theft Auto VI uses XMA contexts here;
+//! command to be acknowledged. The title uses XMA contexts here;
 //! its Opus audio goes through the decoder in `apu` (`xapu.dll`).
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -40,6 +40,8 @@ struct Block {
     size: usize,
     apu: u32,
     layout: Layout,
+    /// In the heap's own reservation ([`region`]), not the host allocator's.
+    in_region: bool,
 }
 
 struct Heap {
@@ -51,6 +53,8 @@ struct Heap {
     free: BTreeMap<u32, u32>,
     /// Set by `ApuCreateHeap` or the first allocation: the heap exists.
     created: bool,
+    /// Blocks the title freed so far (logged at powers of two).
+    freed: u64,
 }
 
 static HEAP: Mutex<Heap> = Mutex::new(Heap {
@@ -58,6 +62,7 @@ static HEAP: Mutex<Heap> = Mutex::new(Heap {
     by_apu: BTreeMap::new(),
     free: BTreeMap::new(),
     created: false,
+    freed: 0,
 });
 
 /// Device addresses start above 0, which means "none" to titles.
@@ -130,6 +135,100 @@ impl HeapRefusal {
     }
 }
 
+/// The APU heap's memory on Windows hosts: one reservation spanning every
+/// 32-bit device address, a block's bytes at `base + apu`, its pages
+/// committed when a block first reaches them and never given back.
+///
+/// On the console the APU heap is a region the title sizes once
+/// (`ApuCreateHeap`) and shares with the audio hardware: a block it frees
+/// stays heap memory, so a write landing after `ApuFree` (the title's audio
+/// engine finishing a voice, a status word) touches nothing else. Blocks
+/// came from the host allocator here before, and such a write went into
+/// the process heap that VIctory's own allocations share: Wine keeps a
+/// free block's list link in its first 8 bytes, so the next allocation of
+/// that size faulted in `ntdll` on an unrelated thread. Two loading-screen
+/// crashes on an M1 Max (30 November) wrote `(0xa6d3, 1.0f)` and `2` there,
+/// both while shader translation freed memory. Freed device ranges are
+/// reused first fit, so the pages committed stay near the title's peak.
+#[cfg(windows)]
+mod region {
+    use std::sync::OnceLock;
+
+    use windows_sys::Win32::System::Memory::{
+        MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE,
+        MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+        VirtualAlloc2,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    /// Every device address a block can have.
+    const SPAN: usize = 1 << 32;
+    /// Under Wine: above the title's 40-bit addresses and Metal's host GPU
+    /// heaps (`xmem`'s own views start there too).
+    const FLOOR: usize = 2 << 40;
+    const PAGE: usize = 4096;
+
+    /// The reservation's start, 0 if the host refused it.
+    fn base() -> usize {
+        static BASE: OnceLock<usize> = OnceLock::new();
+        *BASE.get_or_init(|| {
+            let mut at = std::ptr::null_mut();
+            if super::super::xmem::on_wine() {
+                let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+                    LowestStartingAddress: FLOOR as *mut _,
+                    HighestEndingAddress: std::ptr::null_mut(),
+                    Alignment: 0,
+                };
+                let mut parameter = MEM_EXTENDED_PARAMETER::default();
+                parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+                parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+                // SAFETY: a fresh reservation of our own; `parameter` points
+                // at `requirements`, which outlives the call.
+                at = unsafe {
+                    VirtualAlloc2(
+                        GetCurrentProcess(),
+                        std::ptr::null(),
+                        SPAN,
+                        MEM_RESERVE,
+                        PAGE_NOACCESS,
+                        &mut parameter,
+                        1,
+                    )
+                };
+            }
+            if at.is_null() {
+                // SAFETY: as above, anywhere.
+                at = unsafe { VirtualAlloc(std::ptr::null(), SPAN, MEM_RESERVE, PAGE_NOACCESS) };
+            }
+            tracing::info!(base = format_args!("{at:p}"), "APU heap reserved");
+            at as usize
+        })
+    }
+
+    /// `len` zeroed bytes for the block at device address `apu` aligned to
+    /// `align`, or `None` (no reservation, an alignment the reservation's
+    /// start does not give, or no commit): the host allocator then.
+    pub(super) fn block(apu: u32, len: usize, align: usize) -> Option<*mut u8> {
+        let base = base();
+        let at = base.checked_add(apu as usize)?;
+        if base == 0 || !at.is_multiple_of(align) || apu as usize + len > SPAN {
+            return None;
+        }
+        let first = at & !(PAGE - 1);
+        let end = (at + len).next_multiple_of(PAGE);
+        // SAFETY: pages of our own reservation; committing committed pages
+        // again keeps their contents.
+        let committed =
+            unsafe { VirtualAlloc(first as *const _, end - first, MEM_COMMIT, PAGE_READWRITE) };
+        if committed.is_null() {
+            return None;
+        }
+        // SAFETY: committed above; a freed block's range may be dirty.
+        unsafe { std::ptr::write_bytes(at as *mut u8, 0, len) };
+        Some(at as *mut u8)
+    }
+}
+
 /// Zeroed host memory and its device address.
 fn heap_alloc(size: usize, align: usize) -> Result<(*mut u8, u32), HeapRefusal> {
     let mut heap = lock(&HEAP);
@@ -142,16 +241,30 @@ fn heap_alloc(size: usize, align: usize) -> Result<(*mut u8, u32), HeapRefusal> 
     let Some((layout, apu)) = fit else {
         return Err(HeapRefusal::NoDeviceRange { size, align });
     };
-    // SAFETY: non-zero size.
-    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+    #[cfg(windows)]
+    let in_region = region::block(apu, layout.size(), layout.align());
+    #[cfg(not(windows))]
+    let in_region: Option<*mut u8> = None;
+    let ptr = match in_region {
+        Some(ptr) => ptr,
+        // SAFETY: non-zero size.
+        None => unsafe { std::alloc::alloc_zeroed(layout) },
+    };
     if ptr.is_null() {
         heap.give_back(apu, apu + layout.size() as u32);
         return Err(HeapRefusal::HostAllocator {
             len_bytes: layout.size(),
         });
     }
-    heap.blocks
-        .insert(ptr as usize, Block { size, apu, layout });
+    heap.blocks.insert(
+        ptr as usize,
+        Block {
+            size,
+            apu,
+            layout,
+            in_region: in_region.is_some(),
+        },
+    );
     heap.by_apu.insert(apu, ptr as usize);
     Ok((ptr, apu))
 }
@@ -163,7 +276,21 @@ fn heap_free(ptr: *mut u8) {
     };
     heap.by_apu.remove(&block.apu);
     heap.give_back(block.apu, block.apu + block.layout.size() as u32);
+    heap.freed += 1;
+    let freed = heap.freed;
     drop(heap);
+    if freed.is_power_of_two() {
+        tracing::info!(
+            freed,
+            bytes = block.layout.size(),
+            in_region = block.in_region,
+            "APU heap blocks freed by the title"
+        );
+    }
+    if block.in_region {
+        // Stays heap memory, as on the console ([`region`]).
+        return;
+    }
     // SAFETY: allocated by `heap_alloc` with this layout.
     unsafe { std::alloc::dealloc(ptr, block.layout) };
 }
@@ -795,6 +922,8 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
+                    #[cfg(windows)]
+                    super::apu::promote_audio_thread("xma-decoder");
                     loop {
                         if xma().pump() {
                             // A 256-byte output block lasts 2.7 ms at 48 kHz

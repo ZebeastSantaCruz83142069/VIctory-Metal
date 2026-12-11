@@ -1858,7 +1858,7 @@ fn sext24(x: u32) -> i64 {
 
 /// A field of `a`: `off` and `width` read from their low five bits, the
 /// shift arithmetic for a signed field (so a field past bit 31 extends from
-/// bit 31; RDNA2 ISA `V_BFE_*`, measured on gfx1036 for issue #2).
+/// bit 31; RDNA2 ISA `V_BFE_*`, measured on gfx1036).
 fn bfe(a: u32, off: u32, width: u32, signed: bool) -> u32 {
     let (off, w) = (off & 31, width & 31);
     if w == 0 {
@@ -2938,6 +2938,18 @@ fn f16_arithmetic_rounds_once() {
     defect(p, F16_TWICE);
 }
 
+/// With `VICTORY_NATIVE_F16=1` (forced for the whole suite) the fused f16
+/// results the f32 shortcut rounds twice ([`F16_DOUBLE`]: `v_fmac_f16`,
+/// `v_pk_fma_f16`, `v_pk_fmac_f16`) round once, as the console's do: the host
+/// fuses `FMad.f16`. Without the switch this test has nothing to check.
+#[test]
+fn native_f16_rounds_fused_halves_once() {
+    if std::env::var("VICTORY_NATIVE_F16").as_deref() != Ok("1") {
+        return;
+    }
+    defect(sixteen_bit_probes(), F16_DOUBLE);
+}
+
 /// `s_min_*`/`s_max_*` set SCC to whether the first operand was chosen
 /// (RDNA2 ISA). Was a defect: SCC was `result != 0`.
 #[test]
@@ -3086,7 +3098,7 @@ fn byte_packing_matches_the_hardware() {
 }
 
 /// The other half of a branch: `s_andn2_wrexec_b32` (EXEC = S0 & ~EXEC,
-/// the title's else) after a `v_cmpx`, each side writing its own lanes.
+/// The title's else) after a `v_cmpx`, each side writing its own lanes.
 #[test]
 fn else_lanes_keep_their_registers() {
     let inputs = pairs(U32_EDGES, &U32_EDGES[..8]);

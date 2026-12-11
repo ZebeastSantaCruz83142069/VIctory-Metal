@@ -189,7 +189,7 @@ fn check(values: &[u64], form: impl Fn(u64) -> Form, want: impl Fn(u64) -> u32) 
     }
 }
 
-/// The values the fork's GPU test has, and the ends of every range the
+/// Edge values, and the ends of every range the
 /// lowering tells apart.
 fn edges() -> Vec<u64> {
     let mut v: Vec<u64> = [

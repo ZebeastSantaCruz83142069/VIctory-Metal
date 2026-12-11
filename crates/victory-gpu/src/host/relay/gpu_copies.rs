@@ -4,7 +4,7 @@
 //! shaders read, or a copy-order split's later part) is made on the GPU,
 //! in order, at the front of the next submission, behind the flights on the
 //! same queue: the console's order, with no CPU wait and no split wait
-//! (`notes/overlap-stages-design.md` §2 row 3, E4; `notes/relay.md` "Title
+//! (`notes/overlap-stages-design.md` §2 row 3, E4 "Title
 //! copies on the GPU"). Aliased memory is one RAM: a copy between the
 //! aliased buffers changes title memory itself.
 //!

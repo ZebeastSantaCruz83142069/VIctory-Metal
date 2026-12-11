@@ -1,9 +1,9 @@
 //! Lifting Wine's write watch for a moment, to wrap title memory in a
-//! NoCopy buffer (#35, #14). Wine emulates `MEM_WRITE_WATCH` with 4 KiB
+//! NoCopy buffer. Wine emulates `MEM_WRITE_WATCH` with 4 KiB
 //! read-only pages, and Metal refuses NoCopy over the 4 KiB-split map
 //! entries they leave; it checks only at creation, so a buffer made while
-//! the range is read-write keeps working after the watch is back (#14's
-//! probe). The PE side asks for it only while it waits, inside the title's
+//! the range is read-write keeps working after the watch is back (a
+//! probe's finding). The PE side asks for it only while it waits, inside the title's
 //! allocation call (`private_committed`), before the range is handed out:
 //! no title write can come in the window.
 //!

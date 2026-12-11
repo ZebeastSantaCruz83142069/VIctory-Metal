@@ -11,9 +11,15 @@ out="$1"
 /usr/bin/clang++ -arch x86_64 -std=c++17 -O2 -x c++ -o "$out" - <<'CPP'
 // A minimal DXC front end over the libdxcompiler.dylib that D3DMetal ships,
 // for `VICTORY_HELPER_DXC`: `dxc-d3dmetal -T PROFILE -E ENTRY -Fo OUTPUT
-// INPUT`, the form crates/victory-gpu/build.rs uses. The library is x86_64
-// only, so this builds for x86_64 and runs under Rosetta. DXC_LIB names the
-// library; the build script sets it.
+// INPUT [FLAGS]`, the form crates/victory-gpu/build.rs uses. The library is
+// x86_64 only, so this builds for x86_64 and runs under Rosetta. DXC_LIB
+// names the library; the build script sets it.
+//
+// FLAGS are more DXC arguments, passed as they are (`-HV 2021`, `-D NAME=1`):
+// what the replacement shaders' build gives (apps/victory/build.rs). With
+// none of them an optimisation level, `-O3` is added, as before. `#include
+// "file"` is resolved by reading the file DXC asks for (it asks beside the
+// including file), through an include handler of ours.
 //
 // The declarations below follow DXC's public dxcapi.h. Wide strings are
 // wchar_t. Unlike DXC's own WinAdapter.h, D3DMetal's build has no virtual
@@ -44,7 +50,12 @@ struct IDxcBlob : IUnknown {
     virtual void *GetBufferPointer() = 0;
     virtual size_t GetBufferSize() = 0;
 };
-struct IDxcIncludeHandler;
+struct IDxcBlobEncoding : IDxcBlob {
+    virtual HRESULT GetEncoding(int *known, uint32_t *code_page) = 0;
+};
+struct IDxcIncludeHandler : IUnknown {
+    virtual HRESULT LoadSource(const wchar_t *name, IDxcBlob **source) = 0;
+};
 struct DxcBuffer {
     const void *Ptr;
     size_t Size;
@@ -58,6 +69,7 @@ struct IDxcOperationResult : IUnknown {
 struct IDxcCompiler3 : IUnknown {
     virtual HRESULT Compile(const DxcBuffer *source, const wchar_t **args, uint32_t count,
                             IDxcIncludeHandler *include, const GUID &iid, void **result) = 0;
+    virtual HRESULT Disassemble(const DxcBuffer *object, const GUID &iid, void **result) = 0;
 };
 
 // {73e22d93-e6ce-47f3-b5bf-f0664f39c1b0}
@@ -70,6 +82,76 @@ static const GUID IID_IDxcCompiler3 = {
 static const GUID IID_IDxcOperationResult = {
     0xcedb484a, 0xd4e9, 0x445a, {0xb9, 0x91, 0xca, 0x21, 0xca, 0x15, 0x7d, 0xc2}};
 
+// {00000000-0000-0000-C000-000000000046}
+static const GUID IID_IUnknown = {0, 0, 0, {0xc0, 0, 0, 0, 0, 0, 0, 0x46}};
+// {8BA5FB08-5195-40E2-AC58-0D989C3A0102}
+static const GUID IID_IDxcBlob = {0x8ba5fb08, 0x5195, 0x40e2, {0xac, 0x58, 0x0d, 0x98, 0x9c, 0x3a, 0x01, 0x02}};
+// {7241D424-2646-4191-97C0-98E96E42FC68}
+static const GUID IID_IDxcBlobEncoding = {
+    0x7241d424, 0x2646, 0x4191, {0x97, 0xc0, 0x98, 0xe9, 0x6e, 0x42, 0xfc, 0x68}};
+// {7F61FC7D-950D-467F-B3E3-3C02FB49187C}
+static const GUID IID_IDxcIncludeHandler = {
+    0x7f61fc7d, 0x950d, 0x467f, {0xb3, 0xe3, 0x3c, 0x02, 0xfb, 0x49, 0x18, 0x7c}};
+
+static bool same(const GUID &a, const GUID &b) { return !memcmp(&a, &b, sizeof(GUID)); }
+
+// An included file's text, as UTF-8.
+struct Text final : IDxcBlobEncoding {
+    ULONG refs = 1;
+    std::vector<char> bytes;
+    HRESULT QueryInterface(const GUID &iid, void **out) override {
+        if (!same(iid, IID_IUnknown) && !same(iid, IID_IDxcBlob) && !same(iid, IID_IDxcBlobEncoding)) {
+            *out = nullptr;
+            return static_cast<HRESULT>(0x80004002); // E_NOINTERFACE
+        }
+        *out = this;
+        refs++;
+        return 0;
+    }
+    ULONG AddRef() override { return ++refs; }
+    ULONG Release() override {
+        ULONG left = --refs;
+        if (!left) delete this;
+        return left;
+    }
+    void *GetBufferPointer() override { return bytes.data(); }
+    size_t GetBufferSize() override { return bytes.size(); }
+    HRESULT GetEncoding(int *known, uint32_t *code_page) override {
+        *known = 1;
+        *code_page = 65001;
+        return 0;
+    }
+};
+
+// Reads the file DXC names for an `#include`. It lives as long as the program.
+struct Includes final : IDxcIncludeHandler {
+    HRESULT QueryInterface(const GUID &iid, void **out) override {
+        if (!same(iid, IID_IUnknown) && !same(iid, IID_IDxcIncludeHandler)) {
+            *out = nullptr;
+            return static_cast<HRESULT>(0x80004002);
+        }
+        *out = this;
+        return 0;
+    }
+    ULONG AddRef() override { return 2; }
+    ULONG Release() override { return 1; }
+    HRESULT LoadSource(const wchar_t *name, IDxcBlob **source) override {
+        std::string path;
+        for (; *name; name++) path.push_back(static_cast<char>(*name));
+        FILE *in = fopen(path.c_str(), "rb");
+        if (!in) {
+            *source = nullptr;
+            return static_cast<HRESULT>(0x80070002); // not found
+        }
+        Text *text = new Text;
+        char chunk[4096];
+        for (size_t n; (n = fread(chunk, 1, sizeof chunk, in)) > 0;) text->bytes.insert(text->bytes.end(), chunk, chunk + n);
+        fclose(in);
+        *source = text;
+        return 0;
+    }
+};
+
 typedef HRESULT (*CreateInstance)(const GUID &clsid, const GUID &iid, void **out);
 
 static std::wstring wide(const char *s) {
@@ -79,10 +161,14 @@ static std::wstring wide(const char *s) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 8 || strcmp(argv[1], "-T") || strcmp(argv[3], "-E") || strcmp(argv[5], "-Fo")) {
-        fprintf(stderr, "Expected -T PROFILE -E ENTRY -Fo OUTPUT INPUT\n");
+    // `-dumpbin CONTAINER`: the container's disassembly on stdout, for reading a translated program
+    // (VICTORY_METAL_DUMP_COMPUTE writes them; a current llvm-dis refuses DXIL's data layout).
+    bool dump = argc == 3 && !strcmp(argv[1], "-dumpbin");
+    if (!dump && (argc < 8 || strcmp(argv[1], "-T") || strcmp(argv[3], "-E") || strcmp(argv[5], "-Fo"))) {
+        fprintf(stderr, "Expected -T PROFILE -E ENTRY -Fo OUTPUT INPUT [FLAGS], or -dumpbin CONTAINER\n");
         return 2;
     }
+    const char *input = dump ? argv[2] : argv[7];
     const char *lib = getenv("DXC_LIB");
     if (!lib) {
         fprintf(stderr, "Set DXC_LIB to D3DMetal's libdxcompiler.dylib\n");
@@ -99,9 +185,9 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    FILE *in = fopen(argv[7], "rb");
+    FILE *in = fopen(input, "rb");
     if (!in) {
-        perror(argv[7]);
+        perror(input);
         return 1;
     }
     std::vector<char> text;
@@ -115,11 +201,32 @@ int main(int argc, char **argv) {
         fprintf(stderr, "DxcCreateInstance failed: 0x%08x\n", static_cast<unsigned>(hr));
         return 1;
     }
+    if (dump) {
+        DxcBuffer object = {text.data(), text.size(), 0};
+        IDxcOperationResult *listing = nullptr;
+        hr = compiler->Disassemble(&object, IID_IDxcOperationResult, reinterpret_cast<void **>(&listing));
+        IDxcBlob *out = nullptr;
+        if (hr < 0 || !listing || listing->GetResult(&out) < 0 || !out) {
+            fprintf(stderr, "%s: Disassemble failed: 0x%08x\n", input, static_cast<unsigned>(hr));
+            return 1;
+        }
+        fwrite(out->GetBufferPointer(), 1, out->GetBufferSize(), stdout);
+        return 0;
+    }
     std::wstring profile = wide(argv[2]), entry = wide(argv[4]), name = wide(argv[7]);
-    const wchar_t *args[] = {name.c_str(), L"-T", profile.c_str(), L"-E", entry.c_str(), L"-O3"};
+    std::vector<std::wstring> flags;
+    bool level = false;
+    for (int i = 8; i < argc; i++) {
+        level |= argv[i][0] == '-' && argv[i][1] == 'O';
+        flags.push_back(wide(argv[i]));
+    }
+    std::vector<const wchar_t *> args = {name.c_str(), L"-T", profile.c_str(), L"-E", entry.c_str()};
+    if (!level) args.push_back(L"-O3");
+    for (const std::wstring &flag : flags) args.push_back(flag.c_str());
+    static Includes includes;
     DxcBuffer source = {text.data(), text.size(), 65001 /* UTF-8 */};
     IDxcOperationResult *result = nullptr;
-    hr = compiler->Compile(&source, args, sizeof args / sizeof *args, nullptr, IID_IDxcOperationResult,
+    hr = compiler->Compile(&source, args.data(), static_cast<uint32_t>(args.size()), &includes, IID_IDxcOperationResult,
                            reinterpret_cast<void **>(&result));
     if (hr < 0 || !result) {
         fprintf(stderr, "Compile failed: 0x%08x\n", static_cast<unsigned>(hr));

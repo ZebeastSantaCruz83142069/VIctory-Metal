@@ -1,6 +1,5 @@
-//! mac: from VIctory-macOS #419 e678253e (gdemontalivet), "coalesce
-//! cross-queue and bottom-of-pipe dependent held pieces"
-//! (`VICTORY_COALESCE_PIECES=1`, off by default here; on upstream).
+//! mac: coalesce cross-queue and bottom-of-pipe dependent held pieces
+//! (`VICTORY_COALESCE_PIECES=1`, off by default).
 //!
 //! Without it, each queue's ready heads go to the host GPU as a piece of
 //! their own, and a head whose wait reads what another queue's piece
@@ -21,11 +20,10 @@
 //!   piece is given first. Heads of one queue that follow each other stay
 //!   one piece, as without the switch.
 //!
-//! Changed from upstream: a wait is first judged by the last write of the
+//! A wait is first judged by the last write of the
 //! piece that reaches it, and by memory only where none does, so a later
 //! write of another value, or a write that clears what memory holds, keeps
-//! the head waiting for the piece to run (the two cases evan-kolberg found
-//! in the pull request). A wait memory does not meet is put to `World::owed`
+//! the head waiting for the piece to run. A wait memory does not meet is put to `World::owed`
 //! as before, so a submission left to the host GPU that owes it is finished.
 
 // Its callers are Windows only (`crate::queue`); the tests run everywhere.
@@ -45,7 +43,7 @@ pub(crate) fn on() -> bool {
             tracing::info!(
                 cap = cap(),
                 "VICTORY_COALESCE_PIECES=1: ready heads of every queue join one host submission, and a wait the \
-                 piece's own bottom-of-pipe writes or Signals meet joins it behind a barrier (VIctory-macOS #419)"
+                 piece's own bottom-of-pipe writes or Signals meet joins it behind a barrier"
             );
         }
         on
@@ -58,7 +56,7 @@ fn rule(value: Option<&str>) -> bool {
 }
 
 /// The most host lists a piece is joined to across queues
-/// (`VICTORY_JOIN_LISTS`, default 64 as upstream; one queue's heads in a
+/// (`VICTORY_JOIN_LISTS`, default 64; one queue's heads in a
 /// row are never split for it).
 pub(crate) fn cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
@@ -71,7 +69,7 @@ fn cap_rule(value: Option<&str>) -> usize {
 
 /// What a segment does on the CPU when its submission is prepared and
 /// finished, as far as joining it to work of another queue goes
-/// (upstream's `BatchFlags`, with our steps).
+/// (batch flags, with this line's steps).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct JoinFlags {
     /// Copies into title memory while prepared (`Step::Copy`, `Move`).
@@ -111,7 +109,7 @@ impl JoinFlags {
 /// `piece`, keeping the order their submissions would have had: the
 /// uploads are made before any list's copies, and every list's CPU work
 /// before the GPU runs any, the copy-back and the work for after once all
-/// have run (upstream's `can_join_batch`, plus `lands`).
+/// have run (plus `lands`).
 pub(crate) fn may_join(piece: JoinFlags, next: JoinFlags) -> bool {
     !((piece.title_copy || piece.after) && next.uploads)
         && !((piece.gpu_write || piece.after) && next.cpu_read)

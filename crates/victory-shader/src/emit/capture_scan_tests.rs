@@ -3,11 +3,11 @@
 //! container (`*.cdxil`) in `CAPTURE_SCAN_DIR` and counts the constructs a
 //! fix changes; one line per shader goes to `CAPTURE_SCAN_OUT`. Ignored by
 //! default and does nothing without `CAPTURE_SCAN_DIR`. It reads game shaders
-//! in place (frame recordings under state/<folder>/captures/, CLAUDE.md rule 3):
+//! in place (frame recordings under state/<folder>/captures/, docs/asset-policy.md):
 //! never point CAPTURE_SCAN_OUT into the repository.
-//! First use (28 Nov): upstream #3715 (an inverted immediate-sampler LOD
-//! range) and #3716 (texel coordinates with explicit gradients;
-//! FORCE_UNNORMALIZED immediate samplers): 0 cases in 19,108 containers.
+//! First use (28 Nov): an inverted immediate-sampler LOD
+//! range and texel coordinates with explicit gradients;
+//! FORCE_UNNORMALIZED immediate samplers: 0 cases in 19,108 containers.
 //! Usage: CAPTURE_SCAN_DIR=<captures>/containers CAPTURE_SCAN_OUT=<file outside git>
 //!   cargo test -p victory-shader --lib capture_scan -- --ignored --nocapture
 use crate::gfx10::Fields;
@@ -187,17 +187,11 @@ fn scan_one(container: &[u8]) -> Option<One> {
 
 /// The translation options of a run with `shared/play.sh`'s defaults under
 /// Wine (D3DMetal, 32-lane waves), for [`halves_scan`]; `hash` names the
-/// container (its file name) for the per-program lists.
+/// container (its file name) for the per-program lists, which are the run's
+/// switches as this scan is given them (`VICTORY_HALVES_WHOLE_WAVE_LDS`,
+/// `VICTORY_UAV_SIZE_LEVEL0`: the title profile's `[shaders]`).
 pub(super) fn run_options(hash: &str) -> crate::emit::Options {
-    const WHOLE_WAVE_LDS: [&str; 7] = [
-        "03e3e26783a5799b",
-        "fd8393c7f4e0e3da",
-        "7168dd781ca7efb9",
-        "d2b169b82f67ec5b",
-        "edb8e66237fc38e6",
-        "049459e0c78e0d50",
-        "11276d0c8bbe180a",
-    ];
+    let listed = |name: &str| std::env::var(name).unwrap_or_default().split(',').any(|h| h.trim().eq_ignore_ascii_case(hash));
     crate::emit::Options {
         view_marks: true,
         atomic_locks: true,
@@ -211,13 +205,13 @@ pub(super) fn run_options(hash: &str) -> crate::emit::Options {
         atomic_lock_helpers: true,
         atomic_lock_keys: true,
         halves_exchange: true,
-        uav_size_level0: hash == "07f451a14b13fecb",
+        uav_size_level0: listed("VICTORY_UAV_SIZE_LEVEL0"),
         halves_walk: true,
         wide_loads: true,
         lds_rounds: true,
         descriptor_as_data: true,
         halves_whole_wave: true,
-        halves_whole_wave_no_lds: !WHOLE_WAVE_LDS.contains(&hash),
+        halves_whole_wave_no_lds: !listed("VICTORY_HALVES_WHOLE_WAVE_LDS"),
         ..Default::default()
     }
 }
@@ -237,8 +231,7 @@ fn compare(
     }
 }
 
-/// trustno1 #2389 (`Options::halves_uniform_strict`) and #2421
-/// (`lower::uav_order`) over the recorded wave64 compute programs: which
+/// `Options::halves_uniform_strict` and `lower::uav_order` over the recorded wave64 compute programs: which
 /// translations the strict analysis changes, and which programs have the
 /// UAV order pattern (barriers that would order it, divergent sites no
 /// barrier can). One line per program with either to `CAPTURE_SCAN_OUT`.
@@ -305,19 +298,19 @@ fn halves_scan() {
             continue;
         };
         add(format!("translated: {translated}"));
-        add(format!("#2389 strict: {strict}"));
-        add(format!("#2421 VICTORY_HALVES_ORDER=1: {ordered}"));
+        add(format!("uniform strict: {strict}"));
+        add(format!("uav order VICTORY_HALVES_ORDER=1: {ordered}"));
         let mut line = Vec::new();
         if strict != "same" {
             line.push(format!("strict={strict}"));
         }
         if let Some([barriers, unordered]) = order {
-            add(format!("#2421 pattern (translated: {translated})"));
+            add(format!("uav order pattern (translated: {translated})"));
             if barriers > 0 {
-                add("#2421 with barriers".into());
+                add("uav order with barriers".into());
             }
             if unordered > 0 {
-                add("#2421 with unordered sites".into());
+                add("uav order with unordered sites".into());
             }
             line.push(format!("order barriers={barriers} unordered={unordered} ordered={ordered}"));
         }
@@ -331,8 +324,8 @@ fn halves_scan() {
     }
 }
 
-/// Mac (prep110): the clean-up passes (`Options::shader_clean`, from
-/// notmytempo's `emit/bitcode/opt.rs`) over the recorded containers. Each is
+/// Mac (prep110): the clean-up passes (`Options::shader_clean`,
+/// `emit/bitcode/opt.rs`) over the recorded containers. Each is
 /// translated with the run's options and every pass; for the module it
 /// keeps, `bitcode::opt::check` gives the written instructions (joins
 /// included), blocks and conditional branches and the bitcode's bytes
@@ -464,7 +457,7 @@ fn shader_clean_scan() {
     }
 }
 
-/// notmytempo's shader speed-ups as ported (`Options::fast_math`,
+/// The shader speed-ups (`Options::fast_math`,
 /// `fast_flush`, `halves_fast_first`) over every recorded program: per
 /// switch, which translations change, the DXIL bytes saved, and whether any
 /// translation is now refused (none should be). Run on four threads (each
@@ -574,7 +567,7 @@ fn fast_scan() {
     }
 }
 
-/// mac #805 (GDemay): a lane mask in the high word of a scalar pair read as a
+/// mac: a lane mask in the high word of a scalar pair read as a
 /// number. One line per recorded wave64 compute program to
 /// `CAPTURE_SCAN_OUT`: its hash, group size, and a hash of its translation
 /// under [`run_options`] (or the refusal), so that two builds' outputs diff
@@ -636,7 +629,7 @@ fn translation_hashes() {
 }
 
 /// Our translations of chosen recorded programs, written out for a
-/// comparison with another translator's (`notes/shader-compare.md`): for
+/// comparison with another translator's: for
 /// each container named in `COMPARE_LIST` (one hash a line; `CAPTURE_SCAN_EVERY=n`
 /// with no list takes every n-th file), the run's translation
 /// ([`run_options`]) as `<hash>.dxil` in `COMPARE_OUT` (outside the

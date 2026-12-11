@@ -1,5 +1,4 @@
-// Residency microbenchmark for the native Metal plan (cherrypicker-ottco-native,
-// "[native] Residency microbenchmark on 16/24/32 GB").
+// Residency microbenchmark for the native Metal plan (16/24/32 GB).
 //
 // Question: can title memory the size of the game's physical sections
 // (0.71 + 0.185 + 6.09 GB) live in NoCopy Metal buffers on a 16 GB Mac,

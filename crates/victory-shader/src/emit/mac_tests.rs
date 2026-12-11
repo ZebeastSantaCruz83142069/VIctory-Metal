@@ -129,13 +129,21 @@ const EARLY: Mac = Mac {
     lds_order: false,
     exchange: false,
     uav_level0: false,
+    min_gather: false,
+    fast_rcp: false,
+    plain_legacy_mul: false,
+    rect_vs: false,
+    global_runs: false,
     typed_gap: false,
     walk: false,
     across: false,
     wide_loads: false,
     f16_host: false,
+    native_f16: false,
+    f16_lean: false,
     quad_swap: false,
     bvh_miss: false,
+    bvh_branch: 0,
     lds_rounds: false,
     descriptor_as_data: false,
     whole_wave: false,
@@ -147,11 +155,19 @@ const EARLY: Mac = Mac {
     halves_order: false,
     fast_math: false,
     fast_first: false,
+    exec_half_ballot: false,
     fast_flush: false,
     no_read_marks: false,
     no_write_marks: false,
     host_read_marks: false,
     read_marks_verify: false,
+    loose_minmax: false,
+    loose_med3: false,
+    read_blocks: 0,
+    legacy_fcmp: false,
+    group_fence: false,
+    guard_stores: false,
+    mesh_cv: false,
 };
 
 /// The rule by itself: bit 12, and nothing that D3D's flag would change.
@@ -159,7 +175,7 @@ const EARLY: Mac = Mac {
 fn the_early_depth_rule_is_bit_12_without_depth_stencil_or_coverage() {
     let rule = lower::early_depth_rule;
     let colours = [target()];
-    // The title's four values with bit 12 (`notes/hair.md`).
+    // The title's four values with bit 12.
     for control in [PREPASS, 0x1050, 0x1010, 0x1410] {
         assert!(rule(control, POSITION, &colours), "{control:#x}");
         assert!(
@@ -303,13 +319,21 @@ const WRITERS: Mac = Mac {
     lds_order: false,
     exchange: false,
     uav_level0: false,
+    min_gather: false,
+    fast_rcp: false,
+    plain_legacy_mul: false,
+    rect_vs: false,
+    global_runs: false,
     typed_gap: false,
     walk: false,
     across: false,
     wide_loads: false,
     f16_host: false,
+    native_f16: false,
+    f16_lean: false,
     quad_swap: false,
     bvh_miss: false,
+    bvh_branch: 0,
     lds_rounds: false,
     descriptor_as_data: false,
     whole_wave: false,
@@ -321,11 +345,19 @@ const WRITERS: Mac = Mac {
     halves_order: false,
     fast_math: false,
     fast_first: false,
+    exec_half_ballot: false,
     fast_flush: false,
     no_read_marks: false,
     no_write_marks: false,
     host_read_marks: false,
     read_marks_verify: false,
+    loose_minmax: false,
+    loose_med3: false,
+    read_blocks: 0,
+    legacy_fcmp: false,
+    group_fence: false,
+    guard_stores: false,
+    mesh_cv: false,
 };
 
 /// `image_atomic_<op> v[vdata..], v[vaddr:vaddr+1], s[srsrc:srsrc+7]` on a

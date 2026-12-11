@@ -1,12 +1,12 @@
 //! The exact order of LDS that a group of one console wave shares
-//! (`lower::lds_order`, `Options::lds_order`; `notes/cross-half-programs.md`,
+//! (`lower::lds_order`, `Options::lds_order`,
 //! "Shared LDS"). The translation tests and the CPU model of the two halves
 //! run on any host. The GPU test (Windows) runs the programs in halves with
 //! the setting on every hardware adapter and compares with the console's
 //! values.
 //!
-//! The programs have the shape of the title's tile classifier
-//! (2cc4c197ee29e291): lane 0 clears a dword, lanes that find something set
+//! The programs have the shape of a tile classifier: lane 0 clears a dword,
+//! lanes that find something set
 //! it, sometimes in a loop the others leave when they see it set, and then
 //! every lane reads it.
 
@@ -24,13 +24,21 @@ const ORDER: Mac = Mac {
     lds_order: true,
     exchange: false,
     uav_level0: false,
+    min_gather: false,
+    fast_rcp: false,
+    plain_legacy_mul: false,
+    rect_vs: false,
+    global_runs: false,
     typed_gap: false,
     walk: false,
     across: false,
     wide_loads: false,
     f16_host: false,
+    native_f16: false,
+    f16_lean: false,
     quad_swap: false,
     bvh_miss: false,
+    bvh_branch: 0,
     lds_rounds: false,
     descriptor_as_data: false,
     whole_wave: false,
@@ -42,11 +50,19 @@ const ORDER: Mac = Mac {
     halves_order: false,
     fast_math: false,
     fast_first: false,
+    exec_half_ballot: false,
     fast_flush: false,
     no_read_marks: false,
     no_write_marks: false,
     host_read_marks: false,
     read_marks_verify: false,
+    loose_minmax: false,
+    loose_med3: false,
+    read_blocks: 0,
+    legacy_fcmp: false,
+    group_fence: false,
+    guard_stores: false,
+    mesh_cv: false,
 };
 
 /// `v_mov_b32 v<dst>, <k>`.
@@ -620,7 +636,7 @@ fn console(quads: &[Quad; 64], stale: [u32; 2]) -> Vec<Out> {
 }
 
 /// The dependency the title's tile classifier has
-/// (`notes/cross-half-programs.md`): the clear must come before every set,
+///: the clear must come before every set,
 /// and every set before the reads all lanes make. Over every order of the
 /// two halves' steps: with nothing between the halves some order gives a
 /// wrong tile wherever the tile has something or the group before left the

@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 14;
+pub(crate) const ABI: u64 = 30;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -36,13 +36,155 @@ pub(crate) enum Call {
     Wait = 8,
     Texture = 9,
     Sampler = 10,
-    #[cfg(all(test, victory_dxc_metal))]
+    #[cfg(test)]
     Region = 11,
     Graphics = 12,
     Depth = 13,
     View = 14,
     BufferView = 15,
     NewBuffer = 16,
+    Resident = 17,
+    Panel = 18,
+    ThreadQos = 19,
+    Memory = 20,
+    Placed = 21,
+    Structure = 22,
+    PollMouse = 23,
+}
+
+/// `poll_mouse`'s: the AppKit mouse look's input since the last call: relative motion
+/// and scroll summed, `buttons` held or pressed since (bit 0 left, 1 right, 2 middle), whether the cursor is captured;
+/// the click's Force Touch pressure (`VICTORY_TRACKPAD_PRESSURE`): last `pressure` 0..1 and `stage`, `pressure_seen`
+/// 1 once the click held had a pressure event, `pressure_capable` 1 when its mouse down came from a pressure device
+/// (a Force Touch trackpad; a plain mouse sends none). `ok` 0 until the window's monitor is in.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct PollMouseArgs {
+    pub(crate) dx: f64,
+    pub(crate) dy: f64,
+    pub(crate) scroll_y: f64,
+    pub(crate) pressure: f64,
+    pub(crate) buttons: u64,
+    pub(crate) captured: u64,
+    pub(crate) stage: u64,
+    pub(crate) pressure_seen: u64,
+    pub(crate) pressure_capable: u64,
+    pub(crate) ok: u64,
+}
+
+/// `structure`'s (`VICTORY_METAL_RT`, `super::rt`): Metal acceleration structures. `op` 0:
+/// the sizes of the `count` descriptions at `descs` ([`RtDesc`] each); 1: a structure of
+/// `size` bytes, resident, its handle and resource ID. `ok` stays 0 on a device with no ray
+/// tracing.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct StructureArgs {
+    pub(crate) op: u64,
+    pub(crate) count: u64,
+    pub(crate) descs: u64,
+    pub(crate) size: u64,
+    pub(crate) ok: u64,
+    pub(crate) handle: u64,
+    pub(crate) resource_id: u64,
+}
+
+/// One structure to size: a bottom level of `count` geometries (the address of
+/// `super::stream::RtGeometry` words in `geometries`), or a top level (`top` 1) of at most
+/// `count` indirect instances. `usage` is `MTLAccelerationStructureUsage`. Out: the
+/// structure's bytes, its build's scratch and a refit's scratch.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct RtDesc {
+    pub(crate) top: u64,
+    pub(crate) count: u64,
+    pub(crate) geometries: u64,
+    pub(crate) usage: u64,
+    pub(crate) size: u64,
+    pub(crate) scratch: u64,
+    pub(crate) refit_scratch: u64,
+}
+
+/// `panel`'s: one of the layer's own panels to draw over every picture
+/// presented, or an option changed while the title runs
+/// (`crate::overlay::mac`, `crate::live`; the entry's comment in
+/// tools/macos/metal-bridge.sh says what each `op` reads).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct PanelArgs {
+    pub(crate) op: u64,
+    pub(crate) slot: u64,
+    pub(crate) width: u64,
+    pub(crate) height: u64,
+    pub(crate) pitch: u64,
+    pub(crate) pixels: u64,
+    pub(crate) place: u64,
+    pub(crate) inset: u64,
+    pub(crate) value: u64,
+    pub(crate) ok: u64,
+}
+
+/// `memory`'s: the device's memory as the governor asks for it once a frame
+/// (`super::governor`). In: `target`, what the layer aims to stay under (0:
+/// none; above it the library gives its empty heaps back), and `detail`,
+/// whether the pools are counted too. Out: what the device has allocated,
+/// the working set macOS recommends, the bytes of empty heaps given back
+/// since the start and, with `detail`, each pool's size and use (texture,
+/// render-target and buffer heaps).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct MemoryArgs {
+    pub(crate) target: u64,
+    pub(crate) detail: u64,
+    pub(crate) allocated: u64,
+    pub(crate) working_set: u64,
+    pub(crate) pruned: u64,
+    pub(crate) tex: u64,
+    pub(crate) tex_used: u64,
+    pub(crate) rt: u64,
+    pub(crate) rt_used: u64,
+    pub(crate) buf: u64,
+    pub(crate) buf_used: u64,
+}
+
+/// `placed`'s: the title's alias pool as a placement heap
+/// (`super::poolheap`). `op` 0: the size and alignment a private texture of
+/// the description takes in a heap; 1: a placement heap of `size` bytes; 2:
+/// a texture of the description in `heap` at `offset`.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct PlacedArgs {
+    pub(crate) op: u64,
+    pub(crate) heap: u64,
+    pub(crate) offset: u64,
+    pub(crate) size: u64,
+    pub(crate) align: u64,
+    pub(crate) kind: u64,
+    pub(crate) format: u64,
+    pub(crate) width: u64,
+    pub(crate) height: u64,
+    pub(crate) depth: u64,
+    pub(crate) layers: u64,
+    pub(crate) levels: u64,
+    pub(crate) samples: u64,
+    pub(crate) usage: u64,
+    pub(crate) ok: u64,
+    pub(crate) handle: u64,
+    pub(crate) resource_id: u64,
+}
+
+/// Request to set the calling Darwin thread's QoS class and optional Mach
+/// real-time time-constraint policy (`set_thread_qos`).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct ThreadQosArgs {
+    pub(crate) qos_class: u64,
+    pub(crate) relative: u64,
+    pub(crate) rt_period_ns: u64,
+    pub(crate) rt_comp_ns: u64,
+    pub(crate) rt_constraint_ns: u64,
+    pub(crate) ok: u64,
+    pub(crate) qos_rc: u64,
+    pub(crate) rt_kr: u64,
 }
 
 /// A shared, untracked Metal buffer (`make_buffer`).
@@ -129,7 +271,29 @@ pub(crate) struct PresentArgs {
     pub(crate) height: u64,
     pub(crate) cpu_ns: u64,
     pub(crate) waited_ns: u64,
+    /// Tracked by the submit worker for this present; zero if unavailable.
+    pub(crate) velocity: u64,
+    pub(crate) depth: u64,
+    /// Pipelines queued and not made yet, and made so far this run (the FPS
+    /// counter's shader rows).
+    pub(crate) pipes_left: u64,
+    pub(crate) pipes_done: u64,
 }
+
+/// `resident`'s: the buffer wrapped without residency that is to be resident.
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct ResidentArgs {
+    pub(crate) handle: u64,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<PresentArgs>() == 104);
+    assert!(std::mem::offset_of!(PresentArgs, velocity) == 72);
+    assert!(std::mem::offset_of!(PresentArgs, depth) == 80);
+    assert!(std::mem::offset_of!(PresentArgs, pipes_left) == 88);
+    assert!(std::mem::offset_of!(PresentArgs, pipes_done) == 96);
+};
 
 #[repr(C)]
 #[derive(Default)]
@@ -146,9 +310,14 @@ pub(crate) struct ReleaseArgs {
     pub(crate) handle: u64,
 }
 
+/// [`PipelineArgs::kind`] bit: `VICTORY_METAL_NOBOUNDS_SKIP` names one of the
+/// pipeline's title shaders, so with `VICTORY_METAL_NOBOUNDS_AB` it gets no
+/// twin without bounds checks.
+pub(crate) const KEEP_BOUNDS_CHECKS: u64 = 1 << 32;
+
 #[repr(C)]
 pub(crate) struct PipelineArgs {
-    /// 0: compute.
+    /// 0: compute, with [`KEEP_BOUNDS_CHECKS`] or not.
     pub(crate) kind: u64,
     pub(crate) dxil: u64,
     pub(crate) len: u64,
@@ -302,7 +471,7 @@ pub(crate) struct SamplerArgs {
     pub(crate) resource_id: u64,
 }
 
-#[cfg(all(test, victory_dxc_metal))]
+#[cfg(test)]
 #[repr(C)]
 #[derive(Default)]
 pub(crate) struct RegionArgs {
@@ -333,9 +502,41 @@ type UnixCall = unsafe extern "system" fn(u64, u32, *mut c_void) -> i32;
 type QueryMemory = unsafe extern "system" fn(*mut c_void, *const c_void, i32, *mut c_void, usize, *mut usize) -> i32;
 
 /// The loaded library.
+#[derive(Clone, Copy)]
 pub(crate) struct Bridge {
     handle: u64,
     unix_call: UnixCall,
+}
+
+static SHARED: std::sync::OnceLock<Bridge> = std::sync::OnceLock::new();
+
+/// Promotes the calling macOS thread to `QOS_CLASS_USER_INTERACTIVE` (0x21)
+/// and optionally Mach `THREAD_TIME_CONSTRAINT_POLICY` (when `realtime` is
+/// true) through the Metal Unix bridge so Apple Silicon keeps it on P-cores.
+/// Returns `(ok, status, qos_rc, rt_kr)`.
+pub(crate) fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64) {
+    const QOS_CLASS_USER_INTERACTIVE: u64 = 0x21;
+    let bridge = if let Some(&b) = SHARED.get() {
+        b
+    } else if let Ok(b) = Bridge::load() {
+        let _ = SHARED.set(b);
+        b
+    } else {
+        return (false, -1, -1, -1);
+    };
+    let mut args = ThreadQosArgs {
+        qos_class: QOS_CLASS_USER_INTERACTIVE,
+        relative: 0,
+        rt_period_ns: if realtime { 5_333_333 } else { 0 },
+        rt_comp_ns: if realtime { 4_800_000 } else { 0 },
+        rt_constraint_ns: if realtime { 5_200_000 } else { 0 },
+        ok: 0,
+        qos_rc: 0,
+        rt_kr: 0,
+    };
+    // SAFETY: `ThreadQosArgs` matches `struct thread_qos_args` in `metal-bridge.sh`.
+    let status = unsafe { bridge.call(Call::ThreadQos, &mut args) };
+    (status == 0 && args.ok != 0, status, args.qos_rc as i64, args.rt_kr as i64)
 }
 
 /// `NtQueryVirtualMemory`'s class for a module's unix library (Wine's
@@ -382,7 +583,9 @@ impl Bridge {
                      victory_metal.so in x86_64-unix beside its folder on WINEDLLPATH?"
                 ));
             }
-            Ok(Bridge { handle, unix_call: std::mem::transmute(call) })
+            let bridge = Bridge { handle, unix_call: std::mem::transmute(call) };
+            let _ = SHARED.set(bridge);
+            Ok(bridge)
         }
     }
 

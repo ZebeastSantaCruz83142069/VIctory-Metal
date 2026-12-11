@@ -7,7 +7,7 @@
 //! that submits. With the heap's one slot lock, more threads only stood in
 //! line for it (tried on 26 November: four threads, no gain). With locks of
 //! their own (`VICTORY_HEAP_LOCKS=1`) the slots of a pass can be made side
-//! by side: the idea is avatarmanz's (6c17ce9, `VICTORY_VIEW_THREADS`).
+//! by side (`VICTORY_VIEW_THREADS`).
 //!
 //! The threads are kept: a pass is one 64 KiB page of the title's heap, a
 //! few hundred of them a frame, and a thread started for each would cost
@@ -117,7 +117,7 @@ impl Pool {
                     let job = match state.job {
                         Some(job) if state.round != worked => job,
                         _ => {
-                            state = shared.opened.wait(state).unwrap_or_else(|e| e.into_inner());
+                            state = crate::cv::wait(&shared.opened, state);
                             continue;
                         }
                     };
@@ -184,7 +184,7 @@ impl Drop for Closing<'_> {
         if state.inside > 0 {
             let waiting = crate::serial_clocks::now();
             while state.inside > 0 {
-                state = self.0.left.wait(state).unwrap_or_else(|e| e.into_inner());
+                state = crate::cv::wait(&self.0.left, state);
             }
             crate::serial_clocks::pool_wait(waiting);
         }

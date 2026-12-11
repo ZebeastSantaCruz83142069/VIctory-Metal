@@ -375,7 +375,7 @@ const ERROR_MOD_NOT_FOUND: u32 = 126;
 /// Suspends only the title's own threads. Under Wine on Rosetta, a thread
 /// of ours suspended while Wine held its virtual memory lock left the lock
 /// held for good, and every thread that allocated or faulted waited on it
-/// (#50: a shader pipeline worker suspended inside a server call made from
+/// (a shader pipeline worker suspended inside a server call made from
 /// `NtQueryVolumeInformationFile`). Threads that start outside the title's
 /// images (VIctory's, Wine's, D3DMetal's) are reported as suspended
 /// without being stopped; the title cannot tell, as it never made them.
@@ -578,7 +578,7 @@ mod host {
             static SPARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = SPARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if n.is_power_of_two() {
-                tracing::warn!(n, start = format_args!("{start:#x}"), "the title asked to suspend a thread it did not make; left running");
+                tracing::warn!(n, start = format_args!("{start:#x}"), "The title asked to suspend a thread it did not make; left running");
             }
             return 0;
         }

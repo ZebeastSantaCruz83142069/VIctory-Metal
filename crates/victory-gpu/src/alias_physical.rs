@@ -1907,7 +1907,7 @@ void main(uint3 id : SV_DispatchThreadID)
         // Unmapped: page 0 reads zero (the sink), not heap page 7, which it
         // showed until now and which still holds 0x3333's words (the title's
         // CPU view of page 0 still shows it: only the GPU side is told). So a
-        // null mapping that did not take (upstream VIctory-macOS #653: D3DMetal
+        // null mapping that did not take (D3DMetal
         // ignores them) cannot pass this: the sink mapping after it must.
         unmapped(a.page(0), PAGE);
         dispatch(a.page(0), a.page(2), 3, false);
@@ -2450,7 +2450,7 @@ void main(uint3 id : SV_DispatchThreadID)
         assert_eq!(f.at, at as usize, "at the binding's address");
         assert_eq!(f.title_tile, Some(HeapTile { heap: id, tile: 3 }));
         assert_eq!(f.view_tile, Ok(Some(HeapTile { heap: id, tile: 4 })));
-        assert_eq!(f.expected[0], word(0x10, 0x7401), "the title's word");
+        assert_eq!(f.expected[0], word(0x10, 0x7401), "The title's word");
         assert_eq!(f.found[0], word(0x10, 0x7402), "the next page's word");
         // The right view again: a table view of page 1 is equal. Then the
         // title maps heap page 5 at page 1: the section view leaves.

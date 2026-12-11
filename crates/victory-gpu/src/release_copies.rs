@@ -1,12 +1,12 @@
-//! mac: when [`crate::shadow::release_idle`] (VIctory-macOS #381) gives up
+//! mac: when [`crate::shadow::release_idle`] gives up
 //! the host copies of title memory that no view or list asked for lately,
 //! and a line every 5 s of what went.
 //!
-//! `VICTORY_RELEASE_COPIES` (upstream it is on unless `0`; on this line it
-//! is off unless set, so that a run with it is a clean A/B):
+//! `VICTORY_RELEASE_COPIES` (off unless set, so that a run with it is a
+//! clean A/B):
 //!
 //! - unset or `0`: never.
-//! - `1` (or any value other than the two below, as upstream): while less
+//! - `1` (or any value other than the two below): while less
 //!   than `VICTORY_RAM_LOW` (0.10) of the computer's memory is free as Wine
 //!   counts it, until `VICTORY_RAM_FREE` (0.15) is, together with the host
 //!   textures (`crate::resource::evict_unused`). Wine counts free plus
@@ -230,7 +230,7 @@ mod imp {
     }
 
     /// The memory as macOS counts it, read with `sysctl(2)` straight from
-    /// the title's x86-64 code under Rosetta (as `crate::alias` makes its
+    /// The title's x86-64 code under Rosetta (as `crate::alias` makes its
     /// Mach calls).
     pub(crate) mod host {
         /// macOS's count, in bytes.
@@ -369,8 +369,8 @@ mod tests {
 
     const G: u64 = 1 << 30;
 
-    /// Unset or `0` is off on this line; `1` and other values keep
-    /// upstream's behaviour; `host` takes macOS's count with its marks.
+    /// Unset or `0` is off on this line; `1` and other values release
+    /// under memory pressure; `host` takes macOS's count with its marks.
     #[test]
     fn the_switch_picks_the_mode() {
         assert_eq!(mode_from(None), Mode::Off);

@@ -1,10 +1,10 @@
 //! Finds the AVX masked stores in a title's code (`vpmaskmovd`,
 //! `vpmaskmovq`, `vmaskmovps` and `vmaskmovpd` to memory).
 //!
-//! Rosetta cannot resume one of these that faults partway (#14), so
+//! Rosetta cannot resume one of these that faults partway, so
 //! fault-based write tracking is off under Rosetta and every submission
 //! copies title memory whole: about 129 GB per frame once the world
-//! streams in (#50). Knowing where the title uses these stores is the
+//! streams in. Knowing where the title uses these stores is the
 //! first step to patching them so tracking can come back on. The scan
 //! reads bytes, not decoded instructions, so a match inside another
 //! instruction's bytes is possible, though rare.
@@ -27,7 +27,7 @@ pub enum MaskedKind {
     Vpmaskmovq,
     Vmaskmovps,
     Vmaskmovpd,
-    /// Not masked, but a vector store Rosetta also cannot resume (#50).
+    /// Not masked, but a vector store Rosetta also cannot resume.
     Vcvtps2ph,
     Vextractf128,
     Vextracti128,
@@ -168,7 +168,7 @@ mod tests {
 
     #[test]
     fn decodes_the_store_seen_in_the_rosetta_hang() {
-        // `vpmaskmovd [rax], ymm6, ymm4` from #1 and #50: c4 e2 45 8e 30.
+        // `vpmaskmovd [rax], ymm6, ymm4` from the Rosetta hang: c4 e2 45 8e 30.
         assert_eq!(
             decode(&[0xc4, 0xe2, 0x45, 0x8e, 0x30], 0),
             Some((MaskedKind::Vpmaskmovd, true))
@@ -333,7 +333,7 @@ pub(crate) fn decode_store(code: &[u8], at: usize) -> Option<Store> {
 /// Decodes the plain 256-bit store at `at` that need not be aligned:
 /// `vmovups`, `vmovupd` or `vmovdqu` to memory, with a two- or three-byte
 /// VEX prefix. Rosetta can fail these the same way when they fault
-/// partway (#144). They are far more common than
+/// partway. They are far more common than
 /// masked stores and the scan does not look for them, so only RVAs named
 /// in `VICTORY_PATCH_MASKED` are decoded this way. Under 5 bytes there is
 /// no room for the jump, so those are left alone.
@@ -518,7 +518,7 @@ pub fn patch(base: u64, info: &ImageInfo, file: &[u8], wanted: &Wanted) -> usize
             Some((m.rva, decode_store(code, at)?))
         })
         .collect();
-    // Named RVAs the scan did not find: plain 256-bit stores (#144).
+    // Named RVAs the scan did not find: plain 256-bit stores.
     for &rva in &wanted.rvas {
         if stores.iter().any(|(r, _)| *r == rva) {
             continue;
@@ -618,7 +618,7 @@ pub struct Wanted {
     /// Every masked store the scan finds.
     pub all: bool,
     /// Stores named by RVA: masked ones, or plain 256-bit ones the scan
-    /// does not look for (#144).
+    /// does not look for.
     pub rvas: Vec<u32>,
 }
 
@@ -649,7 +649,7 @@ mod patch_tests {
 
     #[test]
     fn stores_decode_with_their_operands_and_length() {
-        // The store from the Rosetta hang (#1): VEX.vvvv 1000 is mask ymm7,
+        // The store from the Rosetta hang: VEX.vvvv 1000 is mask ymm7,
         // ModRM.reg 6 the stored ymm6.
         let s = decode_store(&[0xc4, 0xe2, 0x45, 0x8e, 0x30], 0).unwrap();
         assert_eq!(
@@ -669,7 +669,7 @@ mod patch_tests {
 
     #[test]
     fn the_store_from_the_second_hang_decodes() {
-        // vcvtps2ph [r8+rdx*2], ymm0, 3 from run 11 in #50.
+        // vcvtps2ph [r8+rdx*2], ymm0, 3 from run 11 of the second hang.
         let s = decode_store(&[0xc4, 0xc3, 0x7d, 0x1d, 0x04, 0x50, 0x03], 0).unwrap();
         assert_eq!(
             (s.len, s.b, s.x, s.sib, s.plain.map(|p| (p.3, p.4))),
@@ -678,8 +678,8 @@ mod patch_tests {
     }
 
     #[test]
-    fn the_plain_store_from_144_decodes() {
-        // vmovups [r8+0x34], ymm0 at 0x1E09B31 in #144.
+    fn the_plain_256_bit_store_decodes() {
+        // vmovups [r8+0x34], ymm0 at 0x1E09B31.
         let s = decode_wide_move(&[0xc4, 0xc1, 0x7c, 0x11, 0x40, 0x34], 0).unwrap();
         assert_eq!(
             (s.len, s.b, s.x, s.src, s.disp, s.plain),
@@ -829,8 +829,8 @@ mod patch_tests {
 
     /// The point of the patch: a patched store into a read-only page
     /// faults on a plain store, a handler makes the page writable, and the
-    /// store resumes. The original masked store would hang Rosetta here
-    /// (#14), so it is never run this way.
+    /// store resumes. The original masked store would hang Rosetta here,
+    /// so it is never run this way.
     #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]
     fn a_patched_store_resumes_after_a_write_fault() {
@@ -894,7 +894,7 @@ mod patch_tests {
         }
     }
 
-    /// A patched `vmovups` like the one in #144, 32 bytes that start in a
+    /// A patched `vmovups` like the one at 0x1E09B31, 32 bytes that start in a
     /// writable page and end in a read-only one. A plain `mov` faults
     /// instead, a handler makes the page writable, and the store resumes
     /// with every byte written. One of the `mov`s itself crosses the page
@@ -975,7 +975,7 @@ mod patch_tests {
 }
 
 /// Patched stores against the stores themselves, in every form the patch
-/// takes (#184: a store the patch redid wrongly would lose or misplace a
+/// takes (a store the patch redid wrongly would lose or misplace a
 /// write of the title's).
 #[cfg(all(test, windows, target_arch = "x86_64"))]
 mod equivalence_tests {

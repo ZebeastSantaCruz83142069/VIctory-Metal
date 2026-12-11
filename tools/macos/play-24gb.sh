@@ -1,18 +1,28 @@
 #!/bin/sh
-# Starts the game on a 24 GB Mac with the settings cherrypicker-ottco is
-# measured with (prison cell, Mac mini M5 Pro 24 GB, Series X 1.0.2.1:
-# 163-164 ms a frame, ~6.1 fps; halfwave50/VIctory-macOS-halfwave50#8,
-# pragyaangaur/VIctory-macOS#664). Everything play-main-mac.sh sets, plus the
+# Starts the title on a 24 GB Mac with the settings the published 24 GB numbers
+# were measured with (prison cell, Mac mini M5 Pro 24 GB, Series X profile:
+# 163-164 ms a frame, ~6.1 fps). Everything play-main-mac.sh sets, plus the
 # memory and output settings below. Any switch you set yourself wins.
 #
-#   tools/macos/play-24gb.sh <game folder>           start the game
-#   tools/macos/play-24gb.sh <game folder> warmup    shader cache + pipeline
-#                                                    library first (once, and
-#                                                    after a translator change)
+#   tools/macos/play-24gb.sh <title executable>          start the title
+#   tools/macos/play-24gb.sh <title executable> warmup   shader cache + pipeline
+#                                                        library first (once, and
+#                                                        after a translator change)
 #
-# <game folder> is the macOS folder that holds game_scarlett_master.exe.
-[ -n "$1" ] || { echo "usage: $0 <game folder> [warmup]" >&2; exit 2; }
-game=$(cd "$1" 2>/dev/null && pwd) || { echo "no such folder: $1" >&2; exit 2; }
+# <title executable> is the full macOS path of the title's executable. Without
+# it, VICTORY_GAME_EXE is used (a macOS path or a Z:\ path).
+case "${1:-}" in
+    ''|warmup) exe_path="${VICTORY_GAME_EXE:-}"; mode="${1:-}" ;;
+    *) exe_path="$1"; mode="${2:-}" ;;
+esac
+[ -n "$exe_path" ] || { echo "usage: $0 <full path of the title's executable> [warmup]  (or set VICTORY_GAME_EXE)" >&2; exit 2; }
+# A Z:\ path (Wine's Z: drive is the Mac's /) is taken as the macOS path it names.
+case "$exe_path" in
+    [Zz]:*) exe_path=$(printf '%s' "${exe_path#??}" | tr '\\' '/') ;;
+esac
+[ -f "$exe_path" ] || { echo "no such file: $exe_path" >&2; exit 2; }
+exe_name=$(basename "$exe_path")
+game=$(cd "$(dirname "$exe_path")" 2>/dev/null && pwd) || { echo "no such folder: $(dirname "$exe_path")" >&2; exit 2; }
 root=$(cd "$(dirname "$0")/../.." && pwd)
 # Wine's Z: drive is the Mac's /.
 wine_game="Z:$(printf '%s' "$game" | tr '/' '\\')"
@@ -28,14 +38,12 @@ d VICTORY_STEP_OVER pool;           d VICTORY_NO_HANG_WATCHDOG 1
 d VICTORY_GPU_BUDGET_MB 4500
 # Ray tracing: the ray-traced pass (reflection shading, screen probes) is left
 # out while the BVH builder is held back. Prison cell: 193 ms without, 178 ms
-# with (docs/metal/PROGRESS.md, N14 and N22). VICTORY_RAY_SKIP=0 puts it back.
+# with. VICTORY_RAY_SKIP=0 puts it back.
 d VICTORY_RAY_SKIP 1
-# 1080p output at half render scale: 3840x2160 ran 24 GB out of memory.
-d VICTORY_OUTPUT 1920x1080;         d VICTORY_RENDER_SCALE 0.5
 d VICTORY_CENSUS_BATCH 1
-if [ "$2" = warmup ]; then
+if [ "$mode" = warmup ]; then
     # The same translation switches as the run, so the cache keys match:
-    # play-main-mac.sh's defaults, without starting the game.
+    # play-main-mac.sh's defaults, without starting the title.
     env_file=$(mktemp "${TMPDIR:-/tmp}/victory-play-env.XXXXXX")
     sed '$d' "$root/tools/macos/play-main-mac.sh" | sed 's/^exe="\$1"; shift$/exe=x/; s/^\[ -n "\$1" \].*$//' > "$env_file"
     . "$env_file"; rm -f "$env_file"
@@ -45,6 +53,6 @@ fi
 # the ray-traced passes left out unless VICTORY_RAY_SKIP says otherwise.
 if [ "${VICTORY_SERIES_S:-0}" = 1 ]; then
     export VICTORY_RAY_SKIP="${VICTORY_RAY_SKIP:-1}"
-    exec "$root/tools/macos/play-main-mac.sh" "$wine_game\\game_scarlett_master.exe" --console series-s
+    exec "$root/tools/macos/play-main-mac.sh" "$wine_game\\$exe_name" --console series-s
 fi
-exec "$root/tools/macos/play-main-mac.sh" "$wine_game\\game_scarlett_master.exe"
+exec "$root/tools/macos/play-main-mac.sh" "$wine_game\\$exe_name"

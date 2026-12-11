@@ -60,7 +60,11 @@ fi
 export WINEPREFIX="${WINEPREFIX:-$ROOT/target/wineprefix-replay}"
 export WINEDEBUG="${WINEDEBUG:--all}"
 export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
-export ROSETTA_ADVERTISE_AVX=1
+# Rosetta tells the game about AVX and AVX2, which it may check for, from macOS 27 on (or with
+# ROSETTA_ADVERTISE_AVX set). On macOS 26 Rosetta aborts the title ("unexpectedly need to EmulateForward on a
+# synchronous exception", VEX-coded instruction bytes) when an AVX instruction touches a fault-tracked page
+# (VICTORY_FAULT_TRACKING); measured on an M1 Max, macOS 26.6.2. Without it the game runs.
+[ "$(sw_vers -productVersion 2>/dev/null | cut -d. -f1)" -ge 27 ] 2>/dev/null && export ROSETTA_ADVERTISE_AVX="${ROSETTA_ADVERTISE_AVX:-1}"
 # An argument that is an absolute macOS path becomes a Z: path.
 EXE="$ROOT/target/x86_64-pc-windows-gnullvm/release/victory.exe"
 set -- replay "$@"

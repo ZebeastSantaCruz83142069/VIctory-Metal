@@ -11,7 +11,7 @@ set -eu
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 cd "$ROOT"
 export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
-if pgrep -fl "victory.exe|GTA" >/dev/null; then
+if pgrep -fl "victory.exe" >/dev/null; then
     echo "the game (or victory.exe) is running; not starting Wine" >&2
     exit 3
 fi

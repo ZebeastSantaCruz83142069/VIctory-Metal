@@ -3,8 +3,9 @@
 //! A graphics pipeline whose pixel shader is listed gets `DepthWriteMask`
 //! ZERO; its depth test, depth function, stencil and everything else stay
 //! as the title gave them. Made for the letterbox strip
-//! (`notes/picture-next.md`, "Why the bar fill writes depth"): the title's
-//! bar fill (VS `58d926085fca4999` + PS `edc1cad8ffb79bc9`) writes depth 1.0
+//!: the title's
+//! bar fill (its pixel shader is the default the title profile's `[shaders]`
+//! gives, `crate::title_defaults`) writes depth 1.0
 //! (nearest, reversed Z) into the letterbox rows before the depth of field,
 //! whose tile pass turns that into the largest blur and spreads it one tile
 //! into the picture. A test of that cause, not a fix: the same pixel shader
@@ -47,7 +48,7 @@ fn parse(value: &str) -> Vec<String> {
 fn hashes() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     HASHES.get_or_init(|| {
-        let value = std::env::var(NAME).unwrap_or_default();
+        let value = crate::title_defaults::switch(NAME).unwrap_or_default();
         let hashes = parse(&value);
         if !value.trim().is_empty() {
             tracing::info!(
@@ -163,8 +164,8 @@ mod tests {
 
     #[test]
     fn parses_full_hashes_only() {
-        let got = parse(" EDC1CAD8FFB79BC9, ,58d926085fca4999,xyz,1234,edc1cad8ffb79bc9a");
-        assert_eq!(got, ["edc1cad8ffb79bc9", "58d926085fca4999"]);
+        let got = parse(" 0123456789ABCDEF, ,fedcba9876543210,xyz,1234,0123456789abcdef0");
+        assert_eq!(got, ["0123456789abcdef", "fedcba9876543210"]);
         assert!(parse("").is_empty());
         assert!(parse(" , ").is_empty());
     }
@@ -196,10 +197,10 @@ mod tests {
 
     #[test]
     fn a_listed_pixel_shader_loses_only_the_depth_write() {
-        let list = parse("edc1cad8ffb79bc9");
+        let list = parse("0123456789abcdef");
         let mut d = bar_fill();
         assert_eq!(
-            transform(&mut d, Some("edc1cad8ffb79bc9"), &list),
+            transform(&mut d, Some("0123456789abcdef"), &list),
             Some(D3D12_DEPTH_WRITE_MASK_ALL)
         );
         let want = D3D12_DEPTH_STENCIL_DESC {
@@ -208,36 +209,36 @@ mod tests {
         };
         assert_eq!(d, want);
         // Already zero: no change to report.
-        assert_eq!(transform(&mut d, Some("edc1cad8ffb79bc9"), &list), None);
+        assert_eq!(transform(&mut d, Some("0123456789abcdef"), &list), None);
         assert_eq!(d, want);
     }
 
     #[test]
     fn an_unlisted_pipeline_is_unchanged() {
-        let list = parse("edc1cad8ffb79bc9");
-        for ps in [Some("58d926085fca4999"), Some("456f02b52910aabc"), None] {
+        let list = parse("0123456789abcdef");
+        for ps in [Some("fedcba9876543210"), Some("0011223344556677"), None] {
             let mut d = bar_fill();
             assert_eq!(transform(&mut d, ps, &list), None);
             assert_eq!(d, bar_fill());
         }
         let mut d = bar_fill();
-        assert_eq!(transform(&mut d, Some("edc1cad8ffb79bc9"), &[]), None);
+        assert_eq!(transform(&mut d, Some("0123456789abcdef"), &[]), None);
         assert_eq!(d, bar_fill());
     }
 
     #[test]
     fn the_replayer_edits_only_listed_pixel_shaders_write_masks() {
-        let list = parse("edc1cad8ffb79bc9");
+        let list = parse("0123456789abcdef");
         assert!(listed_by_name(
-            "[vertex 58d926085fca4999, pixel edc1cad8ffb79bc9]",
+            "[vertex fedcba9876543210, pixel 0123456789abcdef]",
             &list
         ));
         assert!(!listed_by_name(
-            "[vertex edc1cad8ffb79bc9, pixel 58d926085fca4999]",
+            "[vertex 0123456789abcdef, pixel fedcba9876543210]",
             &list
         ));
         assert!(!listed_by_name(
-            "[vertex 58d926085fca4999, pixel edc1cad8ffb79bc9]",
+            "[vertex fedcba9876543210, pixel 0123456789abcdef]",
             &[]
         ));
         let d = bar_fill();

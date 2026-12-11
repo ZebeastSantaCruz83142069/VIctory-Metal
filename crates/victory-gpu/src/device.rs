@@ -29,7 +29,7 @@ pub static IID: Iid = guid(
 );
 
 /// The levels the device answers to, as on PC: `ID3D12Device1` to
-/// `ID3D12Device8`, and `ID3D12Device11`, which Grand Theft Auto VI creates
+/// `ID3D12Device8`, and `ID3D12Device11`, which the title creates
 /// its device as. Each level's table is the one before plus its methods.
 const LEVEL_IIDS: [Iid; 9] = [
     guid(
@@ -94,7 +94,7 @@ pub(crate) fn is_device(iid: *const Iid) -> bool {
 }
 
 /// The interface version these layouts were checked against (2.4). Both
-/// Minecraft (March 2022) and Grand Theft Auto VI (April 2026) pass it.
+/// Minecraft (March 2022) and the title (April 2026) pass it.
 pub const CHECKED_VERSION: u32 = 0x0002_0004;
 
 /// Feature level 12_2, what the console hardware supports.
@@ -160,7 +160,7 @@ pub extern "system" fn create(
 /// queues then have the newer layouts (two more methods each; see
 /// `list` and `queue`), although the interface version stays 2.4.
 /// shortcut: the creation interface is the only sign of the newer layouts
-/// we have (Grand Theft Auto VI, April 2026, versus Minecraft, March 2022);
+/// we have (the title, April 2026, versus Minecraft, March 2022);
 /// look for a better one if a title breaks the rule.
 static NEWER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -233,17 +233,17 @@ extern "system" fn node_count(_: This) -> u32 {
     1
 }
 
-/// Diagnostics probe for the `+0x1dac734` start-up assert (#24). The title
+/// Diagnostics probe for a start-up assert of the title. The title
 /// calls three D3D12.X device methods — vtable slots `0x1b8`, `0x1c8`, `0x218`,
 /// each `(…, REFIID 765a30f3-f624-4c6f-a828-ace948622445, out)` — and takes an
 /// error branch when the HRESULT is negative. We have no implementation, so
 /// they return `E_NOTIMPL`, the title takes the error branch, and the path that
-/// would register its subsystem (the one `+0x1dac734` checks) never runs.
+/// would register its subsystem (the one the assert checks) never runs.
 ///
 /// By default this is unchanged (`E_NOTIMPL`). With `VICTORY_STUB_DEVICE_QUERY`
 /// set, in a diagnostics build, it answers `S_OK` with a null `out` so the
-/// title takes the success branch: `+0x1dac734` then no longer fires, which
-/// confirms these slots gate it. (Init still stops later, at `+0x247a098`,
+/// title takes the success branch: the assert then no longer fires, which
+/// confirms these slots gate it. (Init still stops later,
 /// where the title wants a real object of that IID — not null and not the
 /// device — so this is a probe, not a fix.)
 ///
@@ -539,7 +539,7 @@ mod tests {
 
     #[test]
     fn newer_device_levels_are_the_same_device() {
-        // ID3D12Device11, as Grand Theft Auto VI asks for it.
+        // ID3D12Device11, as the title asks for it.
         let (hr, device) = create_as(&LEVEL_IIDS[8]);
         assert_eq!((hr, device), (S_OK, super::device()));
         let mut same = std::ptr::null();

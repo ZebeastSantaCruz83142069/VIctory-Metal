@@ -1804,8 +1804,7 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
 
 /// A program that reads four dwords at the pointer in its first two user
 /// dwords, with a scalar load and with a global load, and stores them to
-/// dwords 0-3 and 4-7 of the UAV in its table; lowered with `mac`. From
-/// VIctory-macOS #595 (5311f00c), whose wrap test shares it upstream.
+/// dwords 0-3 and 4-7 of the UAV in its table; lowered with `mac`.
 fn four_dwords_at_a_pointer(mac: lower::Mac) -> HostShader {
     let mut w = vec![s_mov_b32(5, 0x80)]; // s[4:5]: the table at s4
     w.extend(s_load(2, 8, 4, 0)); // s[8:11]: the result UAV
@@ -1908,7 +1907,7 @@ fn four_dwords_at_a_pointer(mac: lower::Mac) -> HostShader {
 }
 
 /// Four dwords from 8 bytes before the end of one host copy's last page,
-/// where another copy's first page follows (VIctory-macOS #595's test, with
+/// where another copy's first page follows (with
 /// the Mac switch): with `Mac::cross_page_reads` the first two are the first
 /// copy's last, the other two the second copy's first, and no page is
 /// marked. Without it, as on main-mac before, the two on the next page lie
@@ -1995,4 +1994,87 @@ fn runs_across_two_copies_read_both() {
         }
     }
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
+}
+
+/// Mac (`lower::Mac::read_blocks`): a compute program gets a read boundary (a
+/// branch, on a host group id no dispatch reaches, to a store of what it
+/// worked out since the last one to the host's null raw buffer view) before
+/// each read that starts a new batch after N reads; none with N = 0, none
+/// between reads with no arithmetic between them. The DXIL validates.
+#[test]
+fn read_boundaries_come_after_every_n_reads_at_a_new_batch() {
+    let lowered = |batches: &[usize], n: u8| {
+        let mut w = vec![s_mov_b32(5, ZERO as u8)];
+        w.extend(s_load(3, 12, 4, 32));
+        w.push(S_WAITCNT_ALL);
+        w.extend((0..2).map(|v| v_mov_b32(v, ZERO)));
+        w.push(v_mov_b32(6, ZERO));
+        for &reads in batches {
+            for _ in 0..reads {
+                // image_load v[2:5], v[0:1], s[12:19] dmask:0xf dim:2D unorm
+                w.extend([0xF000_1F08, 0x0003_0200]);
+            }
+            w.push(S_WAITCNT_ALL);
+            // v_add_f32 v6, v2, v6
+            w.push(3 << 25 | 6 << 17 | 6 << 9 | (256 + 2));
+        }
+        w.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::ResourceHeap,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 0,
+            }],
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: w.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+            host_wave32: false,
+            view_marks: true,
+            atomic_locks: false,
+            atomic_lock_rounds: false,
+            atomic_umax: false,
+            bias_as_gradients: false,
+            narrow_waves: false,
+            halves_local: Default::default(),
+            mac: lower::Mac { read_blocks: n, no_read_marks: true, ..Default::default() },
+        })
+        .expect("lower")
+    };
+    let branches = |batches: &[usize], n: u8| lowered(batches, n).shape.branches;
+    let base = branches(&[2, 2, 2, 2], 0);
+    // N = 2: before the second, third and fourth batches.
+    assert_eq!(branches(&[2, 2, 2, 2], 2), base + 3);
+    // N = 4: before the third batch only (four reads by then).
+    assert_eq!(branches(&[2, 2, 2, 2], 4), base + 1);
+    // One batch: no arithmetic between its reads, so no boundary in it.
+    assert_eq!(branches(&[8], 2), branches(&[8], 0));
+    let l = lowered(&[2, 2, 2, 2], 2);
+    assert!(l.heap && l.shape.atomics.is_empty(), "a plain store, no atomics");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut l.dxil.clone()).expect("DXIL validation failed");
+    }
 }

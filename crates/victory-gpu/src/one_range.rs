@@ -1,5 +1,5 @@
 //! mac: stage 2's one-range rule, its plain-std half (`VICTORY_ALIAS_PHYSICAL=gpu`
-//! and `=gpu-sections`; `notes/alias-physical-debug.md`, "One range per page").
+//! and `=gpu-sections`).
 //!
 //! Two GPU ranges over one physical page do not agree within a submission,
 //! whatever the barrier (`notes/tile-probe.md`, probes 5 and 8), and a host

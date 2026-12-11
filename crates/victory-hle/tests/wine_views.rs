@@ -1,4 +1,4 @@
-//! Measures Windows section-view churn under the current Wine server (#155).
+//! Measures Windows section-view churn under the current Wine server.
 //! Run on its own with the same Wine client and bottle for each server:
 //! `tools/macos/test-wine.sh -p victory-hle --release --test wine_views -- --ignored --nocapture`.
 

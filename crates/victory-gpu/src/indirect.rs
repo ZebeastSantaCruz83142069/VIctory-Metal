@@ -19,9 +19,8 @@
 //! to the host list before the one that draws ([`bound_before`]): each
 //! clamp before its draw puts a dispatch of ours and three barriers between
 //! every two draws, which ends and restarts the host's render pass each
-//! time (from 64bitMango 18872f48, after Belobug ccab973). With `1` a
-//! run's clamps are then one dispatch ([`Pending`], from 64bitMango
-//! 131721b7): one thread walks a table of them in the order of the draws,
+//! time. With `1` a
+//! run's clamps are then one dispatch ([`Pending`]): one thread walks a table of them in the order of the draws,
 //! with the results and the budget of one dispatch each.
 //!
 //! With `VICTORY_DISPATCH_CLAMPS=1` as well, the clamps of indirect
@@ -57,7 +56,7 @@ pub(crate) mod dispatch_batch;
 /// The most groups in x the clamp lets a dispatch run (2^20 groups in all
 /// still bound it). The title's tile passes are dispatches of one group per
 /// 8x4 tile of the picture, 67,440 and 47,760 for its two tile classes in a
-/// frame at 2560x1440 (measured on Windows in VIctory-7900XTX, 84eae35);
+/// frame at 2560x1440 (measured on Windows);
 /// cut to 65,535, the last tiles, the lowest of the picture, never run.
 /// The console runs what it is asked, and so does D3DMetal: an M5 Pro ran
 /// every group of indirect dispatches up to 2^20 wide. D3D12's own limit,
@@ -119,8 +118,7 @@ fn make() -> windows::core::Result<Clamp> {
 /// The clamp compiled by DXC at build time. D3DMetal finds a shader by the
 /// `HASH` part of its container, and DXC leaves that and the container
 /// digest as zeros when it cannot find `dxil.dll` to sign with, which would
-/// make this shader share a cache entry with every other unsigned one (issue
-/// #4). So both are checked here and set when they are zero.
+/// make this shader share a cache entry with every other unsigned one. So both are checked here and set when they are zero.
 #[cfg(victory_dxc_clamp)]
 fn precompiled() -> windows::core::Result<Clamp> {
     let mut bytes = include_bytes!(concat!(env!("OUT_DIR"), "/indirect-clamp.dxil")).to_vec();
@@ -545,8 +543,8 @@ pub(crate) fn hoisting_dispatches_at(b: bool) -> bool {
 /// The clamps of a run charge the budget of `clamps` one after another, in
 /// the order of the draws (a barrier for shader writes before each): the
 /// records past the budget are the same ones from frame to frame. Clamps
-/// that did not wait for each other made whole mesh objects flicker in
-/// Belobug's fork (leaves, chairs, clothes; fixed there in 76387c2).
+/// that did not wait for each other made whole mesh objects flicker
+/// (leaves, chairs, clothes).
 ///
 /// `gpu` and `count` are host addresses with the start of the buffer each
 /// is in (`(start, address)`): batches read the records from there.
@@ -893,7 +891,7 @@ mod tests {
             list.close();
             host.execute(&[&list]);
             for at in 0..all {
-                assert_eq!(data.add(at).read_volatile(), words[at % words.len()], "the title's copy as written");
+                assert_eq!(data.add(at).read_volatile(), words[at % words.len()], "The title's copy as written");
             }
             let mut out_data = std::ptr::null_mut();
             out?.Map(0, None, Some(&mut out_data)).unwrap();
@@ -981,7 +979,7 @@ mod tests {
             let mut states: std::collections::HashMap<usize, u32> =
                 [key(&title), key(&recorded[0].0), key(&recorded[1].0)].into_iter().map(|k| (k, 0)).collect();
             replay(&run, &mut states).unwrap();
-            assert!(run.iter().all(|t| t.0 != key(&title)), "the title's copy is never transitioned");
+            assert!(run.iter().all(|t| t.0 != key(&title)), "The title's copy is never transitioned");
             assert!(states.values().all(|&s| s == 0), "all common again");
             for (out, _) in &recorded {
                 let mut p = std::ptr::null_mut();
@@ -993,7 +991,7 @@ mod tests {
                 assert_eq!(clamped, [70_000.min(super::widest()), 1, 1]);
             }
             // SAFETY: as above.
-            assert_eq!(unsafe { data.cast::<[u32; 3]>().read_volatile() }, [70_000, 1, 1], "the title's copy as written");
+            assert_eq!(unsafe { data.cast::<[u32; 3]>().read_volatile() }, [70_000, 1, 1], "The title's copy as written");
         }
     }
 
@@ -1055,7 +1053,7 @@ mod tests {
                     Some(_) => assert_eq!(counts, [1 << 24, 0, 0, 0, 1 << 24, 0, 0, 0]),
                 }
                 for at in 0..per * records as usize {
-                    assert_eq!(data.cast::<u32>().add(at).read_volatile(), u32::MAX, "the title's copy as written");
+                    assert_eq!(data.cast::<u32>().add(at).read_volatile(), u32::MAX, "The title's copy as written");
                 }
             }
         }
@@ -1162,7 +1160,7 @@ mod tests {
     }
 
     /// A title list cut for runs of indirect draws charges one budget in
-    /// the title's order, as the one host list it would be without the cuts
+    /// The title's order, as the one host list it would be without the cuts
     /// does: a dispatch clamped in the first list, a draw of two garbage
     /// records and one of small records hoisted into it, a dispatch clamped
     /// in the second list and a small draw hoisted into that. The dispatch

@@ -4,7 +4,7 @@
 //! the container hash that D3D12 checks.
 
 /// One signature element: one row (D3D12 links stages by semantic).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct SigElement {
     pub name: String,
     pub index: u32,

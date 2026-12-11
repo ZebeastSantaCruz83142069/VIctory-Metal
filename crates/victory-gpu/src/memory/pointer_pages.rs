@@ -1,5 +1,5 @@
 //! Title memory shaders reach only through pointers gets copies
-//! (`VICTORY_POINTER_PAGES=1`, off by default; `notes/rt-builder.md`,
+//! (`VICTORY_POINTER_PAGES=1`, off by default,
 //! section 7).
 //!
 //! The page table names the host copies that draws and dispatches made
@@ -20,12 +20,9 @@
 //! pages. A page that is not committed (a stale or garbage pointer) stays
 //! missing, as before.
 //!
-//! The idea is fxceless/victory-fork 578d459c and 9a9091d1 ("copies shaders
-//! reached through pointers", from fault notes) and DexNom/VIctory
-//! bc3cd4b0; their title memory has another layout, so the code is this
-//! line's. As avatarmanz/VIctory-7900XTX b0ba5faa found, a bound on such
-//! pages (2,048 there) is met within a minute of ray tracing: there is
-//! none here.
+//! The idea: copies shaders reached through pointers, from fault notes.
+//! A bound on such pages (2,048, say) is met within a minute of ray
+//! tracing: there is none here.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -75,9 +72,7 @@ fn level() -> u8 {
 /// dropped.
 ///
 /// `VICTORY_NULL_PAGE=1` (unset or `0`: off) turns on this alone, without
-/// the copies of `=1`. Upstream VIctory-macOS PR #634 (7a489245) makes the
-/// same exemption, on by default there (`VICTORY_NULL_PAGE=0` turns it off).
-/// The frame line then counts the reads let pass ([`note_null_read`]) and the
+/// the copies of `=1`. The frame line then counts the reads let pass ([`note_null_read`]) and the
 /// MB of views that went back into title memory only because of it
 /// ([`note_spared`]).
 pub(crate) fn null_page_free() -> bool {
@@ -304,10 +299,9 @@ static OVER: AtomicU64 = AtomicU64::new(0);
 /// make in all (default 4,096); past it a miss gets no copy and reads 0, as
 /// without the switch.
 ///
-/// After fxceless/victory-fork 3e573d25, whose pages from faults are a
-/// budget of 512 MB held at a time, recycled oldest first. That recycling
-/// is not taken: there a page made from a fault is that line's alone,
-/// while here a miss makes or reuses an ordinary copy (its title buffer
+/// Pages from faults could be a budget of 512 MB held at a time, recycled
+/// oldest first. That recycling is not taken: it suits a page made from a
+/// fault that is its own alone, while here a miss makes or reuses an ordinary copy (its title buffer
 /// or a 4 MiB loose window) that views take too. Giving one back while a
 /// view holds it would leave two copies of the same memory, each with its
 /// own writes. So this is a bound for the run, high enough that the cell

@@ -18,6 +18,11 @@
 
 // mac: `VICTORY_AB`, one switch flipped while the game runs; plain std,
 // so its tests run everywhere.
+// Condition variable waits a lost wake cannot hold forever (VICTORY_CV_SLICES; from the
+// VIctory-macOS M1 Max work). Plain std, so its tests run everywhere.
+pub mod cv;
+#[cfg(windows)]
+mod cv_cache;
 mod ab;
 #[cfg(windows)]
 mod ambient;
@@ -48,6 +53,9 @@ mod alias_plan;
 mod batch;
 #[cfg(windows)]
 mod bindless;
+// mac (`VICTORY_METAL_RT`): the title's calls into its ray-tracing structure builder, observed.
+#[cfg(windows)]
+pub mod bvh;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(any(windows, test))]
@@ -67,6 +75,8 @@ pub mod console;
 mod copy_back_race;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+// mac: `VICTORY_HEAP_PROFILE=1`, a diagnostic: who holds our own heap.
+pub mod heapprof;
 // mac: `VICTORY_DEPTH_TOUCH_LOG=1`, log only.
 mod depth_touch;
 pub mod descriptor;
@@ -79,8 +89,14 @@ mod mask_count;
 // mac: `VICTORY_RENDER_SIZE_LOG=1`, log only; plain std, so its tests run
 // everywhere.
 mod render_size;
+// mac (`VICTORY_METAL_RT`): the title's descriptions of its ray-tracing structures, read at its calls.
+#[cfg(windows)]
+mod rt;
 // mac: `VICTORY_EXPOSURE_REALTIME`; plain std, so its tests run everywhere.
 mod exposure_rate;
+// The defaults of the switches that name the title's shader programs: the
+// title profile's.
+pub mod title_defaults;
 #[cfg(windows)]
 pub mod external;
 pub mod fence;
@@ -116,7 +132,20 @@ mod native_format_reads;
 // over it; plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod native_write_dests;
+#[cfg(windows)]
 pub(crate) mod metal;
+// Streamed mip levels on the card only, under handles (`VICTORY_MIPS_ON_CARD`).
+pub mod mips;
+// mac: the settings menu's panel and what it changes while the title runs; plain std, so their tests run everywhere.
+pub mod live;
+pub mod overlay;
+
+/// mac, diagnostics (`VICTORY_METAL_HITCH_STACKS`): has `dump` called while
+/// a frame is overdue on the native Metal backend (`metal::watch_hitches`).
+#[cfg(windows)]
+pub fn watch_hitches(dump: fn()) {
+    metal::watch_hitches(dump);
+}
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
@@ -136,6 +165,12 @@ mod ranges;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod ray_skip;
+// Its rules are plain std, so their tests run everywhere.
+#[cfg(any(windows, test))]
+mod uav_watch;
+// mac: `VICTORY_SHADER_NAMES=1`, log only; plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod shader_names;
 #[cfg(any(windows, test))]
 mod recent;
 // Its rules are plain std, so their tests run everywhere.
@@ -145,10 +180,29 @@ mod release_copies;
 pub mod replay;
 pub mod resource;
 pub mod root;
+/// mac: the title's write-combined heap committed as it is used.
+#[cfg(windows)]
+pub mod wcdemand;
+/// mac: ranges the title declared final (`VICTORY_FINAL_RANGES`),
+/// and the streamed chunks that are (`VICTORY_STREAM_CENSUS` counts them).
+#[cfg(windows)]
+pub mod finals;
+#[cfg(windows)]
+pub mod streamed;
+/// mac: the layer's allocator in the title's pager's place
+/// (`VICTORY_PAGER_ARENA`).
+#[cfg(windows)]
+pub mod pager;
 #[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
+mod shader_ab;
+mod stream_times;
+/// mac: replacement shaders in place of a named program's
+/// translation (`VICTORY_SHADER_REPLACE`).
+#[cfg(any(windows, test))]
+mod shader_replace;
 #[cfg(windows)]
 mod shadow;
 #[cfg(any(windows, test))]
@@ -156,23 +210,23 @@ mod copy_back_spans;
 #[cfg(any(windows, test))]
 mod snapshot_spans;
 pub mod signature;
-// mac: the serial path's clocks (`notes/serial-path-budget.md`), log only;
+// mac: the serial path's clocks, log only;
 // plain std, so its tests run everywhere.
 mod serial_clocks;
-// mac: the lists' slot steps, counted, and `VICTORY_SLOT_STEPS` (`notes/slot-steps.md`).
+// mac: the lists' slot steps, counted, and `VICTORY_SLOT_STEPS`.
 #[cfg(any(windows, test))]
 mod slot_steps;
-// from notmytempo: the copies into host copies, counted, and
-// `VICTORY_NMT_COPIES` (`notes/prep-nmt-copies.md`); plain std, so its tests
+// The copies into host copies, counted, and
+// `VICTORY_NMT_COPIES`; plain std, so its tests
 // run everywhere.
 #[cfg(any(windows, test))]
 mod nmt_copies;
-// from notmytempo: the texture refreshes and the eviction pass, split and
+// The texture refreshes and the eviction pass, split and
 // paced (`VICTORY_NMT_TEX`, `notes/prep-nmt-tex.md`); plain std, so its
 // tests run everywhere.
 #[cfg(any(windows, test))]
 mod nmt_tex;
-// from notmytempo: fewer guarded pages, and the title's write faults
+// Fewer guarded pages, and the title's write faults
 // counted by what holds the page (`VICTORY_NMT_PAGES`,
 // `notes/prep-nmt-pages.md`); plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
@@ -223,6 +277,8 @@ mod one_range;
 mod alias_verify;
 #[cfg(windows)]
 mod watch;
+// mac: exceptions by kind and by the instruction that took them (`VICTORY_METAL_EXCEPTIONS`).
+mod exception_sites;
 #[cfg(windows)]
 mod widened;
 // Whether the host opens heaps over process memory (ignored by default).
@@ -257,6 +313,54 @@ pub use alias::{MetalPhysicalHeap, PhysicalHeap, metal_detach_view, metal_physic
 #[cfg(windows)]
 pub fn metal_physical_reserved(base: usize, len: usize) {
     watch::metal_physical_reserved(base, len);
+}
+
+/// The Mac's mouse and trackpad as the Metal bridge sees them (`VICTORY_MOUSE_PAD`,
+/// `VICTORY_TRACKPAD_PRESSURE`, which nothing reads now): input's mouse look polls it. `None` without a Metal backend made, or until its
+/// window's monitor is in.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MetalMouse {
+    /// Relative motion in points since the last poll (right and down positive).
+    pub dx: f64,
+    pub dy: f64,
+    pub scroll_y: f64,
+    /// Held or pressed since the last poll: bit 0 left, 1 right, 2 middle.
+    pub buttons: u32,
+    pub captured: bool,
+    /// The click held: its Force Touch pressure 0..1 and stage, once it had a pressure event.
+    pub pressure: Option<(f64, u32)>,
+    /// The click held came from a pressure device (a Force Touch trackpad, not a plain mouse).
+    pub pressure_device: bool,
+}
+
+#[cfg(windows)]
+pub fn metal_poll_mouse() -> Option<MetalMouse> {
+    // Said once each: why the mouse has no answer yet, and when it first has one.
+    static SAID: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let say = |bit: u8, what: &str| {
+        if SAID.fetch_or(bit, std::sync::atomic::Ordering::Relaxed) & bit == 0 {
+            tracing::info!("mouse look: {what}");
+        }
+    };
+    let Some(m) = metal::made() else {
+        say(1, "no Metal backend made yet");
+        return None;
+    };
+    let Some(a) = m.poll_mouse() else {
+        say(2, "the bridge's window monitor is not in yet");
+        return None;
+    };
+    say(4, "the bridge answers");
+    Some(MetalMouse {
+        dx: a.dx,
+        dy: a.dy,
+        scroll_y: a.scroll_y,
+        buttons: a.buttons as u32,
+        captured: a.captured != 0,
+        pressure: (a.pressure_seen != 0).then_some((a.pressure, a.stage as u32)),
+        pressure_device: a.pressure_capable != 0,
+    })
 }
 
 /// Removes the direct-mapped Metal physical-page reservation starting at `base`.
@@ -297,6 +401,32 @@ pub fn metal_memory_unmapping_physical(at: usize, len: usize) -> Option<u64> {
     }
 }
 
+/// `VICTORY_WATCH_STRIPES`: whether XMem gives the
+/// remap and alias notices of a range it maps over a direct Metal
+/// reservation once for the range, not once a view.
+#[cfg(windows)]
+pub fn remaps_together() -> bool {
+    watch::tracks_together()
+}
+
+/// Whether the views of one unmap are released
+/// together (`VICTORY_METAL_UNMAP_BATCH`, [`metal_memory_unmapping_physical_batch`]).
+#[cfg(windows)]
+pub fn metal_unmap_batch() -> bool {
+    metal::on() && metal::memory::unmap_batch()
+}
+
+/// [`metal_memory_unmapping_physical`] of every view `(start, length)` of one
+/// unmap in one hold of the wraps' locks: the serial to wait for, if any.
+#[cfg(windows)]
+pub fn metal_memory_unmapping_physical_batch(ranges: &[(usize, usize)]) -> Option<u64> {
+    if metal::on() && !ranges.is_empty() {
+        metal::memory::unwrap_deferred_batch(ranges)
+    } else {
+        None
+    }
+}
+
 /// Waits until the Metal GPU has finished `serial` (no-op when Metal is off).
 #[cfg(windows)]
 pub fn metal_wait_serial(serial: u64) {
@@ -322,6 +452,12 @@ pub use alias_physical::{
 };
 #[cfg(windows)]
 pub use physical_runs::gpu_mode as physical_gpu_mode;
+// mac: the alias pool's reservation and pages (`metal::poolheap`).
+#[cfg(windows)]
+pub use metal::poolheap::{
+    LAZY_PAGES as ALIAS_POOL_LAZY_PAGES, MappedPages as AliasPoolPages, lazy_section as alias_pool_lazy_section,
+    mapped_pages_from as alias_pool_pages_from, reservation as alias_pool_reservation,
+};
 // mac: `VICTORY_MEMORY_KINDS`.
 pub use memory_kinds::{on as memory_kinds, region as memory_kind_region};
 #[cfg(windows)]
@@ -332,7 +468,7 @@ pub use native_metal::{
 #[cfg(windows)]
 pub use watch::{
     Writing as KernelWrite, fault_tracking, rosetta, stores_need_patching, title_memory_aliased,
-    title_memory_remapped, writing as kernel_will_write,
+    title_memory_aliased_many, title_memory_remapped, title_memory_written_pages, writing as kernel_will_write,
 };
 
 /// [`shader_cache::under_wine`], asked once: it looks `wine_get_version` up
@@ -350,7 +486,7 @@ pub(crate) fn under_wine() -> bool {
 /// answers with `NtQueryVolumeInformationFile`: an ioctl to its mount
 /// manager whose completion runs as a system APC inside Wine's virtual
 /// memory lock. Under Rosetta a thread was paused there by SIGUSR1 with
-/// the lock held, and every other thread then waited on it for good (#50).
+/// the lock held, and every other thread then waited on it for good.
 /// The shader cache read files this way on the pipeline workers.
 pub fn read_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
@@ -369,6 +505,14 @@ pub fn read_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
 
 #[cfg(windows)]
 pub use victory_pipeline::make_dir;
+
+/// Promotes the calling macOS thread to `QOS_CLASS_USER_INTERACTIVE` (and
+/// optionally Mach real-time `THREAD_TIME_CONSTRAINT_POLICY`) via the Metal
+/// Unix bridge so real-time audio threads stay on performance cores.
+#[cfg(windows)]
+pub fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64) {
+    metal::bridge::promote_current_thread_qos(realtime)
+}
 
 #[cfg(test)]
 mod read_file_tests {

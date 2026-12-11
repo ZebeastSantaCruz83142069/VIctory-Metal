@@ -145,7 +145,7 @@ impl Looks {
 }
 
 /// Differences kept of a stale page, at most: enough to tell later whether
-/// the title's write is still in title memory and still missing in the copy.
+/// The title's write is still in title memory and still missing in the copy.
 const SAMPLES: usize = 32;
 /// Stale pages remembered, at most (32 samples each).
 const MAX_STALE: usize = 1 << 16;
@@ -385,7 +385,7 @@ pub(crate) mod tests {
     }
 
     /// A stale page is lost when a later write puts the copy's old bytes over
-    /// the title's write that is still there; healed, refreshed or rewritten
+    /// The title's write that is still there; healed, refreshed or rewritten
     /// by the title, it is not; equal bytes are never stale; a copy that goes
     /// takes its pages; the counts move by exactly those, and the line shows
     /// them only with the count on.

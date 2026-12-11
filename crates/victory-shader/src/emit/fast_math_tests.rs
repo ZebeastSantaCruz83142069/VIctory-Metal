@@ -1,5 +1,5 @@
-//! The float shortcuts (`lower::fast_math`, `Options::fast_math`, after
-//! notmytempo's `FAST_MATH`). A model of the lowering's minimum, maximum
+//! The float shortcuts (`lower::fast_math`, `Options::fast_math`). A
+//! model of the lowering's minimum, maximum
 //! and legacy multiply, with the host's choices left open, gives the same
 //! bits with and without each shortcut over edge values; the translation
 //! tests show where the shortcuts act and that elsewhere the translation is
@@ -346,6 +346,17 @@ fn known_operands_take_fewer_instructions() {
     let (_, max_one, _) = compare(&[vop2(V_MAX_F32, 0, ONE, 1)]);
     let (_, min_one, _) = compare(&[vop2(V_MIN_F32, 0, ONE, 1)]);
     assert!(max_one < min_one, "{max_one} {min_one}");
+}
+
+/// Mac (`Mac::legacy_fcmp`): a legacy multiply of two unknown operands
+/// takes fewer instructions with float compares; one with a known operand
+/// under `fast_math` is as before.
+#[test]
+fn legacy_float_compares_take_fewer_instructions() {
+    let body = [vop2(V_MUL_LEGACY_F32, 0, vg(2), 1)];
+    let off = lowered(&body, Mac::default()).shape.instructions;
+    let on = lowered(&body, Mac { legacy_fcmp: true, ..Mac::default() }).shape.instructions;
+    assert!(on < off, "{off} -> {on}");
 }
 
 #[test]

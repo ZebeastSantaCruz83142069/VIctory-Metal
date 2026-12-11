@@ -152,4 +152,4 @@ One fix per commit; new behaviour behind a `VICTORY_*` switch, off until measure
 
 ## Licence
 
-GPL-3.0, see [LICENSE](LICENSE). This is an unofficial project and has nothing to do with the game's publisher; it contains no game files.
+GPL-3.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE) (code ported from [sahib453/WinMac](https://github.com/sahib453/WinMac), GPL-3.0-or-later). This is an unofficial project and has nothing to do with the game's publisher; it contains no game files.

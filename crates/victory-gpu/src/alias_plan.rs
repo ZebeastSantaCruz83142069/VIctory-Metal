@@ -31,7 +31,7 @@ pub(crate) struct Plan {
 ///
 /// - `fresh`: a new reservation (the title gave no address).
 /// - `eligible`: committed, read-write, 64 KiB aligned and sized, not a
-///   placeholder (VIctory-macOS #207's rule for an alias of its own).
+///   placeholder (the rule for an alias of its own).
 /// - `uncommitted`: the runs of the range that were not committed before
 ///   the call, in order (for a fresh reservation, all of it).
 /// - `aliases`: the aliased regions `(start, end)` overlapping the range.

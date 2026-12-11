@@ -2252,7 +2252,7 @@ mod tests {
     use super::*;
 
     /// Regression test for concurrent WARP device creation, pipeline
-    /// compilation, and draws across threads (issue #181).
+    /// compilation, and draws across threads.
     #[test]
     fn parallel_warp_pipelines_and_draws() {
         let Ok(first) = Host::new(true) else {

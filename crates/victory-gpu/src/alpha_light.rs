@@ -3,17 +3,18 @@
 //! last in a frame.
 //!
 //! The title lights its see-through surfaces and its fog from a 32x16x64
-//! R11G11B10_FLOAT volume of ray-traced radiance (`CS_ShadeAlpha`, filtered
-//! by `CS_VarianceFilterAlpha` and written again by `CS_SpatialFilterAlpha`).
+//! R11G11B10_FLOAT volume of ray-traced radiance (written by the alpha
+//! shading program, filtered by a variance filter and written again by a
+//! spatial filter).
 //! With the BVH never built every ray misses and takes the sky probe, so
 //! indoor froxels hold open-sky light and the fog lays a bright veil over
 //! rooms. In a replay of capture-8 with the volume zeroed the room's
 //! darkest 1 %/5 % went from 33/38 to 8/10; glass, hair and the plastic
-//! holder looked right (`notes/picture-next.md`, "Fog indirect input").
+//! holder looked right.
 //! Leaving the writers out is not enough: the volume then keeps an earlier
 //! frame's light.
 //!
-//! With the switch on, right after each dispatch of `CS_SpatialFilterAlpha`
+//! With the switch on, right after each dispatch of the spatial filter
 //! (direct or indirect) a pass of ours clears the volume it wrote (`0`) or
 //! multiplies every texel by `<scale>` (`0.25`), through a 32-bit integer
 //! view of its host texture (`crate::alpha_light_set::SOURCE`). The volume
@@ -23,7 +24,7 @@
 //! with such a view is left alone (said once).
 //!
 //! shortcut: stands in for rays that hit; the real fix is the BVH builder
-//! (`notes/rt-builder.md`). Alpha surfaces lose the volume's ambient light
+//!. Alpha surfaces lose the volume's ambient light
 //! (all of it with `0`).
 
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -116,7 +117,7 @@ fn make(host: &Host) -> windows::core::Result<Pass> {
     let (root, pso) = crate::compute::pipeline(set::SOURCE, s!("alpha light"), 0, &params)?;
     let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     // Under Wine on D3DMetal, lists other threads submit while a view heap
-    // is made can lose their views (VIctory-macOS issue #31).
+    // is made can lose their views.
     let _quiet = host.quiet();
     // SAFETY: plain creations.
     unsafe {

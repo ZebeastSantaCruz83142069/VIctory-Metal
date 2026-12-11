@@ -4,7 +4,7 @@
 //!
 //! The census lock was the largest serial resource of a frame at the prison
 //! cell (`notes/profile-first-run.md`: per frame 1,025 waits for 243.9 ms by
-//! the title's threads, 1,405 for 117.5 ms by heap syncs). Two users held or
+//! The title's threads, 1,405 for 117.5 ms by heap syncs). Two users held or
 //! took it most:
 //!
 //! 1. The ranges a heap's unordered views write (`bindless::widened_writes`)

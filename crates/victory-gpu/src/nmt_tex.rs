@@ -1,6 +1,5 @@
-//! Texture refreshes and the eviction pass the way notmytempo (ryriiiigh's
-//! Mac line on VItoriaBr) makes them cheaper (`VICTORY_NMT_TEX`, off by
-//! default; `notes/prep-nmt-tex.md`), and a line beside the `serial path`
+//! Texture refreshes and the eviction pass made cheaper (`VICTORY_NMT_TEX`, off by
+//! default), and a line beside the `serial path`
 //! one that splits their time.
 //!
 //! `VICTORY_NMT_TEX`, a comma list of these words (any of them counts too):
@@ -11,18 +10,16 @@
 //!   comparing with kept bytes and detiling; the upload list's gathering and
 //!   recording on the submitting thread; the eviction pass's parts. The
 //!   baseline to compare the others with.
-//! - `compare` (from notmytempo victory-texture-checks.patch and
-//!   victory-partial-texture-inputs.patch): a tracked texture's subresource
+//! - `compare`: a tracked texture's subresource
 //!   that shares its pages with other data is told changed by comparing its
 //!   bytes with the bytes kept from its last detile, not by hashing them
 //!   (BLAKE3 under Rosetta: about 0.45 GB/s; a compare runs at memory
 //!   speed). At most [`KEPT_BUDGET`] kept in all, [`KEPT_MOST`] per
 //!   subresource; past that, hashed as before.
-//! - `micro` (from notmytempo victory-texture-microtiles.patch): whole
+//! - `micro`: whole
 //!   256-byte micro tiles are detiled one at a time
 //!   (`victory_formats::texture::set_microtiles`).
-//! - `evict` (from notmytempo's base, VItoriaBr 51448180 `host.rs` `sweep`,
-//!   once a second): the eviction pass gives up textures and copies at most
+//! - `evict` (a sweep once a second): the eviction pass gives up textures and copies at most
 //!   every [`evict_ms`] (`VICTORY_NMT_EVICT_MS`, default 1000), and every
 //!   frame while the last full pass found the card or the computer short of
 //!   memory. The use stamps it takes from the heaps' read marks are still
@@ -92,7 +89,7 @@ fn mode() -> u8 {
             tracing::info!(
                 mode = %name(mode),
                 evict_ms = (mode & EVICT != 0).then(evict_ms),
-                "VICTORY_NMT_TEX: textures refreshed and the eviction pass paced the notmytempo way (count: counted \
+                "VICTORY_NMT_TEX: textures refreshed and the eviction pass paced (count: counted \
                  only; compare: kept bytes compared instead of hashes; micro: whole micro tiles detiled; evict: \
                  textures and copies given up at most every evict_ms, use stamps every frame)"
             );
@@ -123,7 +120,7 @@ pub(crate) fn evict() -> bool {
 }
 
 /// The longest the paced pass waits between two full passes, in ms
-/// (`VICTORY_NMT_EVICT_MS`, 0 to 60,000; 1,000 as notmytempo's sweep).
+/// (`VICTORY_NMT_EVICT_MS`, 0 to 60,000; 1,000 by default).
 pub(crate) fn evict_ms() -> u64 {
     static MS: OnceLock<u64> = OnceLock::new();
     *MS.get_or_init(|| evict_ms_from(std::env::var("VICTORY_NMT_EVICT_MS").ok().as_deref()))
@@ -219,8 +216,7 @@ pub(crate) fn since(c: C, from: Option<std::time::Instant>) -> Option<std::time:
     Some(now)
 }
 
-/// Bytes kept in all, and the most one subresource keeps (notmytempo's
-/// `SNAPSHOT_BUDGET` and `MAX_SNAPSHOT_TEXTURE`).
+/// Bytes kept in all, and the most one subresource keeps.
 pub(crate) const KEPT_BUDGET: usize = 1 << 30;
 pub(crate) const KEPT_MOST: usize = 64 << 20;
 static KEPT_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -254,8 +250,7 @@ impl Drop for Kept {
     }
 }
 
-/// From notmytempo victory-texture-checks.patch (`refresh_contents`) and
-/// victory-partial-texture-inputs.patch (`check_partial`): whether `bytes`,
+/// Whether `bytes`,
 /// a subresource's bytes just read, differ from those last detiled, told
 /// by `kept`. `trusted`: `kept` holds the bytes last detiled (its state
 /// says so; a failed detile or a whole-page bypass since makes it not).
@@ -311,7 +306,7 @@ fn line(mode: u8, texture_ms: f64, texture_mb: f64, n: &[u64; N], kept: usize, m
     let mb = |c: C| f(c) / 1e6;
     let mut out = format!(
         "textures (VICTORY_NMT_TEX={}): refreshes {texture_ms:.1} ms of thread time for {texture_mb:.1} MB read a \
-         frame ({:.2} ms/MB; notmytempo pic1: 14 ms for 92 MB); of it, by the clock on the threads that refresh: read \
+         frame ({:.2} ms/MB; one measurement: 14 ms for 92 MB); of it, by the clock on the threads that refresh: read \
          {:.1} ms ({:.1} MB), hashed {:.1} ms ({:.1} MB), compared with kept bytes {:.1} ms ({:.1} MB: {:.0} equal, \
          {:.0} changed, {:.0} without room, hashed), untracked read and compared {:.1} ms ({:.1} MB), detiled {:.1} ms \
          ({:.1} MB, {:.0} subresources by whole micro tiles); kept bytes now {:.0} MB",

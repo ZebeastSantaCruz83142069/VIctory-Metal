@@ -1,5 +1,5 @@
 //! macOS port: input switches for play at a few frames a second, all off by
-//! default. A child of `gameinput`, so that file keeps its upstream shape.
+//! default. A child of `gameinput`, so that file keeps its shape.
 //!
 //! `VICTORY_INPUT_LATCH=1`: the title takes a pad's current reading once a
 //! frame, 250 to 500 ms apart here, and a press and release between two of
@@ -76,7 +76,7 @@
 //! Wine's hint (`SDL_hints.c:58`) and keeps a pad switched on afresh out of
 //! that mode (a pad already in it stays there until switched off).
 //!
-//! `VICTORY_ONE_PAD=1` (from trustno1 e878a2dd1): the title sees one pad that
+//! `VICTORY_ONE_PAD=1`: the title sees one pad that
 //! is always there, the keyboard's stand-in, fed by the keyboard, the scripted
 //! keys and every host pad: the buttons of all, and of each stick axis and
 //! trigger the one pushed furthest. The host slots stay empty. The title keeps
@@ -711,10 +711,7 @@ pub(super) struct PadRearm {
 
 #[cfg(windows)]
 impl PadRearm {
-    fn on(&mut self) -> bool {
-        if let Some(on) = self.on {
-            return on;
-        }
+    fn start(&mut self) -> bool {
         let mut on =
             std::env::var("VICTORY_PAD_REARM").is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off"));
         if on && let Ok(v) = std::env::var("VICTORY_PAD_STALE_REST") {
@@ -754,16 +751,15 @@ impl PadRearm {
 
     /// Whether XInput may be asked about pads, or set their rumble, now.
     pub(super) fn may_ask(&mut self, now: u64) -> bool {
-        if !self.on() {
+        let Some(helper) = &self.helper else {
             return true;
-        }
-        let finished = self.helper.as_ref().map_or(0, helper::Helper::finished);
-        self.rearm.may_ask(finished, now)
+        };
+        self.rearm.may_ask(helper.finished(), now)
     }
 
     /// The title set slot `slot`'s rumble; whether XInput may be told now.
     pub(super) fn rumble(&mut self, slot: usize, low: u16, high: u16, now: u64) -> bool {
-        if self.on() {
+        if self.helper.is_some() {
             self.rearm.rumble(slot, low, high, now);
         }
         self.may_ask(now)
@@ -777,7 +773,14 @@ impl PadRearm {
         main: Option<Option<(PadState, u32)>>,
         now: u64,
     ) -> Option<PadState> {
-        if !self.on() {
+        // A connected primary pad means Wine has finished registering at
+        // least one device. Starting both modules earlier can race the first
+        // allocation of setupapi's process-wide devinst table.
+        let on = match self.on {
+            Some(on) => on,
+            None => matches!(main, Some(Some(_))) && self.start(),
+        };
+        if !on {
             return main.flatten().map(|(pad, _)| pad);
         }
         let second = match self.helper.as_ref().and_then(helper::Helper::second) {
@@ -941,6 +944,14 @@ fn dead_zone(x: f32, y: f32, zone: f32) -> (f32, f32) {
     (x * scale, y * scale)
 }
 
+#[cfg(test)]
+pub(super) fn dead_zone_for_tests(dead_zone: f32) -> Mac {
+    Mac {
+        dead_zone,
+        ..Mac::default()
+    }
+}
+
 impl Mac {
     /// The switches from the environment, one log line for each one on.
     pub(super) fn from_env() -> Mac {
@@ -1054,6 +1065,20 @@ pub(super) fn latch_for_tests(hold: u64) -> Mac {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn pad_rearm_waits_for_a_connected_primary_controller() {
+        let mut rearm = PadRearm::default();
+        assert!(rearm.may_ask(0));
+        assert!(rearm.on.is_none());
+        assert_eq!(rearm.pad(0, None, 1), None);
+        assert!(rearm.on.is_none());
+        assert_eq!(rearm.pad(0, Some(None), 2), None);
+        assert!(rearm.on.is_none());
+        assert!(rearm.rumble(0, 0, 0, 3));
+        assert!(rearm.on.is_none());
+    }
 
     const A: u32 = 4;
 

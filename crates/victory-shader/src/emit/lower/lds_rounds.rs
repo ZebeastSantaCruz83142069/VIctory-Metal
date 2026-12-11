@@ -1,6 +1,6 @@
 //! LDS that a group of one console wave shares round after round of a
 //! loop, with lanes that leave on the way ([`Mac::lds_rounds`],
-//! `emit::Options::lds_rounds`; `notes/replay-determinism.md`, "HairOnly,
+//! `emit::Options::lds_rounds`, "HairOnly,
 //! 27 November").
 //!
 //! The console runs such a group as one wave in lockstep, so its compiler
@@ -8,9 +8,7 @@
 //! On a host of 32-lane waves the group is two waves, and
 //! [`split_wave_barriers`] gives them the console's order with group
 //! barriers in blocks every lane runs together ([`in_step`]). It finds none
-//! in the title's hair shadow-mask program
-//! (`shadowmask:CS_GenerateShadowMasks_HairOnly`, `0a5ecfee6b79e13b`): thread
-//! 0 alone writes one LDS dword in each round of a loop over the tile's
+//! in a hair shadow-mask program: thread 0 alone writes one LDS dword in each round of a loop over the tile's
 //! lights, and every lane reads it right after, where the threads meet
 //! again. Two things stand in the way there:
 //!
@@ -78,7 +76,17 @@ use super::*;
 /// notes), where [`Mac::lds_rounds`] asks for them and the group is one
 /// console wave that a host of narrower waves splits; `None` where it does
 /// not apply or no such placement is known.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn wanted(x: &Parts, group: u32, lds_dwords: u32) -> Option<Set<(usize, usize)>> {
+    wanted_with(x, group, lds_dwords, None)
+}
+
+pub(crate) fn wanted_with(
+    x: &Parts,
+    group: u32,
+    lds_dwords: u32,
+    lockstep: Option<&super::super::lockstep::Plan>,
+) -> Option<Set<(usize, usize)>> {
     let wave = if x.native.wave64 { 64 } else { 32 };
     let applies = x.mac.lds_rounds
         && (x.narrow_waves || x.host_wave32)
@@ -88,22 +96,32 @@ pub(crate) fn wanted(x: &Parts, group: u32, lds_dwords: u32) -> Option<Set<(usiz
     if !applies {
         return None;
     }
-    split_wave_barriers_in(x.p, &met(x)?, true)
+    split_wave_barriers_in(x.p, &met_with_lockstep(x, true, lockstep)?, true)
 }
 
 /// Per block, whether every thread of the group that has not ended runs it
 /// as often as every other (the module notes); `None` where the program's
 /// shape is not followed (an indirect branch, a barrier of its own, a block
 /// from which no way leads to the end).
+#[allow(dead_code)]
 pub(super) fn met(x: &Parts) -> Option<Vec<bool>> {
-    met_with(x, true)
+    met_with_lockstep(x, true, None)
 }
 
 /// [`met`]; without `ends`, a branch with a way that leads only to the end
 /// counts as any other (it must be decided for the group), so the blocks
 /// are those every thread of the group runs as often as every other, none
 /// having ended (mac: [`super::exchange`] with [`Mac::whole_wave`]).
+#[allow(dead_code)]
 pub(super) fn met_with(x: &Parts, ends: bool) -> Option<Vec<bool>> {
+    met_with_lockstep(x, ends, None)
+}
+
+pub(super) fn met_with_lockstep(
+    x: &Parts,
+    ends: bool,
+    lockstep: Option<&super::super::lockstep::Plan>,
+) -> Option<Vec<bool>> {
     let p = x.p;
     let n = p.blocks.len();
     let own_barrier = |b: &Block| b.insts.iter().any(|i| i.name() == "s_barrier");
@@ -140,7 +158,10 @@ pub(super) fn met_with(x: &Parts, ends: bool) -> Option<Vec<bool>> {
         let same = values(x, &ctx, &met);
         let mut next: Vec<bool> = ending.iter().map(|e| !e).collect();
         for &d in &branches {
-            if ends && to_end(d) || decided(x, &same, d) {
+            if ends && to_end(d)
+                || lockstep.is_some_and(|l| l.branches.contains_key(&d))
+                || decided(x, &same, d)
+            {
                 continue;
             }
             for (b, r) in rounds[d].iter().enumerate() {

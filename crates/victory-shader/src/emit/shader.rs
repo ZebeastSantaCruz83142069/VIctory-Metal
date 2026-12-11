@@ -126,10 +126,10 @@ pub const ATOMIC_LOCK_ROUNDS: u32 = 4;
 /// waits it out can lose its update, so the bound has to outlast a busy
 /// lock: at 2^16 tries, 2,048 groups adding into one texel lost adds on an
 /// M5 Pro (2 of 100 runs in turns, 1 of 40 in rounds), as 8 groups did on
-/// an M2 Max (#240), and at 2^22 none did in 100 runs of each. macOS does
+/// an M2 Max, and at 2^22 none did in 100 runs of each. macOS does
 /// not end a compute dispatch for running long when the GPU is otherwise
 /// free, but it can end a compute command buffer of about 500 ms when
-/// WindowServer needs the GPU (an M1 Pro's trace, halfwave50 issue #7):
+/// WindowServer needs the GPU (an M1 Pro's trace):
 /// then the locks its shader held stay taken unless the host frees them
 /// (`VICTORY_FREE_LOCKS=1`, `victory-gpu` `host/free_locks.rs`).
 pub const ATOMIC_LOCK_SPINS: u32 = 1 << 22;
@@ -182,6 +182,11 @@ pub(crate) mod flags {
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const INT64: u64 = 1 << 20;
     pub const BARYCENTRICS: u64 = 1 << 22;
+    /// 16-bit types present; with [`NATIVE_LOW_PRECISION`] binary16 and 16-bit
+    /// integers, not minimum precision.
+    pub const LOW_PRECISION: u64 = 1 << 5;
+    /// `UseNativeLowPrecision` (DXC's `-enable-16bit-types`); SFI0 0x40000.
+    pub const NATIVE_LOW_PRECISION: u64 = 1 << 23;
     pub const ATOMIC64_TYPED: u64 = 1 << 27;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
@@ -716,7 +721,7 @@ impl Shader {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // Mac: the clean-up passes, before anything is declared about the
-        // code (from notmytempo's `finish_linked`); `uses` below then sees
+        // code; `uses` below then sees
         // what they left. Exact: the module computes the same values and
         // has the same effects for every input. Off by default.
         let passes = self.clean;
@@ -1107,6 +1112,9 @@ impl Shader {
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
+        }
+        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;

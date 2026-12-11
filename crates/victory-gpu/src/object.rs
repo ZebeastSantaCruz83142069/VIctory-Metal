@@ -340,6 +340,10 @@ extern "system" fn missing<const KIND: usize, const SLOT: usize>(
     third: usize,
     fourth: usize,
 ) -> HRESULT {
+    #[cfg(windows)]
+    if KIND == LIST && SLOT == 31 {
+        crate::list::metal::note_predicate_shaped_slot(this, second as This, third as u64, fourth);
+    }
     if !REPORTED[KIND][SLOT].swap(true, Ordering::Relaxed) {
         let args = argument_text([this as usize, second, third, fourth]);
         tracing::warn!(

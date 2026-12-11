@@ -1,5 +1,5 @@
 //! Views shaders reach through the resource heap itself (decision 0007,
-//! "Heap-indexed views"). Grand Theft Auto VI is largely bindless: its
+//! "Heap-indexed views"). The title is largely bindless: its
 //! shaders load descriptors at indices they take from root constants or
 //! memory (`HostShader::heap`), so no draw names the views it reads. Every
 //! view the title writes into a shader-visible heap gets its host view when
@@ -1739,7 +1739,7 @@ pub(crate) fn widened_writes(viewed: &Viewed) -> Vec<(Arc<Shadow>, usize, usize)
 
 /// [`widened_writes`] added to `out` (with `VICTORY_WIDENED_IN_PLACE=1` the
 /// list's buffer, kept from barrier to barrier: the world's heaps have tens
-/// of thousands). From VIctory-macOS #520.
+/// of thousands). 
 pub(crate) fn widened_writes_into(viewed: &Viewed, out: &mut Vec<(Arc<Shadow>, usize, usize)>) {
     if !crate::under_wine() {
         return;

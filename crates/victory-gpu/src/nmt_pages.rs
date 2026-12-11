@@ -1,10 +1,9 @@
-//! Fewer guarded pages, the way notmytempo (ryriiiigh's Mac line on
-//! VItoriaBr) guards title memory (`VICTORY_NMT_PAGES`, off by default;
+//! Fewer guarded pages (`VICTORY_NMT_PAGES`, off by default;
 //! `notes/prep-nmt-pages.md`), and a line that counts the title's write
 //! faults by what holds the page each one opened, and the pages guarded.
 //!
-//! notmytempo takes about 142 title write faults a frame where this line
-//! takes about 1,283. His guards leave out memory the GPU reads in place
+//! Measured: about 142 title write faults a frame with these guards where
+//! this line takes about 1,283. They leave out memory the GPU reads in place
 //! (`VICTORY_INPLACE=2`, `exclude_in_place`), blocks shown at more than 64
 //! addresses (`MANY_VIEWS`), and the raw writes into the title's
 //! shader-visible descriptor heaps (`VICTORY_TRACK_BUFFER_ONLY`): a block
@@ -18,17 +17,16 @@
 //! - `copies`: `count`, and a host buffer copy does not guard its pages in
 //!   zero-copy memory (the aliased regions, `crate::alias`) where shaders
 //!   may not write it (not armed): they stay changed and are copied at
-//!   each take, as memory nobody tracks. Ours of his `exclude_in_place`.
+//!   each take, as memory nobody tracks.
 //! - `views`: `count`, and a page shown at more than [`MANY_VIEWS`]
 //!   addresses (the runtime's links) is not guarded where its tracker is
-//!   not armed there: it stays changed, as above. His `MANY_VIEWS` rule.
+//!   not armed there: it stays changed, as above.
 //! - `heaps`: `count`, and the title's placed shader-visible descriptor
 //!   heaps get no tracker: the descriptors the title copies into them as
 //!   bytes are not mirrored to the host heap (`crate::descriptor::
 //!   sync_heaps` skips them). **A picture risk**: on this line shaders take
 //!   descriptors from the host heap at indices in their data, and a slot
-//!   never mirrored reads nothing. His `VICTORY_TRACK_BUFFER_ONLY`; never
-//!   part of `1`.
+//!   never mirrored reads nothing. Never part of `1`.
 //! - `1`: `count`, `copies` and `views` (the picture-safe set).
 //!
 //! What stays as it was in every form: a page that a tracker's shaders may
@@ -51,7 +49,7 @@ const VIEWS: u8 = 4;
 /// Descriptor heaps are not tracked (picture risk).
 const HEAPS: u8 = 8;
 
-/// From notmytempo victory-fault-tracking.patch (`MANY_VIEWS`): a page shown
+/// A page shown
 /// at more addresses than this is not guarded with `views`.
 pub(crate) const MANY_VIEWS: usize = 64;
 
@@ -105,7 +103,7 @@ pub(crate) fn mode() -> u8 {
         if mode != 0 {
             tracing::info!(
                 mode = %name(mode),
-                "VICTORY_NMT_PAGES: fewer guarded pages the notmytempo way (count: counted only; copies: host copies \
+                "VICTORY_NMT_PAGES: fewer guarded pages (count: counted only; copies: host copies \
                  leave zero-copy memory unguarded; views: pages shown at more than 64 addresses unguarded; heaps: \
                  descriptor heaps untracked, a picture risk; 1: count, copies and views)"
             );

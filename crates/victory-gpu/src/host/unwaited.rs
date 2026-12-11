@@ -3,10 +3,6 @@
 //! but the submission lock, [`Host::submissions`], and the counting of
 //! [`lines`]).
 //!
-//! The idea and its settle points are Belobug's (fork commits 2bfe95a,
-//! a049b48, eebcf07, 9b89ec2, bdecda3, cf57ca3, a59f3e5), written again for
-//! this line's submissions.
-//!
 //! [`Host::run`] prepares a submission of the title's, gives it to the host
 //! GPU and returns ([`Host::leave`]), so the title's thread goes on while
 //! the GPU runs it. What the submission still owes (the check that it ran,
@@ -27,7 +23,7 @@
 //! - a queue's head whose wait does not hold, if the submission owes a
 //!   bottom-of-pipe write where the wait reads (`crate::hold::World::owed`,
 //!   [`settle_waits`]); with `VICTORY_ASYNC_SETTLE_ALL=1` every Signal and
-//!   every such head, as in the fork;
+//!   every such head;
 //! - a present, before the picture is looked at (`crate::queue`);
 //! - a queue's page mapping (`CopyPageMappingsBatchX`), which the console
 //!   does after the queue's work before it: what that work owes title
@@ -46,8 +42,8 @@
 //! leaves its host list to us (`crate::list::restart`), as for a list a
 //! queue holds.
 //!
-//! The fork also refreshes the next submission's buffer copies while the
-//! one before runs. There `Shadow::update` goes around the ranges a running
+//! The next submission's buffer copies could be refreshed while the
+//! one before runs, with `Shadow::update` going around the ranges a running
 //! submission's shaders write; here it copies under them and into their
 //! snapshot, which is right only once that submission has been copied back
 //! (`crate::shadow::Shadow::update_tracked`). So only the copies the
@@ -86,7 +82,7 @@ pub(crate) fn on() -> bool {
 
 /// Whether every Signal and every wait that does not hold finishes the
 /// submission left, whatever queue it is of and whatever it owes
-/// (`VICTORY_ASYNC_SETTLE_ALL=1`): the fork's rule, to compare with.
+/// (`VICTORY_ASYNC_SETTLE_ALL=1`): the simple rule, to compare with.
 fn all() -> bool {
     static ALL: OnceLock<bool> = OnceLock::new();
     *ALL.get_or_init(|| {
@@ -331,7 +327,7 @@ pub(crate) fn settle_signal(queue: usize) -> bool {
 /// wait for the queue's work either. False (nothing done) with the switch
 /// off, with nothing of the queue's left, or while it is being finished.
 pub(crate) fn signal_behind(queue: usize, fence: usize, value: u64) -> bool {
-    // mac: with flights, any queue's (hyphennn 578d459: a fence signalled
+    // mac: with flights, any queue's (a fence signalled
     // while flights are in the air is set behind them).
     // mac: with the lander also while one lands, and any queue's.
     let lander = super::lander::on();
@@ -398,8 +394,7 @@ pub(crate) fn settle_waits(
     // mac (`super::relay`): a wait a flight's bottom-of-pipe write meets is
     // held until that flight lands (the queues look again then); one a
     // flight may write otherwise settles; one nothing in the air writes is
-    // held as without flights (`relay::value_waits`, after notmytempo's
-    // `late_met`).
+    // held as without flights (`relay::value_waits`).
     if super::relay::on() && super::relay::in_air() && super::relay::value_waits(waits) {
         relay_settle(super::lander::Why::Value);
     }
@@ -447,7 +442,7 @@ pub(crate) fn settle_waits(
 /// bottom-of-pipe writes stores all of them and its value is known (else
 /// `None`: memory says). The wait's work is then prepared beside it, and
 /// goes to the GPU behind it, which is the order the wait asks for
-/// (hyphennn 578d459, `late_met`).
+/// (`late_met`).
 pub(crate) fn pending_value(address: u64, bytes: u8) -> Option<u64> {
     if VALUE.load(Acquire) == 0 || !flights::on() {
         return None;
@@ -914,7 +909,7 @@ impl Host {
     /// Waits until the host fence reaches `value`: how long. As
     /// [`Host::wait_for`], the fence decides and the event only wakes; the
     /// event was asked for when the submission was left, so it may be set
-    /// already, or (under D3DMetal, #50) never: the fence is looked at
+    /// already, or (under D3DMetal) never: the fence is looked at
     /// first and then every 2 ms.
     ///
     /// `working`: the wait does rounds of the heap sync meanwhile
@@ -2964,8 +2959,7 @@ mod tests {
         drop(take_done());
     }
 
-    /// mac (`VICTORY_LANDER=2`, `VICTORY_RELAY_READ_AHEAD=1`; after
-    /// notmytempo `fill_ahead`): a fill and a title copy that only read what
+    /// mac (`VICTORY_LANDER=2`, `VICTORY_RELAY_READ_AHEAD=1`): a fill and a title copy that only read what
     /// a flight may write do not wait for it. Where its landing leaves those
     /// bytes as they were, the result is the plain order's and nothing is
     /// counted; where it changes them (the case forced wrong), the check at
@@ -3070,7 +3064,7 @@ mod tests {
         assert!(nothing, "verify2 found nothing");
     }
 
-    /// mac (`VICTORY_LANDER=2` and `=1`; `notes/lander.md`, "Verify
+    /// mac (`VICTORY_LANDER=2` and `=1`, "Verify
     /// differences"): a refresh asked for while a flight (R2) or a landing
     /// (R1) writes the copy, then a title write to that page, then the
     /// flush: the decision is made at the flush, so the refresh waits for
@@ -3127,7 +3121,7 @@ mod tests {
         };
         let before = waits(Why::Refresh);
         // Asked for (the copy is not clean: the title wrote page 3), then
-        // the title writes page 1, then the flush.
+        // The title writes page 1, then the flush.
         // SAFETY: our pool, guarded since the copy took it.
         unsafe { ((p + 3 * PAGE + 4) as *mut u8).write_volatile(3) };
         let mut batch = Batch::default();
@@ -3260,7 +3254,7 @@ mod tests {
         assert!(quick && stays && waits(Why::Value) == before, "a wait a flight's write meets does not settle");
         // A value wait nothing in the air writes (as the title's own word, or
         // a Signal not made yet): held as without flights, no settle
-        // (notmytempo's `late_met`; the first runs' 14 a frame).
+        // (the first runs' 14 a frame).
         let seq = relay::fly(u64::MAX, Plan { lands: vec![(at, at + 4096)], ..Default::default() });
         let started = Instant::now();
         let _ = settle_waits(&[wait(at + 8192)], &[], &mut 0);
@@ -3270,7 +3264,7 @@ mod tests {
         drop((mem, word));
     }
 
-    /// mac (`VICTORY_LANDER=2`, from notmytempo's `late_met`): a queue's head
+    /// mac (`VICTORY_LANDER=2`): a queue's head
     /// waiting for the value a flight's bottom-of-pipe write will leave goes
     /// to the GPU behind that flight while it is in the air (counted); the
     /// title's own read of the word sees the value only after the landing,
@@ -3311,7 +3305,7 @@ mod tests {
         assert!(!held, "the head met ahead went");
         assert!(quick && in_air, "while the flight it waits for was in the air");
         assert!(relay::ahead() > ahead, "given with another in the air");
-        assert_eq!(seen, 0, "the title's read of the word sees the value only after the landing");
+        assert_eq!(seen, 0, "The title's read of the word sees the value only after the landing");
         assert!(relay::met_ahead_counts().0 > met, "met ahead, counted");
         settle(By::Signal);
         assert_eq!(words[0].load(Acquire), 7, "the landing wrote it");
@@ -3667,8 +3661,7 @@ mod tests {
         }
     }
 
-    /// mac (`VICTORY_LANDER=2`, 30 November; after notmytempo shadow.rs
-    /// `Flights`): writes declared on an aliased copy by two flights in the
+    /// mac (`VICTORY_LANDER=2`): writes declared on an aliased copy by two flights in the
     /// air at once (the same range, overlapping ranges, disjoint ranges) do
     /// not wait (counted as gone ahead); a range stays pending until its last
     /// declaring flight has landed (still pending after the first, free after
@@ -3811,7 +3804,7 @@ mod tests {
                 assert_eq!(declare_all::counts().0, counts.0 + 1, "counted as gone ahead");
                 assert_eq!(declare_all::armed_for(key), by, "the copy armed ahead for it");
                 later(by);
-                assert!(t.has_saved((p + PAGE) / PAGE), "the title's write saved the armed page");
+                assert!(t.has_saved((p + PAGE) / PAGE), "The title's write saved the armed page");
             }
             // The earlier flight's shaders wrote page 0; its landing.
             cp.write_host(p as u64, &[1; 256]);
@@ -3840,7 +3833,7 @@ mod tests {
         };
         let plain = run(false);
         assert!(plain.0[..256].iter().all(|&b| b == 1) && plain.0[PAGE..PAGE + 256].iter().all(|&b| b == 2));
-        assert_eq!(plain.0[PAGE + 1000], 9, "the title's write kept");
+        assert_eq!(plain.0[PAGE + 1000], 9, "The title's write kept");
         assert!(run(true) == plain, "with the declaration ahead: the plain order's title memory and copy");
         // A flight in the air that declared on the copy: still waited for.
         let (declare, counts) = (waits(Why::Declare), declare_all::counts());
@@ -4136,7 +4129,7 @@ mod tests {
         unsafe { ((p + 8) as *mut u8).write_volatile(1) };
         let after = relay::verify_found();
         assert_eq!(after.1, found.1 + 1, "the submission that wrote outside its plan, counted");
-        assert_eq!(after.0, found.0 + 1, "the title's write to a page that went back, counted");
+        assert_eq!(after.0, found.0 + 1, "The title's write to a page that went back, counted");
         // Within the plan, nothing written since: nothing counted.
         let plan = Plan { copies: vec![(copy.clone(), vec![(p + 2 * PAGE, p + 4 * PAGE)])], ..Default::default() };
         relay::verify_give(u64::MAX - 1, &plan);

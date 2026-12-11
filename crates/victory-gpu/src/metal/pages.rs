@@ -81,6 +81,7 @@ impl Ours {
         match m.wrap(at, bytes) {
             Some(w) => Some(Ours { at, handle: w.handle, gpu: w.gpu }),
             None => {
+                tracing::warn!(bytes, at = format_args!("{:#x}", at as usize), "metal: a table of ours could not be wrapped");
                 // SAFETY: ours, unused.
                 unsafe { VirtualFree(at.cast(), 0, MEM_RELEASE) };
                 None
@@ -179,6 +180,21 @@ struct Named {
     len: u64,
     /// True once at least one page owned by this wrap was exposed in a page table.
     exposed: bool,
+    /// mac: the wrap's buffer while it is not resident
+    /// (`super::memory::lazy_residency`): made so when a page of it is
+    /// exposed, the moment a shader can reach it by an address it computes.
+    lazy: Option<Handle>,
+}
+
+impl Named {
+    /// A page of this wrap is named in the page tables.
+    fn expose(&mut self) {
+        self.exposed = true;
+        if let Some(handle) = self.lazy.take() {
+            super::memory::section_pages_used(handle, self.gpu, self.len as usize);
+            super::memory::resident_now(handle, 1);
+        }
+    }
 }
 
 /// One block's pages past the null block: who holds each, and how many
@@ -323,7 +339,7 @@ impl Owners {
         if let Some((id, _)) = named
             && let Some(Some(n)) = self.ids.get_mut(id as usize)
         {
-            n.exposed = true;
+            n.expose();
         }
         for t in self.live() {
             t.name(entry, named);
@@ -352,7 +368,7 @@ impl Owners {
                 if let Some((id, _)) = named
                     && let Some(Some(n)) = self.ids.get_mut(id as usize)
                 {
-                    n.exposed = true;
+                    n.expose();
                 }
                 for t in self.live() {
                     t.name(entry, named);
@@ -404,7 +420,7 @@ pub(crate) fn name_holding(address: u64, len: u64) {
 /// A wrap of `len` bytes of title memory at `va`, GPU address `gpu`: its
 /// id (none: past [`IDS`]); it takes the pages it holds more of than their
 /// owners.
-pub(crate) fn added(va: u64, len: u64, gpu: u64) -> Option<u32> {
+pub(crate) fn added(va: u64, len: u64, gpu: u64, lazy: Option<Handle>) -> Option<u32> {
     let mut o = owners();
     let id = match o.free.pop_front() {
         Some(id) => id,
@@ -414,7 +430,7 @@ pub(crate) fn added(va: u64, len: u64, gpu: u64) -> Option<u32> {
         }
         None => return None,
     };
-    o.ids[id as usize] = Some(Named { va, gpu, len, exposed: false });
+    o.ids[id as usize] = Some(Named { va, gpu, len, exposed: false, lazy });
     for t in o.live() {
         t.pair(id, gpu, len);
     }
@@ -467,11 +483,75 @@ pub(crate) fn add_pair(gpu: u64, len: u64) -> Option<u32> {
         }
         None => return None,
     };
-    o.ids[id as usize] = Some(Named { va: 0, gpu, len, exposed: true });
+    o.ids[id as usize] = Some(Named { va: 0, gpu, len, exposed: true, lazy: None });
     for t in o.live() {
         t.pair(id, gpu, len);
     }
     Some(id)
+}
+
+/// `VICTORY_METAL_FAULT_SCAN`: the page-table pairs whose GPU range holds `addr`, else the nearest below it, and
+/// the page entries of the title address each would stand for.
+pub(crate) fn fault_lines(addr: u64, out: &mut Vec<String>) {
+    let o = owners();
+    let mut inside = Vec::new();
+    let mut below: Option<(u64, u32, Named)> = None;
+    let mut live = 0usize;
+    for (id, n) in o.ids.iter().enumerate() {
+        let Some(n) = *n else { continue };
+        live += 1;
+        if n.gpu == 0 {
+            continue;
+        }
+        if addr >= n.gpu && addr < n.gpu + n.len {
+            inside.push((id as u32, n));
+        } else if n.gpu + n.len <= addr {
+            let d = addr - (n.gpu + n.len);
+            if below.is_none_or(|(bd, ..)| d < bd) {
+                below = Some((d, id as u32, n));
+            }
+        }
+    }
+    let entry_of = |o: &Owners, va: u64| -> String {
+        if va == 0 {
+            return "a span pair (no title address)".into();
+        }
+        let page = va >> PAGE_SHIFT;
+        let region = (page >> 12) as usize;
+        let block = o.level1.get(region).copied().unwrap_or(0);
+        if block == 0 {
+            return format!("page {page:#x}: no block");
+        }
+        let entry = block as usize * BLOCK + (page as usize & (BLOCK - 1));
+        let word = o.owner(entry);
+        format!(
+            "page {page:#x}: owner {}, covered {}, named {:?}",
+            if word == 0 { "none".to_string() } else { format!("id {} ({} bytes)", (word & 0xffff_ffff) - 1, word >> 32) },
+            o.covered(entry),
+            o.named(entry)
+        )
+    };
+    out.push(format!("pairs: {live} live, {} hold the address", inside.len()));
+    for (id, n) in inside.into_iter().take(8) {
+        let meant = n.va.wrapping_add(addr - n.gpu);
+        out.push(format!(
+            "pair {id} HOLDS it: title {:#x}+{:#x} at GPU {:#x}; the address stands for title {meant:#x}: {}",
+            n.va,
+            n.len,
+            n.gpu,
+            entry_of(&*o, if n.va == 0 { 0 } else { meant })
+        ));
+    }
+    if let Some((d, id, n)) = below {
+        let meant = n.va.wrapping_add(addr - n.gpu);
+        out.push(format!(
+            "pair {id} nearest below ({d:#x} past its end): title {:#x}+{:#x} at GPU {:#x}; the address stands for title {meant:#x}: {}",
+            n.va,
+            n.len,
+            n.gpu,
+            entry_of(&*o, if n.va == 0 { 0 } else { meant })
+        ));
+    }
 }
 
 /// Clears a pair slot allocated by [`add_pair`]; returns `true` when the
@@ -512,7 +592,7 @@ pub(crate) fn table(entries: *mut Entry, first: u32) -> Option<Arc<Table>> {
         t.set(region, block);
     }
     for (id, named) in o.ids.iter().enumerate() {
-        let n = named.unwrap_or(Named { va: 0, gpu: 0, len: 0, exposed: false });
+        let n = named.unwrap_or(Named { va: 0, gpu: 0, len: 0, exposed: false, lazy: None });
         t.pair(id as u32, n.gpu, n.len);
     }
     for b in 0..o.blocks.len() {
@@ -520,7 +600,7 @@ pub(crate) fn table(entries: *mut Entry, first: u32) -> Option<Arc<Table>> {
             let entry = (b + 1) * BLOCK + page;
             if let Some(named) = o.named(entry) {
                 if let Some(Some(n)) = o.ids.get_mut(named.0 as usize) {
-                    n.exposed = true;
+                    n.expose();
                 }
                 t.name(entry, Some(named));
             }
@@ -632,8 +712,18 @@ pub(crate) fn no_memory(unordered: bool) -> Option<u64> {
 /// at submission (`memory::resolve`): 1 MiB of ours, its handle and GPU
 /// address; reads find what earlier such writes left.
 pub(crate) fn scratch() -> Option<(Handle, u64)> {
+    scratch_buffer().map(|s| (s.handle(), s.gpu))
+}
+
+fn scratch_buffer() -> Option<&'static Ours> {
     static SCRATCH: OnceLock<Option<Ours>> = OnceLock::new();
-    SCRATCH.get_or_init(|| Ours::new(1 << 20)).as_ref().map(|s| (s.handle(), s.gpu))
+    SCRATCH.get_or_init(|| Ours::new(1 << 20)).as_ref()
+}
+
+/// [`scratch`]'s 1 MiB on the CPU, for a test that fills it.
+#[cfg(test)]
+pub(crate) fn scratch_cpu() -> Option<*mut u8> {
+    scratch_buffer().map(|s| s.at)
 }
 
 /// A view heap twin's view marks (the root SRV `VIEW_MARKS`): two dwords

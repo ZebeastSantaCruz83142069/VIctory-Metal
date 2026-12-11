@@ -15,11 +15,17 @@ mod host;
 pub mod modules;
 mod registry;
 pub mod runtime;
+pub mod settings;
 mod stream_watch;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
+// mac (`VICTORY_METAL_RT`): the hooks of the title's ray-tracing structure builder, for the front end.
+#[cfg(windows)]
+pub use victory_gpu::bvh;
 pub use victory_gpu::console;
+// The mip handles (`VICTORY_MIPS_ON_CARD`), for the front end's replacements.
+pub use victory_gpu::mips;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;
@@ -122,7 +128,7 @@ mod tests {
         );
     }
 
-    // #510: the RPC runtime's GUID calls are ours, so the DLL itself stays
+    // The RPC runtime's GUID calls are ours, so the DLL itself stays
     // outside the host policy (its own `ws2_32` imports would be a network
     // path `modules::net` never sees).
     #[test]

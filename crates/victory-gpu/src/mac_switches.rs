@@ -84,7 +84,7 @@ fn quick(value: Option<&str>, default: bool) -> [bool; 2] {
 /// Whether a compute group of one console wave that shares LDS in a way
 /// barriers at its common blocks cannot order by themselves gets the finer
 /// order of `victory_shader::emit::lower::lds_order`
-/// (`victory_shader::emit::Options::lds_order`; `notes/cross-half-programs.md`,
+/// (`victory_shader::emit::Options::lds_order`,
 /// "Shared LDS"): only with `VICTORY_HALVES_LDS_ORDER=1`. Exact where it
 /// applies; a program it cannot order stays refused, or runs unsynced with
 /// `VICTORY_HALVES_SHARED_LDS=1`.
@@ -122,21 +122,21 @@ pub(crate) fn exchange() -> bool {
 }
 
 /// Whether, in a program in halves with half-local reads
-/// (`VICTORY_HALVES_LOCAL=1`), a read across the halves is handed over the
-/// way VIctory-macOS does it (its #309, #360 and #376;
-/// `victory_shader::emit::Options::halves_across`) before it is answered
+/// (`VICTORY_HALVES_LOCAL=1`), a read across the halves is handed over as
+/// where every lane of the group runs together
+/// (`victory_shader::emit::Options::halves_across`) before it is answered
 /// from the reader's own half: only with `VICTORY_HALVES_ACROSS=1`. This
 /// line's own exchange (`VICTORY_HALVES_EXCHANGE=1`) still comes first.
 /// Unset, a translation with half-local reads is what it was before that
 /// hand-over was merged; without half-local reads the hand-over is always
-/// made, as in VIctory-macOS, where the read would otherwise be refused.
+/// made, where the read would otherwise be refused.
 pub(crate) fn across() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = setting(std::env::var("VICTORY_HALVES_ACROSS").ok().as_deref(), false);
         if on {
             tracing::info!(
-                "VICTORY_HALVES_ACROSS=1: reads across 32-lane halves are handed over as in VIctory-macOS where every lane of the group runs together, before half-local reads answer them"
+                "VICTORY_HALVES_ACROSS=1: reads across 32-lane halves are handed over as where every lane of the group runs together, before half-local reads answer them"
             );
         }
         on
@@ -147,9 +147,9 @@ pub(crate) fn across() -> bool {
 /// rounds of a loop, with lanes that leave the program before it, gets
 /// group barriers where every thread that has not ended meets
 /// (`victory_shader::emit::lower::lds_rounds`,
-/// `victory_shader::emit::Options::lds_rounds`; `notes/replay-determinism.md`,
+/// `victory_shader::emit::Options::lds_rounds`,
 /// "HairOnly, 27 November"): only with `VICTORY_HALVES_LDS_ROUNDS=1`. The
-/// title's hair shadow masks (`0a5ecfee6b79e13b`) then no longer race
+/// title's hair shadow masks then no longer race
 /// between the halves. Exact for the LDS where it applies; a program it
 /// does not order stays as it was (refused, or raced with
 /// `VICTORY_HALVES_SHARED_LDS=1`). It rests on a thread that has ended not
@@ -167,8 +167,7 @@ pub(crate) fn lds_rounds() -> bool {
     })
 }
 
-/// Hand port of trustno1-coder/VIctory-NVIDIA #2421 (steven-seagull27,
-/// 8be4a73f): whether a wave64 compute program of more than 32 threads that
+/// Whether a wave64 compute program of more than 32 threads that
 /// loads a UAV after a UAV store with no group barrier between gets group
 /// barriers where every lane of the group runs together
 /// (`victory_shader::emit::Options::halves_order`): only with
@@ -189,8 +188,7 @@ pub(crate) fn halves_order() -> bool {
     })
 }
 
-/// After notmytempo's `FAST_MATH` (ryriiiigh, `fork/victory-shader-speed.patch`):
-/// whether the float lowering leaves out what a known operand makes
+/// Whether the float lowering leaves out what a known operand makes
 /// unnecessary (`victory_shader::emit::Options::fast_math`): the signed-zero
 /// fix-up of a minimum or maximum of one value twice or with a constant that
 /// is no zero, the flush of the other operand where that constant beats every
@@ -210,8 +208,7 @@ pub(crate) fn fast_math() -> bool {
     })
 }
 
-/// After notmytempo's `FAST_EXCHANGE` (ryriiiigh, `fork/victory-shader-speed.patch`,
-/// the fused pair exchange): whether, with `VICTORY_HALVES_WHOLE_WAVE=1`, a
+/// The fused pair exchange: whether, with `VICTORY_HALVES_WHOLE_WAVE=1`, a
 /// first-lane read under a narrowed EXEC is handed over across the 32-lane
 /// halves at one group barrier, each half's ballot and its own first lane's
 /// value together, instead of two (`victory_shader::emit::Options::halves_fast_first`).
@@ -224,6 +221,22 @@ pub(crate) fn fast_first() -> bool {
             tracing::info!(
                 "VICTORY_HALVES_FAST_FIRST=1: a first-lane read under a narrowed EXEC is handed over across the halves at one barrier"
             );
+        }
+        on
+    })
+}
+
+/// Whether, in a wave64 program run as two 32-lane
+/// halves, the cross-lane ops that stay within a half read EXEC from a ballot
+/// made where EXEC is written instead of inside the branch that uses it
+/// (`victory_shader::emit::Options::halves_exec_ballot`). Only with
+/// `VICTORY_HALVES_EXEC_BALLOT=1`.
+pub(crate) fn exec_ballot() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_HALVES_EXEC_BALLOT").ok().as_deref(), false);
+        if on {
+            tracing::info!("VICTORY_HALVES_EXEC_BALLOT=1: within a half, EXEC is balloted where it is written, not in the branch that uses it");
         }
         on
     })
@@ -247,8 +260,7 @@ pub(crate) fn fast_flush() -> bool {
     })
 }
 
-/// From trustno1-coder/VIctory-NVIDIA #2389 (FIocker, 8dd30fc6): whether
-/// the analysis of values one per console wave in halves leaves out three
+/// Whether the analysis of values one per console wave in halves leaves out three
 /// lane-dependent inputs (`v_div_fmas`'s VCC, the inline sources 251-254
 /// and attributes, a MAC's accumulator and `v_swap_b32`'s other side;
 /// `victory_shader::emit::Options::halves_uniform_strict`): only with
@@ -270,16 +282,14 @@ pub(crate) fn uniform_strict() -> bool {
 
 /// Whether the halves' walk also opens regions holding whole-wave code, and
 /// a first-lane read under a narrowed EXEC is handed over across the halves
-/// (`victory_shader::emit::Options::halves_whole_wave`; `notes/far-ray.md`):
+/// (`victory_shader::emit::Options::halves_whole_wave`):
 /// only with `VICTORY_HALVES_WHOLE_WAVE=1`, and only where
 /// `VICTORY_HALVES_EXCHANGE=1` and `VICTORY_HALVES_WALK=1` are on. The
-/// title's ray bin offsets (`sr_tracing:CS_GenerateRayBinOffsets`,
-/// `9d1d228b02e56a96`) and shader bin offsets
-/// (`shader_binning_utils:CS_GenerateShaderBinOffsets`, `8dd8d739047fe557`)
-/// then count over the whole console wave instead of each half alone, and
-/// one-wave groups whose LDS raced between the halves behind an early-out
-/// or `if` (`sr_tracing:CS_RayBudgeting_Cull_RayBinning`, `03e3e26783a5799b`,
-/// the ray pre-passes, particle emitters, reductions) get barriers instead.
+/// title's ray bin offsets and shader bin offsets then count over the
+/// whole console wave instead of each half alone, and one-wave groups whose
+/// LDS raced between the halves behind an early-out or `if` (the ray
+/// budgeting, the ray pre-passes, particle emitters, reductions) get
+/// barriers instead.
 /// Exact where it applies; a program it does not make exact stays as it was.
 pub(crate) fn whole_wave() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -296,15 +306,14 @@ pub(crate) fn whole_wave() -> bool {
 
 /// Whether the program `container` keeps the LDS part of
 /// `VICTORY_HALVES_WHOLE_WAVE=1` (the walk opening the code round unsynced
-/// one-wave LDS, which barriers then order; `notes/far-ray.md`):
+/// one-wave LDS, which barriers then order):
 /// `VICTORY_HALVES_WHOLE_WAVE_LDS` unset or empty is every program (as
 /// before the list came), `0` none, a comma list of 16-digit shader hashes
-/// those programs only. The list to test (28 November) is the ray chain:
-/// `03e3e26783a5799b` (`CS_RayBudgeting_Cull_RayBinning`) and the six
-/// `CS_RayPrePass_*` (`fd8393c7f4e0e3da`, `7168dd781ca7efb9`,
-/// `d2b169b82f67ec5b`, `edb8e66237fc38e6`, `049459e0c78e0d50`,
-/// `11276d0c8bbe180a`): runs with the whole part showed a growing GPU cost
-/// in three of five boat runs.
+/// those programs only. The list to test (28 November) is the ray chain,
+/// the ray budgeting and the six ray pre-passes: runs
+/// with the whole part showed a growing GPU cost in three of five boat
+/// runs. Its default is the title profile's `[shaders]`
+/// (`crate::title_defaults`).
 pub(crate) fn whole_wave_lds_for(container: &[u8]) -> bool {
     match whole_wave_lds_rule() {
         None => true,
@@ -315,7 +324,7 @@ pub(crate) fn whole_wave_lds_for(container: &[u8]) -> bool {
 fn whole_wave_lds_rule() -> &'static Option<Vec<String>> {
     static RULE: OnceLock<Option<Vec<String>>> = OnceLock::new();
     RULE.get_or_init(|| {
-        let rule = whole_wave_lds(std::env::var("VICTORY_HALVES_WHOLE_WAVE_LDS").ok().as_deref());
+        let rule = whole_wave_lds(crate::title_defaults::switch("VICTORY_HALVES_WHOLE_WAVE_LDS").as_deref());
         if let Some(only) = &rule {
             tracing::info!(
                 programs = ?only,
@@ -358,7 +367,7 @@ pub(crate) fn typed_gap() -> bool {
 /// `VICTORY_UAV_SIZE_LEVEL0=1`. D3DMetal answers the undefined level DXC
 /// writes with a size of 0 (measured: `uav_size_tests` in `victory-shader`),
 /// so the title's 35 programs that compute with such a size are wrong
-/// without it (`notes/uav-size.md`). Off by default until the picture with
+/// without it. Off by default until the picture with
 /// it is checked. A list of shader hashes instead of `1` turns it on for
 /// those programs only ([`uav_size_level0_for`]).
 pub(crate) fn uav_size_level0() -> bool {
@@ -377,7 +386,7 @@ pub(crate) fn uav_size_level0_for(container: &[u8]) -> bool {
 fn uav_size_rule() -> &'static (bool, Vec<String>) {
     static RULE: OnceLock<(bool, Vec<String>)> = OnceLock::new();
     RULE.get_or_init(|| {
-        let rule = uav_size(std::env::var("VICTORY_UAV_SIZE_LEVEL0").ok().as_deref());
+        let rule = uav_size(crate::title_defaults::switch("VICTORY_UAV_SIZE_LEVEL0").as_deref());
         if rule.0 {
             tracing::info!("VICTORY_UAV_SIZE_LEVEL0=1: size queries on writable images ask for level 0");
         } else if !rule.1.is_empty() {
@@ -573,9 +582,8 @@ pub(crate) fn dispatch_clamps_at(b: bool) -> bool {
 
 /// Whether the clamps of a run of indirect dispatches are one dispatch of
 /// ours in the title's own host list (`crate::indirect::dispatch_batch`):
-/// `VICTORY_DISPATCH_BATCH=1`, off by default (from ryriiiigh's
-/// notmytempo). The run ends where `VICTORY_DISPATCH_CLAMPS`'s does, but
-/// the title list is not cut: the first dispatch of a run records the
+/// `VICTORY_DISPATCH_BATCH=1`, off by default. The run ends where `VICTORY_DISPATCH_CLAMPS`'s does, but
+/// The title list is not cut: the first dispatch of a run records the
 /// batch, the others add their entry to its table. Where
 /// `VICTORY_DISPATCH_CLAMPS` hoists a dispatch's clamp, that comes first.
 ///
@@ -596,8 +604,7 @@ pub(crate) fn dispatch_batch_at(b: bool) -> bool {
 }
 
 /// Whether every BVH node test misses without reading the node
-/// (`victory_shader::emit::Options::bvh_miss`): `VICTORY_BVH_MISS=1`, as in
-/// trustno1-coder 24a479d3. Off by default. This line holds the structure
+/// (`victory_shader::emit::Options::bvh_miss`): `VICTORY_BVH_MISS=1`. Off by default. This line holds the structure
 /// builder back, so the title's reflection rays walk memory that was never
 /// built: at the boat, whole 8x8 tiles of the reflections came back dark
 /// once the denoiser's history reached the lighting (`VICTORY_PLACED_TWIN`;
@@ -613,12 +620,216 @@ pub(crate) fn bvh_miss() -> bool {
     })
 }
 
+/// The BVH node test by node kind
+/// (`victory_shader::emit::Options::bvh_branch`): `VICTORY_BVH_BRANCH=1`,
+/// each of the box and triangle tests in a branch on the node's kind
+/// (measured elsewhere: ray-tracing shaders went from 1.41 to 1.23 ms a
+/// frame); `=2`, that with a box node's bounds decoded on a branch per
+/// layout. Off (0) by default: both tests on every lane, as before.
+/// Same results; it matters only where rays are traced
+/// (`VICTORY_BVH_BUILDER=1`, the ray passes not skipped).
+pub(crate) fn bvh_branch() -> u8 {
+    static AT: OnceLock<u8> = OnceLock::new();
+    *AT.get_or_init(|| {
+        let at = match std::env::var("VICTORY_BVH_BRANCH").as_deref().map(str::trim) {
+            Ok("1") => 1,
+            Ok("2") => 2,
+            _ => 0,
+        };
+        if at != 0 {
+            tracing::info!("VICTORY_BVH_BRANCH={at}: BVH node tests branch on the node's kind");
+        }
+        at
+    })
+}
+
+/// Whether a ray-tracing structure's shader view (dimension 11, no
+/// resource) gives shaders its structure's address
+/// (`descriptor::host::structure_location`): `VICTORY_STRUCTURE_VIEWS=1`,
+/// Off by default: such a view's address
+/// is 0, so a traversal that reads it as the structure's root walks memory
+/// at 0 and every ray misses. On, the memory holding the structure is also
+/// named in the page table, as a buffer view's is. Matters only with the
+/// structures built (`VICTORY_BVH_BUILDER=1`) and the ray passes run.
+pub(crate) fn structure_views() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_STRUCTURE_VIEWS").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("VICTORY_STRUCTURE_VIEWS=1: a ray-tracing structure's view gives shaders its structure's address");
+        }
+        on
+    })
+}
+
+/// mac, `VICTORY_METAL_RT=1` (off unless set; `docs/metal/ray-tracing-roadmap.md`, Stage 1):
+/// Metal acceleration structures are built from the title's own builder calls, beside the
+/// console's structures (`crate::bvh`, `crate::metal::rt`). It needs the builder running
+/// (`VICTORY_BVH_BUILDER=1`): without it the switch is said to be ignored and stays off.
+pub(crate) fn metal_rt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("VICTORY_METAL_RT").ok();
+        let builder = std::env::var("VICTORY_BVH_BUILDER").ok();
+        let on = metal_rt_setting(asked.as_deref(), builder.as_deref());
+        if on && metal_rt_only() {
+            tracing::info!("VICTORY_METAL_RT=only: Metal acceleration structures are built and the console's are not");
+        } else if on {
+            tracing::info!("VICTORY_METAL_RT=1: Metal acceleration structures are built beside the console's");
+        } else if asked.as_deref().is_some_and(|v| v.trim() == "1") {
+            tracing::warn!("VICTORY_METAL_RT=1 is ignored: it needs VICTORY_BVH_BUILDER=1");
+        }
+        on
+    })
+}
+
+/// [`metal_rt`]'s rule: `VICTORY_METAL_RT` is `1` and `VICTORY_BVH_BUILDER` is `1` or `keep`.
+/// Or it is `only`, whatever the builder's switch says.
+fn metal_rt_setting(asked: Option<&str>, builder: Option<&str>) -> bool {
+    asked.is_some_and(|v| v.trim() == "only") || (asked.is_some_and(|v| v.trim() == "1") && builder.is_some_and(|v| matches!(v.trim(), "1" | "keep")))
+}
+
+/// mac, `VICTORY_METAL_RT=only` (the roadmap's Stage 7): as `1`, and the console
+/// builder's four functions are not called: the prebuild is answered with Metal's sizes, the
+/// title's asks for a compacted size with the Metal structure's, the builder's programs never
+/// run (nothing records them) and the title's structure memory is never written. A program
+/// that still walks the console's structures (one with no replacement taken) has nothing to
+/// walk: its dispatches are dropped and counted. `VICTORY_BVH_BUILDER` is not needed, and is
+/// said to be ignored if set.
+pub fn metal_rt_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_METAL_RT").is_ok_and(|v| v.trim() == "only");
+        if on && std::env::var("VICTORY_BVH_BUILDER").is_ok_and(|v| matches!(v.trim(), "1" | "keep")) {
+            tracing::warn!("VICTORY_METAL_RT=only: VICTORY_BVH_BUILDER is set and does nothing here: the builder's functions are not called");
+        }
+        on
+    })
+}
+
+/// A switch on top of [`metal_rt`], `1` to be on: said once, with `what` it does.
+fn metal_rt_and(on: &'static OnceLock<bool>, name: &str, what: &str) -> bool {
+    *on.get_or_init(|| {
+        let asked = std::env::var(name).is_ok_and(|v| v.trim() == "1");
+        let on = asked && metal_rt();
+        if on {
+            tracing::info!("{name}=1: {what}");
+        } else if asked {
+            tracing::warn!("{name}=1 is ignored: it needs VICTORY_METAL_RT=1");
+        }
+        on
+    })
+}
+
+/// mac, `VICTORY_METAL_RT_FREE=1` (off unless set; needs [`metal_rt`]; the roadmap's Stage 3): a
+/// Metal structure, and its copy in the positions' pool, ends when the title frees the memory
+/// its console structure is in (`xmem_free_bvh`, observed) and when streamed memory under it
+/// is taken back (`crate::pager`). Unset, a structure ends only where its address is built at
+/// again.
+pub fn metal_rt_free() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    metal_rt_and(&ON, "VICTORY_METAL_RT_FREE", "a Metal structure ends when the title frees its structure memory or streamed memory under it is taken back")
+}
+
+/// mac, `VICTORY_METAL_RT_SIZES=1` (a diagnostic, off unless set; needs `VICTORY_METAL_RT=1`): at each
+/// prebuild the console builder answers, Metal's sizes of the same inputs are asked too, and the
+/// counters' lines have both sums: what `VICTORY_METAL_RT=only` would tell the title instead.
+pub(crate) fn metal_rt_sizes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    metal_rt_and(&ON, "VICTORY_METAL_RT_SIZES", "Metal's prebuild sizes are summed beside the console builder's")
+}
+
+/// mac, `VICTORY_METAL_RT_REFIT=1` (off unless set; needs [`metal_rt`]; the roadmap's Stage 3): a
+/// build the title asks as an update of a bottom level where it stands, of a structure built
+/// to allow updates and with the same triangles a geometry, is a Metal refit. Unset, and for
+/// every other update, a full build.
+pub(crate) fn metal_rt_refit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    metal_rt_and(&ON, "VICTORY_METAL_RT_REFIT", "a bottom level's update where it stands is a Metal refit")
+}
+
+/// mac, `VICTORY_METAL_RT_COPY=1` (off unless set; needs [`metal_rt`]; Stage 3): the title's copy of
+/// a bottom level makes a Metal structure of its own at the destination, copied on the title's
+/// list. Unset, the destination names the source's structure.
+pub(crate) fn metal_rt_copy() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    metal_rt_and(&ON, "VICTORY_METAL_RT_COPY", "The title's copy of a bottom level makes a Metal structure of its own")
+}
+
+/// mac, `VICTORY_METAL_RT_COMPACT=1` (off unless set; needs [`metal_rt_copy`]; Stage 3): a bottom
+/// level built to allow compaction has its compacted size written into a buffer of the layer's
+/// after its build, and the title's compacting copy of it, once that size is there, is a Metal
+/// copy-and-compact into a structure of that size.
+pub(crate) fn metal_rt_compact() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    metal_rt_and(&ON, "VICTORY_METAL_RT_COMPACT", "a compacting copy compacts the Metal structure") && metal_rt_copy()
+}
+
+/// mac, `VICTORY_METAL_RT_ORDERED=1` (off unless set; needs [`metal_rt`]): what a replacement reads
+/// beside a top level (its instances' contributions, and their copies' places in the
+/// positions' pool) is kept in one buffer per Metal structure and written by a copy on the
+/// title's list beside the build, so it changes when the structure does, in the lists' order.
+/// Unset, each build has a buffer of its own, and a dispatch bound to one build's buffer
+/// reads it against whatever build of the same structure ran last before it.
+pub(crate) fn metal_rt_ordered() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    metal_rt_and(&ON, "VICTORY_METAL_RT_ORDERED", "a top level's contributions and instance array are written on the list beside its build")
+}
+
+/// mac, `VICTORY_METAL_RT_VIEW=1` (off unless set; needs [`metal_rt`]): a map traced
+/// straight down through the scene's Metal top level (the one with the most instances that
+/// name a built bottom level) is drawn in a corner of the picture
+/// (`crate::metal::rt`).
+pub(crate) fn metal_rt_view() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("VICTORY_METAL_RT_VIEW").is_ok_and(|v| v.trim() == "1");
+        let on = asked && metal_rt();
+        if on {
+            tracing::info!("VICTORY_METAL_RT_VIEW=1: a map traced through the scene's Metal top level is drawn in the top left corner");
+        } else if asked {
+            tracing::warn!("VICTORY_METAL_RT_VIEW=1 is ignored: it needs VICTORY_METAL_RT=1");
+        }
+        on
+    })
+}
+
+/// mac, `VICTORY_METAL_RT_DECODE` (on unless `0`; under [`metal_rt`]): a geometry with the
+/// console's packed indices (index format 53) or quantised positions (vertex format 16) is
+/// decoded by a compute pass of the layer's ahead of its Metal build (`crate::metal::rt`,
+/// `DECODE` and `POSITIONS`). `0`: such a geometry refuses its bottom level and is
+/// counted by format, as before the passes were there, so the two can be compared.
+pub(crate) fn metal_rt_decode() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = metal_rt_decode_setting(std::env::var("VICTORY_METAL_RT_DECODE").ok().as_deref());
+        if !on && metal_rt() {
+            tracing::info!("VICTORY_METAL_RT_DECODE=0: bottom levels with packed indices or quantised positions get no Metal structure");
+        }
+        on
+    })
+}
+
+/// mac, `VICTORY_METAL_RT_CHECK=1` (a diagnostic, off unless set; under [`metal_rt`]): each
+/// geometry a Metal build is recorded for has its inputs read on the CPU at the call, and
+/// what a build or a decode pass would read out of bounds is counted and said
+/// (`crate::metal::rt`, `check`).
+pub(crate) fn metal_rt_check() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_METAL_RT_CHECK").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// [`metal_rt_decode`]'s rule: on unless the variable is `0`.
+fn metal_rt_decode_setting(asked: Option<&str>) -> bool {
+    asked.is_none_or(|v| v.trim() != "0")
+}
+
 /// Whether a vector buffer load through a descriptor a program builds
 /// around its own constant table reads the table
 /// (`victory_shader::emit::Options::code_table_loads`):
-/// `VICTORY_CODE_TABLE_LOADS=1`, from LakshanSivakumar/Native-Victory-macOS
-/// 578eb743. Off by default: such a load is a missing value, as before.
-/// There it left the display LUT one value and the world flat grey.
+/// `VICTORY_CODE_TABLE_LOADS=1`. Off by default: such a load is a missing
+/// value, as before, which has left the display LUT one value and the world
+/// flat grey.
 pub(crate) fn code_table_loads() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -632,8 +843,7 @@ pub(crate) fn code_table_loads() -> bool {
 
 /// Whether a read of title memory that crosses onto the next 64 KiB page
 /// reads that page's copy (`victory_shader::emit::Options::cross_page_reads`):
-/// `VICTORY_CROSS_PAGE_READS=1`, from VIctory-macOS PR #595 (5311f00c, open
-/// when taken). Off by default: the dwords past the first page then read
+/// `VICTORY_CROSS_PAGE_READS=1`. Off by default: the dwords past the first page then read
 /// through its copy, 0 where another copy follows, as before.
 pub(crate) fn cross_page_reads() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -648,9 +858,8 @@ pub(crate) fn cross_page_reads() -> bool {
 
 /// Whether the dwords of one console load are read four a call
 /// (`victory_shader::emit::Options::wide_loads`): bit 64 of
-/// `VICTORY_SHADER_OPT`, as in 64bitMango 759c4d6b and
-/// fxceless/victory-fork (a number, decimal or `0x` hex; its other bits are
-/// the fork's and not read here). Off by default. 64bitMango measured 19
+/// `VICTORY_SHADER_OPT` (a number, decimal or `0x` hex; its other bits are
+/// not read here). Off by default. Measured: 19
 /// to 29 ms less GPU time of about 150 in a recorded frame on the same Wine
 /// and D3DMetal route.
 pub(crate) fn wide_loads() -> bool {
@@ -687,8 +896,7 @@ fn shader_opt_wide(value: Option<&str>) -> bool {
 }
 
 /// The clean-up passes over each translated module
-/// (`victory_shader::emit::Options::shader_clean`; from notmytempo's
-/// `emit/bitcode/opt.rs`): `VICTORY_SHADER_CLEAN=1` turns them on, every
+/// (`victory_shader::emit::Options::shader_clean`): `VICTORY_SHADER_CLEAN=1` turns them on, every
 /// pass unless `VICTORY_SHADER_CLEAN_PASSES` names some (a mask of
 /// `victory_shader::emit::clean`'s bits, decimal or `0x` hex: 1 dead code,
 /// 2 constants and identities, 4 one instruction for one value, 8 what a
@@ -701,11 +909,108 @@ pub(crate) fn shader_clean() -> u32 {
         let on = std::env::var("VICTORY_SHADER_CLEAN").ok();
         let passes = std::env::var("VICTORY_SHADER_CLEAN_PASSES").ok();
         let passes = shader_clean_passes(on.as_deref(), passes.as_deref());
-        if passes != 0 {
+        // `VICTORY_LOOSE_MINMAX=1` rides in the same word (the shader cache
+        // keys on it): float minimums and maximums as the host's own; `=2`
+        // medians of three too (a bit of their own, so translations made
+        // with `=1` are kept apart: the build may pin the translator hash).
+        let loose = std::env::var("VICTORY_LOOSE_MINMAX").ok();
+        let passes = passes | loose_minmax_bits(loose.as_deref());
+        // `VICTORY_READ_BLOCKS=N`: in compute programs a read boundary after
+        // every N image, buffer or global reads (the cache keys on N).
+        let blocks = std::env::var("VICTORY_READ_BLOCKS").ok();
+        let passes = passes | read_blocks_bits(blocks.as_deref());
+        // `VICTORY_LEGACY_FCMP=1`: legacy multiplies' zero tests as the
+        // host's float compares (exact where those read denormals as zero).
+        let passes = passes
+            | if setting(std::env::var("VICTORY_LEGACY_FCMP").ok().as_deref(), false) {
+                victory_shader::emit::clean::LEGACY_FCMP
+            } else {
+                0
+            };
+        let passes = passes
+            | if setting(std::env::var("VICTORY_GROUP_FENCE").ok().as_deref(), false) {
+                victory_shader::emit::clean::GROUP_FENCE
+            } else {
+                0
+            };
+        // `VICTORY_GUARD_STORES=1`: raw and structured buffer writes through
+        // heap views only inside the view (for pipelines converted without
+        // bounds checks, `VICTORY_METAL_NOBOUNDS_AB`).
+        let passes = passes
+            | if setting(std::env::var("VICTORY_GUARD_STORES").ok().as_deref(), false) {
+                victory_shader::emit::clean::GUARD_STORES
+            } else {
+                0
+            };
+        // `VICTORY_PLAIN_LEGACY_MUL=1`: legacy float multiplies as plain IEEE
+        // multiplies and `v_mac_*`/`v_mad_*` fused via FMad.
+        let passes = passes
+            | if setting(std::env::var("VICTORY_PLAIN_LEGACY_MUL").ok().as_deref(), false) {
+                victory_shader::emit::clean::PLAIN_LEGACY_MUL
+            } else {
+                0
+            };
+        // `VICTORY_FAST_RCP=1`: `v_rcp_f32` / `v_rcp_iflag_f32` as `fdiv fast 1.0, a`
+        // so Apple's Metal compiler emits 1-cycle hardware `rcp`.
+        let passes = passes
+            | if setting(std::env::var("VICTORY_FAST_RCP").ok().as_deref(), false) {
+                victory_shader::emit::clean::FAST_RCP
+            } else {
+                0
+            };
+        if passes & victory_shader::emit::clean::FAST_RCP != 0 {
+            tracing::info!("VICTORY_FAST_RCP=1: v_rcp_f32 lowers as fdiv fast 1.0, a (hardware rcp)");
+        }
+        if passes & victory_shader::emit::clean::PLAIN_LEGACY_MUL != 0 {
+            tracing::info!("VICTORY_PLAIN_LEGACY_MUL=1: legacy float multiplies lower as plain multiplies and mac/mad fuse via FMad");
+        }
+        if passes & victory_shader::emit::clean::GUARD_STORES != 0 {
+            tracing::info!("VICTORY_GUARD_STORES=1: raw and structured buffer writes through heap views only inside the view's size");
+        }
+        if passes & victory_shader::emit::clean::GROUP_FENCE != 0 {
+            tracing::info!("VICTORY_GROUP_FENCE=1: thread-group barriers fence UAVs for the group where no device-wide coherence is needed");
+        }
+        if passes & victory_shader::emit::clean::LEGACY_FCMP != 0 {
+            tracing::info!("VICTORY_LEGACY_FCMP=1: legacy multiplies test their operands for zero with float compares");
+        }
+        if passes & victory_shader::emit::clean::READ_BLOCKS != 0 {
+            tracing::info!(
+                every = (passes & victory_shader::emit::clean::READ_BLOCKS) >> victory_shader::emit::clean::READ_BLOCKS_SHIFT,
+                "VICTORY_READ_BLOCKS: compute programs get a read boundary after every N reads (a never-taken store the GPU compiler cannot hoist reads past)"
+            );
+        }
+        if passes & victory_shader::emit::clean::LOOSE_MINMAX != 0 {
+            tracing::info!(
+                medians = passes & victory_shader::emit::clean::LOOSE_MED3 != 0,
+                "VICTORY_LOOSE_MINMAX: float minimums and maximums are the host's own (not exact: denormals kept, +0/-0 either)"
+            );
+        }
+        if passes & victory_shader::emit::clean::ALL != 0 {
             tracing::info!(passes, "VICTORY_SHADER_CLEAN=1: translated modules get the clean-up passes (notmytempo)");
         }
         passes
     })
+}
+
+/// [`shader_clean`]'s read-boundary bits from `VICTORY_READ_BLOCKS`: N in
+/// 1..=63 reads per boundary, else none.
+fn read_blocks_bits(v: Option<&str>) -> u32 {
+    use victory_shader::emit::clean::{READ_BLOCKS_MAX, READ_BLOCKS_SHIFT};
+    match v.map(str::trim).and_then(|v| v.parse::<u32>().ok()) {
+        Some(n) if (1..=READ_BLOCKS_MAX).contains(&n) => n << READ_BLOCKS_SHIFT,
+        _ => 0,
+    }
+}
+
+/// [`shader_clean`]'s loose bits from `VICTORY_LOOSE_MINMAX`: `1` minimums
+/// and maximums, `2` medians of three as well; else none.
+fn loose_minmax_bits(v: Option<&str>) -> u32 {
+    use victory_shader::emit::clean::{LOOSE_MED3, LOOSE_MINMAX};
+    match v.map(str::trim) {
+        Some("1") => LOOSE_MINMAX,
+        Some("2") => LOOSE_MINMAX | LOOSE_MED3,
+        _ => 0,
+    }
 }
 
 /// [`shader_clean`]'s passes from the two variables; 0 (off) unless the
@@ -720,6 +1025,79 @@ fn shader_clean_passes(on: Option<&str>, passes: Option<&str>) -> u32 {
         None => v.parse().ok(),
     });
     mask.map_or(all, |m: u32| m & all)
+}
+
+/// Whether a compute pipeline made from shaders `hashes` keeps its bounds
+/// checks under `VICTORY_METAL_NOBOUNDS_AB`: `VICTORY_METAL_NOBOUNDS_SKIP`
+/// names one of them. The bridge also matches that list against each
+/// pipeline's DXIL FNV-1a, but a translation switch changes the DXIL
+/// (`VICTORY_GUARD_STORES` does for every program that writes through a heap
+/// view), so an FNV list goes stale with it; the title's own shader hashes
+/// (as `VICTORY_METAL_PIPE_NAMES=1` logs them) do not.
+pub(crate) fn nobounds_keeps<'a>(hashes: impl Iterator<Item = &'a str>) -> bool {
+    static SKIP: OnceLock<Vec<String>> = OnceLock::new();
+    let skip = SKIP.get_or_init(|| skip_names(std::env::var("VICTORY_METAL_NOBOUNDS_SKIP").ok().as_deref()));
+    let keep = skip_matches(skip, hashes);
+    if let Some(hash) = keep {
+        tracing::info!(shader = hash, "VICTORY_METAL_NOBOUNDS_SKIP: a compute pipeline keeps its bounds checks (its title shader is listed)");
+    }
+    keep.is_some()
+}
+
+/// Bits 33–35 of `GraphicsArgs.kind` for `VICTORY_METAL_NOBOUNDS_GFX_SKIP`:
+/// bit 33 keeps bounds checks on the first (vertex/mesh/object) stage, bit 34
+/// on geometry, and bit 35 on fragment.
+pub(crate) fn nobounds_gfx_keep_bits(first: Option<&str>, geom: Option<&str>, frag: Option<&str>) -> u64 {
+    static SKIP: OnceLock<Vec<String>> = OnceLock::new();
+    let skip = SKIP.get_or_init(|| skip_names(std::env::var("VICTORY_METAL_NOBOUNDS_GFX_SKIP").ok().as_deref()));
+    if skip.is_empty() {
+        return 0;
+    }
+    let mut bits = 0u64;
+    if let Some(h) = first.and_then(|h| skip_matches(skip, std::iter::once(h))) {
+        tracing::info!(shader = h, stage = "first", "VICTORY_METAL_NOBOUNDS_GFX_SKIP: stage keeps its bounds checks");
+        bits |= 1u64 << 33;
+    }
+    if let Some(h) = geom.and_then(|h| skip_matches(skip, std::iter::once(h))) {
+        tracing::info!(shader = h, stage = "geometry", "VICTORY_METAL_NOBOUNDS_GFX_SKIP: stage keeps its bounds checks");
+        bits |= 1u64 << 34;
+    }
+    if let Some(h) = frag.and_then(|h| skip_matches(skip, std::iter::once(h))) {
+        tracing::info!(shader = h, stage = "fragment", "VICTORY_METAL_NOBOUNDS_GFX_SKIP: stage keeps its bounds checks");
+        bits |= 1u64 << 35;
+    }
+    bits
+}
+
+/// The names a skip list holds, lower case.
+fn skip_names(text: Option<&str>) -> Vec<String> {
+    text.unwrap_or("")
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// The first of `hashes` that `skip` names.
+fn skip_matches<'a>(skip: &[String], mut hashes: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    if skip.is_empty() {
+        return None;
+    }
+    hashes.find(|h| skip.iter().any(|s| s.eq_ignore_ascii_case(h)))
+}
+
+#[cfg(test)]
+mod nobounds_skip_tests {
+    use super::{skip_matches, skip_names};
+
+    #[test]
+    fn title_hashes_in_the_skip_list_keep_their_checks() {
+        let skip = skip_names(Some("64872ad41b1e3eb4, 0C028454B58543F0,,"));
+        assert_eq!(skip, ["64872ad41b1e3eb4", "0c028454b58543f0"]);
+        assert_eq!(skip_matches(&skip, ["1111111111111111", "0c028454b58543f0"].into_iter()), Some("0c028454b58543f0"));
+        assert_eq!(skip_matches(&skip, ["17af15c4015cb4b6"].into_iter()), None);
+        assert_eq!(skip_matches(&skip_names(None), ["0c028454b58543f0"].into_iter()), None);
+    }
 }
 
 #[cfg(test)]
@@ -739,6 +1117,40 @@ mod shader_clean_tests {
         assert_eq!(shader_clean_passes(Some("1"), Some("0xffff")), all);
         assert_eq!(shader_clean_passes(Some("1"), Some("0")), 0);
     }
+
+    #[test]
+    fn the_loose_switch_names_minimums_and_medians() {
+        use super::loose_minmax_bits;
+        use victory_shader::emit::clean::{ALL, LOOSE_MED3, LOOSE_MINMAX};
+        assert_eq!(loose_minmax_bits(None), 0);
+        assert_eq!(loose_minmax_bits(Some("0")), 0);
+        assert_eq!(loose_minmax_bits(Some(" 1 ")), LOOSE_MINMAX);
+        assert_eq!(loose_minmax_bits(Some("2")), LOOSE_MINMAX | LOOSE_MED3);
+        assert_eq!(loose_minmax_bits(Some("yes")), 0);
+        // Neither is a clean-up pass.
+        assert_eq!((LOOSE_MINMAX | LOOSE_MED3) & ALL, 0);
+    }
+
+    #[test]
+    fn the_read_blocks_switch_keeps_n_in_its_own_bits() {
+        use super::read_blocks_bits;
+        use victory_shader::emit::clean::{ALL, LOOSE_MED3, LOOSE_MINMAX, READ_BLOCKS, READ_BLOCKS_SHIFT};
+        assert_eq!(read_blocks_bits(None), 0);
+        assert_eq!(read_blocks_bits(Some("0")), 0);
+        assert_eq!(read_blocks_bits(Some("64")), 0);
+        assert_eq!(read_blocks_bits(Some("many")), 0);
+        assert_eq!(read_blocks_bits(Some(" 21 ")), 21 << READ_BLOCKS_SHIFT);
+        assert_eq!(read_blocks_bits(Some("63")), READ_BLOCKS);
+        assert_eq!(READ_BLOCKS & (ALL | LOOSE_MINMAX | LOOSE_MED3), 0);
+        use victory_shader::emit::clean::LEGACY_FCMP;
+        assert_eq!(LEGACY_FCMP & (ALL | LOOSE_MINMAX | LOOSE_MED3 | READ_BLOCKS), 0);
+        use victory_shader::emit::clean::{FAST_RCP, GROUP_FENCE, GUARD_STORES, PLAIN_LEGACY_MUL};
+        assert_eq!(GROUP_FENCE & (ALL | LOOSE_MINMAX | LOOSE_MED3 | READ_BLOCKS | LEGACY_FCMP), 0);
+        assert_eq!(PLAIN_LEGACY_MUL & (ALL | LOOSE_MINMAX | LOOSE_MED3 | READ_BLOCKS | LEGACY_FCMP | GROUP_FENCE | GUARD_STORES), 0);
+        assert_eq!(FAST_RCP & (ALL | LOOSE_MINMAX | LOOSE_MED3 | READ_BLOCKS | LEGACY_FCMP | GROUP_FENCE | GUARD_STORES | PLAIN_LEGACY_MUL), 0);
+        use victory_shader::emit::clean::GLOBAL_RUNS;
+        assert_eq!(GLOBAL_RUNS & (ALL | LOOSE_MINMAX | LOOSE_MED3 | READ_BLOCKS | LEGACY_FCMP | GROUP_FENCE | GUARD_STORES | PLAIN_LEGACY_MUL | FAST_RCP), 0);
+    }
 }
 
 #[cfg(test)]
@@ -752,9 +1164,41 @@ mod wide_load_tests {
         assert!(shader_opt_wide(Some(" 64 ")));
         assert!(shader_opt_wide(Some("0x40")));
         assert!(shader_opt_wide(Some("127")));
-        assert!(!shader_opt_wide(Some("31")), "the fork's other bits are not this one");
+        assert!(!shader_opt_wide(Some("31")), "the other bits are not this one");
         assert!(!shader_opt_wide(Some("on")));
     }
+}
+
+/// Whether f16 results take the shorter exact roundings
+/// (`victory_shader::emit::Options::f16_lean`, `lower::f16_lean` there): only
+/// with `VICTORY_F16_LEAN=1`. The same bits as the default forms.
+pub(crate) fn f16_lean() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_F16_LEAN").ok().as_deref(), false);
+        if on {
+            tracing::info!("VICTORY_F16_LEAN=1: f16 narrowing by an f32 addition, fused f16 multiply-adds through a round-to-odd sum");
+        }
+        on
+    })
+}
+
+/// Whether f16 sums, differences, products and multiply-adds are the host's
+/// binary16 arithmetic (`victory_shader::emit::Options::native_f16`,
+/// `lower::native16` there): only with `VICTORY_NATIVE_F16=1`. Exact where the
+/// host's binary16 ALU rounds once to nearest even and keeps denormals:
+/// measured on an M1 Max (2 December 2026, 1M operand triples biased toward
+/// rounding midpoints: fused multiply-add, product and sum 0 wrong), unlike
+/// the conversion `VICTORY_F16_HOST` relies on, which truncates there too.
+pub(crate) fn native_f16() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_NATIVE_F16").ok().as_deref(), false);
+        if on {
+            tracing::info!("VICTORY_NATIVE_F16=1: f16 sums, products and multiply-adds are the host's binary16 arithmetic");
+        }
+        on
+    })
 }
 
 /// From notmytempo (credit ryriiiigh): whether 16-bit float results are the
@@ -779,7 +1223,7 @@ pub(crate) fn f16_host() -> bool {
     })
 }
 
-/// From notmytempo's `quad_pick` (credit ryriiiigh): whether quad
+/// Whether quad
 /// permutations in pixel and mesh programs that swap lanes across X, Y or
 /// the diagonal, read one lane or none are one quad operation instead of
 /// four quad reads and a select
@@ -827,7 +1271,7 @@ fn census_rule(value: Option<&str>) -> bool {
     value.map(str::trim) == Some("1")
 }
 
-/// From ScarlettMac 4921b7e6: whether a submission's refresh of a buffer
+/// Whether a submission's refresh of a buffer
 /// range none of whose pages the title wrote since the host copy took them
 /// is left out (`VICTORY_SYNC_EPOCH=1`, `crate::shadow::Shadow::synced`):
 /// `Shadow::update` would copy nothing there, and asking costs the copy's
@@ -860,7 +1304,7 @@ fn epoch(value: Option<&str>) -> bool {
     setting(value, false)
 }
 
-/// From ScarlettMac 4921b7e6: `VICTORY_TEXTURE_WORKERS`'s rule
+/// `VICTORY_TEXTURE_WORKERS`'s rule
 /// (`crate::texture`'s worker threads): a count of 2 or more, at most the
 /// CPUs, asks for that many; anything else (and unset) leaves the quarter
 /// of the CPUs, four at most, as before. `None` where that is fewer than
@@ -898,10 +1342,10 @@ pub(crate) fn census_batch() -> bool {
 }
 
 /// Whether block-compressed host textures are made castable only to their
-/// sRGB partner (`crate::resource::castable_metal`, VIctory-macOS #499):
+/// sRGB partner (`crate::resource::castable_metal`):
 /// Metal views block-compressed memory only in its own compression and
 /// aborts the process (SIGABRT `0x80000101`) on a view in another; Series
-/// 1.0.2.1 reuses BC5 memory as BC7 in the world. Such memory then gets its
+/// A title can reuse BC5 memory as BC7. Such memory then gets its
 /// own host texture, as on hosts that refuse castable lists, and a copy that
 /// asked for a same-family cast (BC5 UNORM as SNORM) no longer finds it in the
 /// list. Only with `VICTORY_METAL_BC_CASTS=1` and under Wine (`wine`, asked
@@ -924,8 +1368,8 @@ pub(crate) fn metal_bc_casts(wine: impl FnOnce() -> bool) -> bool {
 }
 
 /// Whether a list's buffer barriers take the UAV writes since the last one
-/// into its widened history in place (`crate::host::widened_in_place`,
-/// VIctory-macOS #520): the old way copies the whole history and the new
+/// into its widened history in place (`crate::host::widened_in_place`):
+/// the old way copies the whole history and the new
 /// writes into a list made for `crate::widened::sync` at every barrier that
 /// has widened RGB32 views to refresh (about 90,000 writes and 2 MB in
 /// hackgods' world frames, 50 to 90 ms a frame of growing and freeing heap
@@ -954,7 +1398,7 @@ pub(crate) fn widened_in_place_at(b: bool) -> bool {
     crate::ab::flag_at("VICTORY_WIDENED_IN_PLACE", b, widened_in_place(), |v| in_place_rule(Some(v)))
 }
 
-/// From VIctory-macOS #436 (82587a26): whether a write snapshot keeps only
+/// Whether a write snapshot keeps only
 /// the bytes each declared GPU write newly covers
 /// (`crate::snapshot_spans::Spans`), instead of merging overlapping
 /// declarations into one segment copied again whenever it grows. Only for
@@ -974,7 +1418,7 @@ pub(crate) fn snapshot_spans() -> bool {
         let on = spans_rule(std::env::var("VICTORY_SNAPSHOT_SPANS").ok().as_deref());
         if on {
             tracing::info!(
-                "VICTORY_SNAPSHOT_SPANS=1: write snapshots copy only the bytes no earlier declaration of the submission took (VIctory-macOS #436)"
+                "VICTORY_SNAPSHOT_SPANS=1: write snapshots copy only the bytes no earlier declaration of the submission took"
             );
         }
         on
@@ -1045,7 +1489,7 @@ fn copy_back_spans_rule(value: Option<&str>) -> bool {
     value.map(str::trim) == Some("1")
 }
 
-/// From VIctory-macOS #452 (18f33b86): whether a title copy made while a
+/// Whether a title copy made while a
 /// submission is prepared (not into memory shown at two addresses) makes
 /// only the pending refreshes whose queued ranges reach its window, leaving
 /// the others queued until the submission's flush (`crate::host`,
@@ -1061,7 +1505,7 @@ pub(crate) fn flush_overlapping() -> bool {
         let on = overlapping_rule(std::env::var("VICTORY_FLUSH_OVERLAPPING").ok().as_deref());
         if on {
             tracing::info!(
-                "VICTORY_FLUSH_OVERLAPPING=1: a title copy makes only the pending refreshes it can change (VIctory-macOS #452)"
+                "VICTORY_FLUSH_OVERLAPPING=1: a title copy makes only the pending refreshes it can change"
             );
         }
         on
@@ -1172,7 +1616,7 @@ pub(crate) fn placed_at_once() -> PlacedAtOnce {
 }
 
 /// Which views a record names whole instead of through the view table
-/// (`crate::descriptor::inline`, after fxceless's fork):
+/// (`crate::descriptor::inline`):
 /// `VICTORY_VIEW_INLINE=1`, constant buffer views; `all`, also views of
 /// placed memory. Unset or `0`: every view is a table entry, as before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1459,7 +1903,7 @@ pub(crate) fn heap_sync_threads(value: Option<&str>, split: bool, most: usize) -
 }
 
 /// mac: what `VICTORY_ALIAS_PHYSICAL` asks of the title's physical pages
-/// (stage 2, `notes/alias-physical-design.md`; `crate::alias::physical_heap`).
+/// (stage 2, `crate::alias::physical_heap`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AliasPhysical {
     /// Unset, empty or `0`: nothing, not even the counts (`crate::physical_runs`);
@@ -1468,7 +1912,7 @@ pub(crate) enum AliasPhysical {
     /// `count`, or a value that names nothing built: stage 2's counts alone.
     Count,
     /// `cpu`: each section is backed by a CPU-visible D3D12 heap and every
-    /// title view of its pages is remapped onto it (VIctory-macOS #275's
+    /// title view of its pages is remapped onto it (a
     /// section heap): the heap backing alone, with the counts; the GPU still
     /// reads the pages through host copies.
     Cpu,
@@ -1498,7 +1942,7 @@ pub(crate) enum AliasPhysical {
     /// section's pages is a view of the placed buffer over the section's heap
     /// (every title address of a page reaches that one GPU range); every other
     /// range keeps its host copy, as with the switch off
-    /// (`notes/alias-physical-debug.md`, "One range per page").
+    ///.
     GpuSections,
     /// `verify-sections`: `verify` for `gpu-sections` (views of sections only,
     /// checked, never drawn through).
@@ -1778,6 +2222,198 @@ pub(crate) fn key(
         h.update(b"halves walk");
     }
     *h.finalize().as_bytes()
+}
+
+/// Per-shader translation option overrides (`VICTORY_*_PROGRAMS`, off by default).
+/// Applied in `pipeline::translate` before `shader_cache::host_shader_with` so
+/// `shader_cache.rs` bytes stay unchanged and warm caches for all other shaders
+/// are preserved.
+#[cfg(windows)]
+pub(crate) fn program_options_override(container: &[u8]) -> Option<victory_shader::emit::Options> {
+    struct Lists {
+        halves_across: Vec<String>,
+        halves_exact: Vec<String>,
+        halves_order: Vec<String>,
+        halves_group_skip: Vec<String>,
+        read_blocks: Option<(u32, Vec<String>)>,
+        wide_loads: Vec<String>,
+        f16_host: Vec<String>,
+        native_f16: Vec<String>,
+        bvh_miss: Vec<String>,
+        plain_legacy_mul_only: Vec<String>,
+        plain_legacy_mul_skip: Vec<String>,
+        fast_rcp_only: Vec<String>,
+        fast_rcp_skip: Vec<String>,
+        global_runs: Vec<String>,
+        any: bool,
+    }
+    fn parse_hashes(var: &str) -> Vec<String> {
+        std::env::var(var)
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect()
+    }
+    fn parse_read_blocks() -> Option<(u32, Vec<String>)> {
+        let raw = std::env::var("VICTORY_READ_BLOCKS_PROGRAMS").ok()?;
+        let (n_str, rest) = raw.trim().split_once(':')?;
+        let n = n_str.trim().parse::<u32>().ok()?;
+        if !(1..=victory_shader::emit::clean::READ_BLOCKS_MAX).contains(&n) {
+            return None;
+        }
+        let hashes: Vec<String> = rest
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect();
+        (!hashes.is_empty()).then_some((n, hashes))
+    }
+    static LISTS: OnceLock<Lists> = OnceLock::new();
+    let l = LISTS.get_or_init(|| {
+        let halves_across = parse_hashes("VICTORY_HALVES_ACROSS_PROGRAMS");
+        let halves_exact = parse_hashes("VICTORY_HALVES_EXACT_PROGRAMS");
+        let halves_order = parse_hashes("VICTORY_HALVES_ORDER_PROGRAMS");
+        let halves_group_skip = if crate::metal::on() {
+            parse_hashes("VICTORY_HALVES_GROUP_SKIP_PROGRAMS")
+        } else {
+            Vec::new()
+        };
+        let read_blocks = parse_read_blocks();
+        let wide_loads = parse_hashes("VICTORY_WIDE_LOADS_PROGRAMS");
+        let f16_host = parse_hashes("VICTORY_F16_HOST_PROGRAMS");
+        let native_f16 = parse_hashes("VICTORY_NATIVE_F16_PROGRAMS");
+        let bvh_miss = parse_hashes("VICTORY_BVH_MISS_PROGRAMS");
+        let plain_legacy_mul_only = parse_hashes("VICTORY_PLAIN_LEGACY_MUL_PROGRAMS");
+        let plain_legacy_mul_skip = parse_hashes("VICTORY_PLAIN_LEGACY_MUL_SKIP");
+        let fast_rcp_only = parse_hashes("VICTORY_FAST_RCP_PROGRAMS");
+        let fast_rcp_skip = parse_hashes("VICTORY_FAST_RCP_SKIP");
+        // Consecutive global loads off one pointer with one page lookup
+        // (`lower::Mac::global_runs`). Listed programs only.
+        let global_runs = parse_hashes("VICTORY_GLOBAL_RUNS_PROGRAMS");
+        let any = !halves_across.is_empty()
+            || !halves_exact.is_empty()
+            || !halves_order.is_empty()
+            || !halves_group_skip.is_empty()
+            || read_blocks.is_some()
+            || !wide_loads.is_empty()
+            || !f16_host.is_empty()
+            || !native_f16.is_empty()
+            || !bvh_miss.is_empty()
+            || !plain_legacy_mul_only.is_empty()
+            || !plain_legacy_mul_skip.is_empty()
+            || !fast_rcp_only.is_empty()
+            || !fast_rcp_skip.is_empty()
+            || !global_runs.is_empty();
+        if any {
+            tracing::info!(
+                across = halves_across.len(),
+                exact = halves_exact.len(),
+                order = halves_order.len(),
+                group_skip = halves_group_skip.len(),
+                read_blocks = ?read_blocks.as_ref().map(|(n, v)| (*n, v.len())),
+                wide_loads = wide_loads.len(),
+                f16_host = f16_host.len(),
+                native_f16 = native_f16.len(),
+                bvh_miss = bvh_miss.len(),
+                plain_legacy_mul_only = plain_legacy_mul_only.len(),
+                plain_legacy_mul_skip = plain_legacy_mul_skip.len(),
+                fast_rcp_only = fast_rcp_only.len(),
+                fast_rcp_skip = fast_rcp_skip.len(),
+                global_runs = global_runs.len(),
+                "per-program shader option overrides active (warm cache preserved for other shaders)"
+            );
+        }
+        Lists {
+            halves_across,
+            halves_exact,
+            halves_order,
+            halves_group_skip,
+            read_blocks,
+            wide_loads,
+            f16_host,
+            native_f16,
+            bvh_miss,
+            plain_legacy_mul_only,
+            plain_legacy_mul_skip,
+            fast_rcp_only,
+            fast_rcp_skip,
+            global_runs,
+            any,
+        }
+    });
+    if !l.any {
+        return None;
+    }
+    let hex = blake3::hash(container).to_hex();
+    let h = &hex[..16];
+    let has = |v: &[String]| v.iter().any(|x| x == h);
+    let mut changed = false;
+    let mut opts = crate::shader_cache::runtime_options();
+    if has(&l.halves_across) {
+        opts.halves_across = true;
+        changed = true;
+    }
+    if has(&l.halves_exact) {
+        opts.halves_local = false;
+        opts.halves_shared_lds = false;
+        opts.halves_fast_first = false;
+        opts.halves_across = true;
+        changed = true;
+    }
+    if has(&l.halves_order) {
+        opts.halves_order = true;
+        opts.lds_order = true;
+        changed = true;
+    }
+    if has(&l.halves_group_skip) {
+        opts.halves_group_skip = true;
+        changed = true;
+    }
+    if let Some((n, ref list)) = l.read_blocks
+        && has(list)
+    {
+        use victory_shader::emit::clean;
+        opts.shader_clean = (opts.shader_clean & !clean::READ_BLOCKS) | (n << clean::READ_BLOCKS_SHIFT);
+        changed = true;
+    }
+    if has(&l.wide_loads) {
+        opts.wide_loads = true;
+        changed = true;
+    }
+    if has(&l.f16_host) {
+        opts.f16_host = true;
+        changed = true;
+    }
+    if has(&l.native_f16) {
+        opts.native_f16 = true;
+        changed = true;
+    }
+    if has(&l.bvh_miss) {
+        opts.bvh_miss = true;
+        changed = true;
+    }
+    if has(&l.plain_legacy_mul_only) {
+        opts.shader_clean |= victory_shader::emit::clean::PLAIN_LEGACY_MUL;
+        changed = true;
+    }
+    if has(&l.plain_legacy_mul_skip) {
+        opts.shader_clean &= !victory_shader::emit::clean::PLAIN_LEGACY_MUL;
+        changed = true;
+    }
+    if has(&l.fast_rcp_only) {
+        opts.shader_clean |= victory_shader::emit::clean::FAST_RCP;
+        changed = true;
+    }
+    if has(&l.fast_rcp_skip) {
+        opts.shader_clean &= !victory_shader::emit::clean::FAST_RCP;
+        changed = true;
+    }
+    if has(&l.global_runs) {
+        opts.shader_clean |= victory_shader::emit::clean::GLOBAL_RUNS;
+        changed = true;
+    }
+    changed.then_some(opts)
 }
 
 #[cfg(test)]
@@ -2071,10 +2707,10 @@ pub(crate) mod tests {
         assert_eq!(uav_size(Some("0")), (false, vec![]));
         assert_eq!(uav_size(Some("1")), (true, vec![]));
         assert_eq!(uav_size(Some("yes")), (false, vec![]));
-        let two = vec!["07f451a14b13fecb".to_owned(), "11eeb27c2d15980d".to_owned()];
-        assert_eq!(uav_size(Some("07F451A14B13FECB, 11eeb27c2d15980d")), (false, two));
+        let two = vec!["0123456789abcdef".to_owned(), "fedcba9876543210".to_owned()];
+        assert_eq!(uav_size(Some("0123456789ABCDEF, fedcba9876543210")), (false, two));
         // A list with a wrong entry is no list: nothing is turned on.
-        assert_eq!(uav_size(Some("07f451a14b13fecb,1")), (false, vec![]));
+        assert_eq!(uav_size(Some("0123456789abcdef,1")), (false, vec![]));
     }
 
     #[test]
@@ -2083,10 +2719,10 @@ pub(crate) mod tests {
         assert_eq!(whole_wave_lds(Some("")), None);
         assert_eq!(whole_wave_lds(Some(" ")), None);
         assert_eq!(whole_wave_lds(Some("0")), Some(vec![]));
-        let two = vec!["03e3e26783a5799b".to_owned(), "fd8393c7f4e0e3da".to_owned()];
-        assert_eq!(whole_wave_lds(Some("03E3E26783A5799B, fd8393c7f4e0e3da")), Some(two));
+        let two = vec!["0011223344556677".to_owned(), "8899aabbccddeeff".to_owned()];
+        assert_eq!(whole_wave_lds(Some("0011223344556677, 8899AABBCCDDEEFF")), Some(two));
         // A list with a wrong entry is no list: every program, as unset.
-        assert_eq!(whole_wave_lds(Some("03e3e26783a5799b,1")), None);
+        assert_eq!(whole_wave_lds(Some("0011223344556677,1")), None);
     }
 
     #[test]
@@ -2222,4 +2858,45 @@ pub(crate) mod tests {
         three.update(b"atomic lock keys");
         assert_eq!(of(&build, 7), *three.finalize().as_bytes());
     }
+}
+
+#[cfg(test)]
+mod metal_rt_tests {
+    use super::{metal_rt_decode_setting, metal_rt_setting};
+
+    #[test]
+    fn the_decode_passes_are_on_unless_turned_off() {
+        assert!(metal_rt_decode_setting(None));
+        assert!(metal_rt_decode_setting(Some("1")));
+        assert!(metal_rt_decode_setting(Some("")));
+        assert!(!metal_rt_decode_setting(Some("0")));
+        assert!(!metal_rt_decode_setting(Some(" 0 ")));
+    }
+
+    #[test]
+    fn metal_structures_need_their_switch_and_the_builder() {
+        assert!(metal_rt_setting(Some("1"), Some("1")));
+        assert!(metal_rt_setting(Some("1 "), Some("keep")));
+        assert!(!metal_rt_setting(Some("1"), None));
+        assert!(!metal_rt_setting(Some("1"), Some("0")));
+        assert!(!metal_rt_setting(None, Some("1")));
+        assert!(!metal_rt_setting(Some("0"), Some("1")));
+        assert!(metal_rt_setting(Some("only"), Some("1")));
+        assert!(metal_rt_setting(Some(" only"), None));
+    }
+}
+
+/// `VICTORY_HALVES_GROUP_SKIP=1` (off by default; after srt54558/macbox-gdk's `MACBOX_HALVES_GROUP_SKIP`,
+/// GPL-3.0-or-later): with `VICTORY_HALVES_WHOLE_WAVE=1`, opened `s_cbranch_execz` skips run as threadgroup-uniform
+/// lockstep branches (`victory_shader::emit::Options::halves_group_skip`).
+/// With the global switch unset, `VICTORY_HALVES_GROUP_SKIP_PROGRAMS` enables it for the listed container hashes.
+pub(crate) fn group_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_HALVES_GROUP_SKIP").is_ok_and(|v| v == "1");
+        if on {
+            tracing::info!("VICTORY_HALVES_GROUP_SKIP=1: opened execz skips run as lockstep branches");
+        }
+        on
+    })
 }

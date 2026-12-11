@@ -1,6 +1,6 @@
 //! What a step that may write anywhere costs a submission's copies:
 //! every copy due again (`host.rs`'s `Batch::title_written`, the
-//! `Step::Run` that #259 removes), or only what the step's bytes can
+//! `Step::Run` a `Step::Move` replaces), or only what the step's bytes can
 //! reach (`Batch::title_copied`'s extents). A world of ~9,000 copies,
 //! every list asking every copy whole between the title's ~80 copies
 //! per submission, as the runtime's own comments size it. The bytes are
@@ -121,7 +121,7 @@ impl Ranges {
 }
 
 /// One submission. The first window is the overlapping copy: a
-/// `Step::Run` today (`clear`), a `Step::Move` as #259 lands it. Every
+/// `Step::Run` today (`clear`), a `Step::Move` as the change lands it. Every
 /// list asks every copy whole after each window. Returns the first
 /// window's due bytes, the submission's total, and the bookkeeping.
 fn submission(

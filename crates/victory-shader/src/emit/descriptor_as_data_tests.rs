@@ -10,9 +10,6 @@
 //! the setting each is refused; with it the dwords the source answers are
 //! the translation's, and dword 3, which no source answers, still stops the
 //! program.
-//!
-//! From ScarlettMac 4921b7e6 (its `emit/descriptor_as_data_tests.rs`), as
-//! it is.
 
 use super::lower::{self, Mac};
 use crate::native::{

@@ -555,8 +555,8 @@ impl HostPipeline {
             && let Some((ms, _)) = stages.iter().find(|(_, v)| *v == D3D12_SHADER_VISIBILITY_MESH)
             && let Some(t) = ms.translated()
             // The larger of the packed count and the aligned layout: shaders
-            // the packed count puts under the limit (34,816 bytes aligned,
-            // #172) still hang the queue.
+            // the packed count puts under the limit (34,816 bytes aligned)
+            // still hang the queue.
             // mac: where a linked pair's rows are merged
             // (`VICTORY_MERGE_MESH_ROWS`, the default under Wine), the count
             // is the measured rule's (`MeshOutputs::metal_bytes`), which
@@ -704,7 +704,7 @@ impl HostPipeline {
         };
         let state = g.describe();
         let depth_with_bounds = g.depth_with_bounds(host);
-        // A pixel shader reading non-provoking vertex values (#203) takes
+        // A pixel shader reading non-provoking vertex values takes
         // them from a geometry shader made for the vertex shader.
         let ps = stages.get(1).and_then(|(s, _)| s.translated());
         let deltas = ps.is_some_and(|ps| victory_shader::emit::needs_vertex_deltas(&ps.host.dxil));

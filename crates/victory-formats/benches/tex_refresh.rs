@@ -1,5 +1,5 @@
 //! A sampled texture's refresh under Rosetta, where no memory is
-//! tracked (VIctory-macOS issue #1): the refresh reads and compares the
+//! tracked: the refresh reads and compares the
 //! whole memory — the compare is the change detector — then detiles.
 //! The compare is timed alone, both ways: every chunk walked byte by
 //! byte, as it was before the slice fast path (`walk_changed`), and

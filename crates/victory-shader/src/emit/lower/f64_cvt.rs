@@ -1,5 +1,5 @@
 //! 64-bit float operands and their conversion to 32-bit floats in 32-bit
-//! integer arithmetic (`v_cvt_f32_f64`, from avatarmanz 342245e1): the Mac
+//! integer arithmetic (`v_cvt_f32_f64`): the Mac
 //! line's host, D3DMetal, has no DXIL doubles. Moved out of `lower.rs`,
 //! unchanged, to keep that file under the repository's size limit.
 
