@@ -1,5 +1,7 @@
-//! Match resolved occlusion slots to ordered scopes in the same ready chunk.
-//! A match proves the ordering of the markers, not that Metal sampled the scope.
+//! Match resolved occlusion slots to ordered submitted scopes.
+//! A match records an observed marker pair before the resolve. The earlier-chunk
+//! count is only a candidate: discarded marker-only streams, GPU completion and
+//! queue coalescing can change which query result the resolve actually observes.
 
 use crate::metal::stream::Kind;
 use std::collections::HashMap;
@@ -17,6 +19,7 @@ pub(super) struct Resolve {
 pub(super) struct Counts {
     pub(super) same_segment: u64,
     pub(super) earlier_segment: u64,
+    pub(super) earlier_chunk: u64,
     pub(super) unmatched: u64,
 }
 
@@ -24,33 +27,41 @@ impl Counts {
     pub(super) fn add(&mut self, other: Self) {
         self.same_segment += other.same_segment;
         self.earlier_segment += other.earlier_segment;
+        self.earlier_chunk += other.earlier_chunk;
         self.unmatched += other.unmatched;
     }
 }
 
 enum Scope {
     Open { queue: usize, recording: u64 },
-    Closed { queue: usize, segment: u64 },
+    Closed { queue: usize, segment: u64, chunk: u64 },
     Ambiguous,
 }
 
-/// The queue owns one matcher for a single ready chunk. No inferred order
-/// crosses a chunk, title queue, heap identity or aborted command stream.
+/// Tracks marker order across submitted chunks. Matches across chunks do not
+/// establish that their Metal results remain available across command buffers.
 #[derive(Default)]
 pub(crate) struct ReadyScopes {
     scopes: HashMap<(u64, u32), Scope>,
     segment: u64,
+    chunk: u64,
 }
 
 impl ReadyScopes {
     pub(super) fn segment(
         &mut self,
+        chunk: u64,
         queue: usize,
         recording: u64,
         words: &[u64],
         resolves: impl Iterator<Item = Resolve>,
     ) -> Counts {
         self.segment += 1;
+        self.chunk = chunk;
+        // Bound diagnostic storage. After a reset, unmatched slots stay unknown.
+        if self.scopes.len() > 100_000 {
+            self.scopes.clear();
+        }
         let mut counts = Counts::default();
         let mut resolves = resolves.peekable();
         let mut word = 0;
@@ -59,8 +70,10 @@ impl ReadyScopes {
                 let resolve = resolves.next().unwrap();
                 for index in resolve.first..=resolve.last {
                     match self.scopes.get(&(resolve.heap, index)) {
-                        Some(Scope::Closed { queue: owner, segment }) if *owner == queue => {
-                            if *segment == self.segment {
+                        Some(Scope::Closed { queue: owner, segment, chunk: prior }) if *owner == queue => {
+                            if *prior != chunk {
+                                counts.earlier_chunk += 1;
+                            } else if *segment == self.segment {
                                 counts.same_segment += 1;
                             } else {
                                 counts.earlier_segment += 1;
@@ -113,7 +126,7 @@ impl ReadyScopes {
                     Scope::Open { queue: owner, recording: start }
                         if !begin && *owner == queue && *start == recording =>
                     {
-                        Scope::Closed { queue, segment: self.segment }
+                        Scope::Closed { queue, segment: self.segment, chunk: self.chunk }
                     }
                     _ => Scope::Ambiguous,
                 };
@@ -139,17 +152,17 @@ mod tests {
         let words = [begin, end].concat();
         let early = Resolve { word: 5, heap: 9, first: 2, last: 2 };
         let late = Resolve { word: 10, ..early };
-        let counts = scopes.segment(1, 3, &words, [early, late].into_iter());
+        let counts = scopes.segment(1, 1, 3, &words, [early, late].into_iter());
         assert_eq!((counts.same_segment, counts.earlier_segment, counts.unmatched), (1, 0, 1));
 
         let range = Resolve { word: 0, first: 1, last: 3, ..late };
-        let counts = scopes.segment(2, 3, &[], [range].into_iter());
+        let counts = scopes.segment(1, 2, 3, &[], [range].into_iter());
         assert_eq!((counts.earlier_segment, counts.unmatched), (0, 3));
-        let counts = scopes.segment(1, 4, &[], [range].into_iter());
+        let counts = scopes.segment(1, 1, 4, &[], [range].into_iter());
         assert_eq!((counts.same_segment, counts.earlier_segment, counts.unmatched), (0, 1, 2));
 
-        scopes.segment(2, 3, &words, std::iter::empty());
-        let counts = scopes.segment(1, 4, &[], [range].into_iter());
+        scopes.segment(1, 2, 3, &words, std::iter::empty());
+        let counts = scopes.segment(1, 1, 4, &[], [range].into_iter());
         assert_eq!((counts.earlier_segment, counts.unmatched), (0, 3));
     }
 
@@ -160,7 +173,7 @@ mod tests {
         let end = marker(false, 3, 9, 2);
         let duplicate = [begin, begin, end].concat();
         let resolve = Resolve { word: 15, heap: 9, first: 2, last: 2 };
-        let counts = scopes.segment(1, 3, &duplicate, [resolve].into_iter());
+        let counts = scopes.segment(1, 1, 3, &duplicate, [resolve].into_iter());
         assert_eq!(counts.unmatched, 1);
 
         let mut scopes = ReadyScopes::default();
@@ -168,7 +181,20 @@ mod tests {
         interrupted.push(Kind::Drain as u64 | 1 << 16);
         interrupted.extend_from_slice(&end);
         let resolve = Resolve { word: interrupted.len(), ..resolve };
-        let counts = scopes.segment(1, 3, &interrupted, [resolve].into_iter());
+        let counts = scopes.segment(1, 1, 3, &interrupted, [resolve].into_iter());
         assert_eq!(counts.unmatched, 1);
     }
+    #[test]
+    fn distinguishes_prior_chunk_and_invalidates_cross_queue_reuse() {
+        let mut scopes = ReadyScopes::default();
+        let words = [marker(true, 3, 9, 2), marker(false, 3, 9, 2)].concat();
+        scopes.segment(11, 1, 3, &words, std::iter::empty());
+        let resolve = Resolve { word: 0, heap: 9, first: 2, last: 2 };
+        let counts = scopes.segment(12, 1, 4, &[], [resolve].into_iter());
+        assert_eq!((counts.earlier_chunk, counts.unmatched), (1, 0));
+        scopes.segment(13, 2, 3, &words, std::iter::empty());
+        let counts = scopes.segment(14, 1, 4, &[], [resolve].into_iter());
+        assert_eq!((counts.earlier_chunk, counts.unmatched), (0, 1));
+    }
+
 }

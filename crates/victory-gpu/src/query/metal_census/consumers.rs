@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
 mod coverage;
-pub(crate) use coverage::ReadyScopes;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Region {
@@ -138,6 +137,7 @@ struct Census {
     recent: VecDeque<Queued>,
     uses: [Counts; 4],
     coverage: coverage::Counts,
+    scopes: coverage::ReadyScopes,
     declared_read_maps: u64,
     expired_regions: u64,
     active_maps: HashMap<usize, usize>,
@@ -254,16 +254,16 @@ pub(crate) fn submitted(
     trace: Option<&SegmentTrace>,
     stream: &Stream,
     words: &[u64],
-    scopes: Option<&mut ReadyScopes>,
 ) {
     if batch == 0 {
         return;
     }
     let mut census = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
     census.expire(frame);
-    if let Some(scopes) = scopes {
+    if crate::query::shadow_visibility() {
         let resolves = trace.into_iter().flat_map(|trace| trace.resolves.iter().filter_map(|site| site.scope));
-        census.coverage.add(scopes.segment(queue, recording, words, resolves));
+        let counts = census.scopes.segment(batch, queue, recording, words, resolves);
+        census.coverage.add(counts);
     }
     if census.recent.is_empty() && trace.is_none_or(|t| t.resolves.is_empty()) {
         return;
@@ -381,12 +381,13 @@ pub(super) fn report(frame: u64, started_frame: u64) {
         persistent_cpu_reads = "unknown",
         "metal: guest visibility query Map census"
     );
-    if coverage.same_segment + coverage.earlier_segment + coverage.unmatched != 0 {
+    if coverage.same_segment + coverage.earlier_segment + coverage.earlier_chunk + coverage.unmatched != 0 {
         tracing::info!(
             started_frame,
             frame,
             same_segment = coverage.same_segment,
             earlier_segment_same_ready_chunk = coverage.earlier_segment,
+            earlier_ready_chunk = coverage.earlier_chunk,
             unmatched = coverage.unmatched,
             "metal: guest visibility resolve marker coverage"
         );
