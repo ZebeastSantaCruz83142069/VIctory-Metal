@@ -464,16 +464,16 @@ fn evict_dead_targets(frame: u64) {
     if old.is_empty() {
         return;
     }
-    let dead: Vec<_> =
-        old.into_iter().filter(|&(_, memory, width, height)| !crate::resource::texture_stands_at(memory as u64, width, height)).collect();
-    if dead.is_empty() {
-        return;
-    }
     let mut evicted = Vec::new();
     {
+        // Freeze owner registration until the table removals are complete.
+        let owners = crate::resource::texture_owners();
         let mut map = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
         let Some(m) = map.as_mut() else { return };
-        for &(k, ..) in &dead {
+        for &(k, memory, width, height) in &old {
+            if owners.stands_at(memory as u64, width, height) {
+                continue;
+            }
             // Not one looked up since the list was made (in use again), and not one anything else holds: a heap
             // slot's view of it is used frame after frame with no look-up, and a look-up after it had left the
             // table would make a second texture of the same memory beside the one the slot shows (a session with

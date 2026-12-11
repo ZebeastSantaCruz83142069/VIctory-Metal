@@ -2609,29 +2609,34 @@ impl Drop for Held {
 /// one, to be copied over (`texture::alias_copy`).
 /// shortcut: same start only; overlapping ranges, other mips or slices of
 /// one memory, and views of buffers are not matched.
-/// mac (`VICTORY_METAL_TARGET_EVICT`, `metal::texture::evict_dead_targets`):
-/// whether a texture of the title's of `width` x `height` stands at
-/// `address` now: a live resource of that size there, or any texture the
-/// title placed there and views without a resource (those are never
-/// released, so their address counts as taken for good).
+/// A stable view of the title's texture owners, for target eviction. The
+/// lock order matches `texture_at`, which creates resources while holding
+/// the placed-texture table.
 #[cfg(windows)]
-pub(crate) fn texture_stands_at(address: u64, width: u32, height: u32) -> bool {
-    let live = {
-        let map = TEXTURES_AT.read().unwrap_or_else(|e| e.into_inner());
-        map.get(&address).is_some_and(|list| {
+pub(crate) struct TextureOwners {
+    placed: std::sync::RwLockReadGuard<'static, std::collections::BTreeMap<(u64, [u32; 14]), usize>>,
+    textures: std::sync::RwLockReadGuard<'static, std::collections::BTreeMap<u64, Vec<usize>>>,
+}
+
+#[cfg(windows)]
+pub(crate) fn texture_owners() -> TextureOwners {
+    let placed = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
+    let textures = TEXTURES_AT.read().unwrap_or_else(|e| e.into_inner());
+    TextureOwners { placed, textures }
+}
+
+#[cfg(windows)]
+impl TextureOwners {
+    /// Whether an owner of this target's shape or any placed texture remains.
+    pub(crate) fn stands_at(&self, address: u64, width: u32, height: u32) -> bool {
+        self.textures.get(&address).is_some_and(|list| {
             list.iter().map(|&r| r as This).any(|r| {
-                // A resource is in the list from its making to its drop, which takes it out under this lock.
+                // Resource::drop cannot remove this entry while the read guard is held.
                 let d = &resource(r).desc;
                 d.width == u64::from(width) && d.height == height
             })
-        })
-    };
-    live || PLACED_TEXTURES
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
-        .next()
-        .is_some()
+        }) || self.placed.range((address, [0; 14])..=(address, [u32::MAX; 14])).next().is_some()
+    }
 }
 
 #[cfg(windows)]
