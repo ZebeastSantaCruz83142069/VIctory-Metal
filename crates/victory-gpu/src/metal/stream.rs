@@ -102,6 +102,8 @@ pub(crate) enum Kind {
     /// mesh and pixel stages' arguments, and the byte in each stage's twin
     /// arguments where the merge table's address goes (`u32::MAX`: none).
     MeshMerge = 45,
+    /// Diagnostic begin/end of an occlusion scope, recording, heap and index.
+    VisibilityScope = 46,
 }
 
 /// The pass of [`Stream::rt_decode`].
@@ -659,6 +661,21 @@ impl Stream {
             Kind::MeshMerge,
             &[twin, u64::from(user_bytes[0]), u64::from(user_bytes[1]), u64::from(table_at[0]), u64::from(table_at[1])],
         );
+    }
+
+    pub(crate) fn visibility_scope(&mut self, begin: bool, recording: u64, heap: u64, index: u32) {
+        self.push(Kind::VisibilityScope, &[u64::from(begin), recording, heap, u64::from(index)]);
+    }
+
+    /// A diagnostic marker cannot make a segment with no original GPU work
+    /// require a new command buffer for its existing completion writes.
+    pub(crate) fn discard_visibility_only(&mut self) {
+        let commands = self.words.chunks_exact(5);
+        if commands.remainder().is_empty()
+            && commands.into_iter().all(|words| words[0] == (Kind::VisibilityScope as u64 | 5 << 16))
+        {
+            *self = Self::default();
+        }
     }
 
     /// `VICTORY_METAL_MESH_CV`: a [`Kind::MeshCv`] of compute pipeline 0: the

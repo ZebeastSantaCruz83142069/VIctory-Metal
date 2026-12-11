@@ -71,7 +71,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 29
+#define ABI 30
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -109,6 +109,8 @@ static int rf_force_full, rf_c_relaxed;
 static u64 rf_pass_bar, rf_relaxed_rc, rf_rc_ended;
 // VICTORY_METALFX_FG: MetalFX frame interpolation is on and this Mac has it.
 static int mfx_fg_enabled;
+static bool shadow_visibility_enabled;
+static _Atomic u64 shadow_latest_present;
 static id<MTLResidencySet> residency;
 static os_unfair_lock residency_lock = OS_UNFAIR_LOCK_INIT;
 static int residency_dirty;
@@ -1684,6 +1686,9 @@ static NTSTATUS init(void *p)
             fprintf(stderr, "victory_metal: VICTORY_METAL_NO_APP_NAP: App Nap off for this process\n");
         }
         if (!device) {
+            const char *shadow_queries = getenv("VICTORY_METAL_QUERY_SHADOW");
+            shadow_visibility_enabled = shadow_queries && strcmp(shadow_queries, "1") == 0;
+            if (shadow_visibility_enabled) fprintf(stderr, "victory_metal: private visibility query sampling enabled\n");
             const char *labels = getenv("VICTORY_METAL_LABELS");
             pipeline_labels = labels && labels[0] && strcmp(labels, "0") != 0;
             device = MTLCreateSystemDefaultDevice();
@@ -3438,7 +3443,7 @@ static void frame_levels(id<MTLCommandBuffer> commands, id<MTLTexture> plane)
 // for the counter's shader rows.
 struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns, velocity, depth, pipes_left, pipes_done; };
 _Static_assert(sizeof(struct present_args) == 104 && offsetof(struct present_args, velocity) == 72 && offsetof(struct present_args, depth) == 80
-               && offsetof(struct present_args, pipes_left) == 88 && offsetof(struct present_args, pipes_done) == 96, "ABI 29 present layout");
+               && offsetof(struct present_args, pipes_left) == 88 && offsetof(struct present_args, pipes_done) == 96, "ABI 30 present layout");
 static void fg_mv_probe(struct present_args *a);
 static int fg_present(struct present_args *a, double entry);
 static void fg_empty_frame(double entry);
@@ -3718,6 +3723,7 @@ static NTSTATUS present(void *p)
         if (tl_phead && nowt - tl_pres[(tl_phead - 1) % 32] > 0.045 && nowt - tl_slow_at > 6.0 && nowt - tl_last_dump > 2.0) { tl_slow = 1; tl_slow_at = nowt; }
         tl_pres[tl_phead++ % 32] = nowt; os_unfair_lock_unlock(&tl_lock); }
     struct present_args *a = p;
+    if (shadow_visibility_enabled) atomic_store_explicit(&shadow_latest_present, a->frame, memory_order_relaxed);
     atomic_store_explicit(&hud_pipes_left, a->pipes_left, memory_order_relaxed);
     atomic_store_explicit(&hud_pipes_done, a->pipes_done, memory_order_relaxed);
     @autoreleasepool {
@@ -5748,7 +5754,162 @@ enum {
                      // draw of the pipeline's merged twin: twin pipeline, bytes of user data at the start of the mesh and
                      // pixel stages' K_ARGS, the byte in each stage's twin arguments where the table's address goes
                      // (0xffffffff: that stage reads no table)
+    K_VISIBILITY_SCOPE = 46, // diagnostic: begin, recording, heap, index
 };
+
+// This experiment samples private visibility results. It does not service a
+// guest ResolveQueryData or use the sampling buffer to make any draw decision.
+#define SHADOW_VISIBILITY_LIMIT 512
+
+struct visibility_plan { unsigned pairs; bool rejected; };
+
+static struct visibility_plan shadow_visibility_plan(const u64 *words, u64 size)
+{
+    struct visibility_plan plan = {0};
+    bool draining = false;
+    const u64 *begin = NULL;
+    for (u64 at = 0; at < size;) {
+        u64 kind = words[at] & 0xffff, len = (words[at] >> 16) & 0xffff;
+        if (!len || len > size - at) { plan.rejected = true; break; }
+        if (kind == K_DRAIN || kind == K_SPATIAL_UPSCALE || kind == K_TEMPORAL_UPSCALE) draining = true;
+        if (kind == K_VISIBILITY_SCOPE) {
+            if (len != 5) { plan.rejected = true; break; }
+            const u64 *o = words + at + 1;
+            if (o[0] == 1) {
+                if (begin) plan.rejected = true;
+                begin = o;
+                plan.pairs++;
+            } else {
+                if (o[0] != 0 || !begin || memcmp(o + 1, begin + 1, 3 * sizeof(u64)) != 0)
+                    plan.rejected = true;
+                begin = NULL;
+            }
+        }
+        at += len;
+    }
+    plan.rejected |= begin != NULL || (draining && plan.pairs) || plan.pairs > SHADOW_VISIBILITY_LIMIT;
+    return plan;
+}
+
+struct visibility_shadow {
+    unsigned requested, slots;
+    int active;
+    bool started, split, drew_direct, other_draw_command;
+    u64 key[3];
+    unsigned char closed[SHADOW_VISIBILITY_LIMIT];
+    unsigned buffer_index[SHADOW_VISIBILITY_LIMIT];
+};
+
+static bool shadow_visibility_pass_needed(const struct visibility_shadow *state, const u64 *words, u64 size, u64 at)
+{
+    if (state->active >= 0 && !state->split) return true;
+    while (at < size) {
+        u64 kind = words[at] & 0xffff, len = (words[at] >> 16) & 0xffff;
+        if (!len || len > size - at || kind == K_PASS || kind == K_END_PASS || kind == K_DRAIN) return false;
+        if (kind == K_VISIBILITY_SCOPE && len == 5 && words[at + 1] == 1) return true;
+        at += len;
+    }
+    return false;
+}
+
+static void shadow_visibility_start(struct visibility_shadow *state, id<MTLRenderCommandEncoder> render, int buffer_index)
+{
+    if (state && state->active >= 0 && !state->split && !state->started && render && buffer_index >= 0) {
+        [render setVisibilityResultMode:MTLVisibilityResultModeCounting offset:(NSUInteger)state->active * sizeof(u64)];
+        state->buffer_index[state->active] = (unsigned)buffer_index;
+        state->started = true;
+    }
+}
+
+static void shadow_visibility_scope(struct visibility_shadow *state, id<MTLRenderCommandEncoder> render, int buffer_index, const u64 *o)
+{
+    if (o[0] == 1) {
+        if (state->started && render) [render setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+        state->active = -1;
+        state->started = false;
+        if (state->slots >= state->requested) return;
+        state->active = (int)state->slots++;
+        memcpy(state->key, o + 1, sizeof state->key);
+        state->split = render && buffer_index < 0;
+        state->drew_direct = state->other_draw_command = false;
+        shadow_visibility_start(state, render, buffer_index);
+    } else {
+        if (state->started && render) {
+            [render setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+            if (state->active >= 0 && memcmp(state->key, o + 1, sizeof state->key) == 0)
+                state->closed[state->active] = state->other_draw_command ? 3 : state->drew_direct ? 2 : 1;
+        }
+        state->active = -1;
+        state->started = false;
+    }
+}
+
+static void shadow_visibility_interrupted(struct visibility_shadow *state)
+{
+    if (state && state->started) {
+        state->started = false;
+        state->split = true;
+    }
+}
+
+struct visibility_stats {
+    u64 candidates, rejected, completed, without_draw, zero, nonzero, other_zero, other_nonzero, lost, failed;
+};
+
+static void shadow_visibility_report(struct visibility_stats delta)
+{
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    static struct visibility_stats totals;
+    static u64 started, start_present;
+    os_unfair_lock_lock(&lock);
+    u64 now = now_ns();
+    u64 present = atomic_load_explicit(&shadow_latest_present, memory_order_relaxed);
+    if (!started) { started = now; start_present = present; }
+    totals.candidates += delta.candidates;
+    totals.rejected += delta.rejected;
+    totals.completed += delta.completed;
+    totals.without_draw += delta.without_draw;
+    totals.zero += delta.zero;
+    totals.nonzero += delta.nonzero;
+    totals.other_zero += delta.other_zero;
+    totals.other_nonzero += delta.other_nonzero;
+    totals.lost += delta.lost;
+    totals.failed += delta.failed;
+    if (now - started < 5000000000ull) { os_unfair_lock_unlock(&lock); return; }
+    double seconds = (now - started) / 1e9;
+    u64 first_present = start_present;
+    struct visibility_stats result = totals;
+    totals = (struct visibility_stats){0};
+    started = now;
+    start_present = present;
+    os_unfair_lock_unlock(&lock);
+    fprintf(stderr, "victory_metal: visibility_shadow seconds=%.3f first_observed_present=%llu last_observed_present=%llu candidates=%llu rejected=%llu completed=%llu without_draw_commands=%llu direct_zero=%llu direct_nonzero=%llu other_zero=%llu other_nonzero=%llu lost=%llu failed=%llu\n",
+            seconds, first_present, present, result.candidates, result.rejected, result.completed, result.without_draw, result.zero, result.nonzero, result.other_zero, result.other_nonzero, result.lost, result.failed);
+}
+
+static void shadow_visibility_completed(struct visibility_shadow *state, NSArray<id<MTLBuffer>> *buffers, bool completed)
+{
+    struct visibility_stats result = { .candidates = state->requested };
+    if (completed) {
+        result.lost = state->requested - state->slots;
+        for (unsigned i = 0; i < state->slots; i++) {
+            if (!state->closed[i] || state->buffer_index[i] >= buffers.count) { result.lost++; continue; }
+            const u64 *values = (const u64 *)buffers[state->buffer_index[i]].contents;
+            result.completed++;
+            if (state->closed[i] == 1) result.without_draw++;
+            else if (state->closed[i] == 3) {
+                if (values[i] == 0) result.other_zero++;
+                else result.other_nonzero++;
+            }
+            else if (values[i] == 0) result.zero++;
+            else result.nonzero++;
+        }
+    } else {
+        result.failed = state->requested;
+    }
+    free(state);
+    shadow_visibility_report(result);
+}
 
 // VICTORY_METAL_MESH_MERGE=report (diagnostics, off by default): what the title's mesh ExecuteIndirects look like in the
 // command stream, to see whether neighbouring ones could be one draw. The title issues about 3,000 of them a frame, each
@@ -9344,6 +9505,22 @@ static NTSTATUS submit(void *p)
         pthread_mutex_lock(&submit_lock);
         reap_retired();
         reap_heaps();
+        NSMutableArray<id<MTLBuffer>> *visibility_buffers = nil;
+        int visibility_buffer_index = -1;
+        struct visibility_shadow *visibility = NULL;
+        if (shadow_visibility_enabled) {
+            struct visibility_plan plan = shadow_visibility_plan(w, a->words);
+            if (plan.pairs && !plan.rejected) {
+                visibility = calloc(1, sizeof *visibility);
+                if (visibility) {
+                    visibility->active = -1;
+                    visibility->requested = plan.pairs;
+                    visibility_buffers = [NSMutableArray new];
+                }
+            }
+            if (plan.pairs && !visibility)
+                shadow_visibility_report((struct visibility_stats){ .candidates = plan.pairs, .rejected = plan.pairs });
+        }
         rf_enc_in_cb = 0;  // VICTORY_METAL_RELAX_FENCE: =1 relaxes nothing across command buffers (rf_begin's `known`)
         if (rf_on() < 2) rf_last_kind = -1;
         int rf_op_title = 0;
@@ -9487,7 +9664,7 @@ static NTSTATUS submit(void *p)
 }
 #define END_COMPUTE if (compute) { rf_c_relaxed = 0; [compute updateFence:fence]; if (rf_on() && rf_last_slot >= 0) [compute updateFence:rf_fence[rf_last_slot]]; [compute endEncoding]; compute = nil; enc_is_decode = 0; compute_dirty = 0; compute_conc = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { [blit updateFence:fence]; if (rf_on() && rf_last_slot >= 0) [blit updateFence:rf_fence[rf_last_slot]]; [blit endEncoding]; blit = nil; }
-#define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; if (rf_on() && rf_last_slot >= 0) [render updateFence:rf_fence[rf_last_slot] afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
+#define END_RENDER if (render) { if (visibility) { shadow_visibility_interrupted(visibility); visibility_buffer_index = -1; } [render updateFence:fence afterStages:ALL_RENDER]; if (rf_on() && rf_last_slot >= 0) [render updateFence:rf_fence[rf_last_slot] afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
 #define COMPUTE if (compute && compute_conc != want_conc) { END_COMPUTE } \
         if (compute && rf_c_relaxed && !rf_op_title) { rf_rc_ended++; END_COMPUTE } \
         if (!compute) { END_BLIT END_RENDER compute_conc = want_conc; atomic_fetch_add(&enc_compute, 1); GT_ENC_START(); \
@@ -9761,6 +9938,15 @@ static NTSTATUS submit(void *p)
             u64 kind = header & 0xffff, len = (header >> 16) & 0xffff;
             if (len == 0 || at + len > a->words) { ok = 0; break; }
             const u64 *o = w + at + 1;
+            if (kind == K_VISIBILITY_SCOPE) {
+                if (len != 5) { ok = 0; break; }
+                if (visibility) shadow_visibility_scope(visibility, render, visibility_buffer_index, o);
+                at += len;
+                continue;
+            }
+            if (visibility && visibility->started &&
+                (kind == K_DRAW_MESH || kind == K_DRAW_GEOMETRY || (kind == K_INDIRECT && len == 17 && o[0] != 2)))
+                visibility->other_draw_command = true;
             const int previous_direct_indirect = direct_indirect_run;
             direct_indirect_run = 0;
             rf_op_title = kind == K_DISPATCH || kind == K_INDIRECT || kind == K_CLEAR_UAV;
@@ -11231,9 +11417,24 @@ static NTSTATUS submit(void *p)
                 } else {
                     gt_cur = NULL;
                 }
+                if (visibility && shadow_visibility_pass_needed(visibility, w, a->words, at + len)) {
+                    // A Reset encoder can clear offsets it never used. Give
+                    // each measured encoder its own storage through completion.
+                    NSUInteger bytes = visibility->requested * sizeof(u64);
+                    id<MTLBuffer> private_result = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+                    if (private_result.contents && visibility_buffers) {
+                        memset(private_result.contents, 0, bytes);
+                        visibility_buffer_index = (int)visibility_buffers.count;
+                        [visibility_buffers addObject:private_result];
+                        pass.visibilityResultBuffer = private_result;
+                    } else if (visibility->active >= 0) {
+                        visibility->split = true;
+                    }
+                }
                 render = [commands renderCommandEncoderWithDescriptor:pass];
                 ENC_LABEL(render, 'R')
                 if (!render) { ok = 0; break; }
+                shadow_visibility_start(visibility, render, visibility_buffer_index);
                 GT_ENC_START();
                 if (gt_cur && gt_cur->kind == 1) gt_cur->bar = (uint32_t)start_bar;
                 if (enc_status) render.label = [NSString stringWithFormat:@"render #%d %llux%llu", enc_idx++, o[48], o[49]];
@@ -11410,6 +11611,7 @@ static NTSTATUS submit(void *p)
                 FP_COUNT(fp_rp);
                 FP_ADD(fp_rp, o[3]);
                 [render drawPrimitives:(MTLPrimitiveType)o[0] vertexStart:o[1] vertexCount:o[2] instanceCount:o[3] baseInstance:o[4]];
+                if (visibility && visibility->started && o[2] && o[3]) visibility->drew_direct = true;
                 break;
             case K_DRAW_INDEXED:
                 if (len != 9 || !render) { ok = 0; break; }
@@ -11421,6 +11623,7 @@ static NTSTATUS submit(void *p)
                                     indexType:o[2] ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
                                   indexBuffer:OBJ(o[3]) indexBufferOffset:o[4]
                                 instanceCount:o[5] baseVertex:(NSInteger)o[6] baseInstance:o[7]];
+                if (visibility && visibility->started && o[1] && o[5]) visibility->drew_direct = true;
                 break;
             case K_UPLOAD:
                 atomic_fetch_add(&cmd_upload, 1);
@@ -11930,6 +12133,10 @@ static NTSTATUS submit(void *p)
             if (cv_slot >= 0) cv_pool_serial[cv_slot] = 0;
             a->bad = at;
             if (rt_scratch_serial_slot) *rt_scratch_serial_slot = 0;
+            if (visibility) {
+                shadow_visibility_report((struct visibility_stats){ .candidates = visibility->requested, .failed = visibility->requested });
+                free(visibility);
+            }
             pthread_mutex_unlock(&submit_lock);
             return 0;
         }
@@ -11989,6 +12196,7 @@ static NTSTATUS submit(void *p)
             (void)tlab;
             (void)rt_scratch;
             (void)cb_retain;
+            if (visibility) shadow_visibility_completed(visibility, visibility_buffers, done.status == MTLCommandBufferStatusCompleted);
             if (gt_copy) {
                 if (done.status == MTLCommandBufferStatusCompleted) gt_account(gt_sb, gt_copy, gt_count);
                 free(gt_copy);

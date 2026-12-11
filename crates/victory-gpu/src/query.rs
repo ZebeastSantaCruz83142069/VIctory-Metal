@@ -33,6 +33,21 @@ pub(crate) struct Desc {
 struct Heap {
     object: Object,
     desc: Desc,
+    #[cfg(windows)]
+    shadow_uid: u64,
+}
+
+#[cfg(windows)]
+impl Drop for Heap {
+    fn drop(&mut self) {
+        if self.shadow_uid != 0 {
+            let key = (self as *const Self) as usize;
+            let mut heaps = shadow_heaps();
+            if heaps.get(&key).is_some_and(|&(uid, _)| uid == self.shadow_uid) {
+                heaps.remove(&key);
+            }
+        }
+    }
 }
 
 /// Device method.
@@ -50,8 +65,45 @@ pub(crate) extern "system" fn create(
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,
+        #[cfg(windows)]
+        shadow_uid: if desc.kind == 0 && shadow_visibility() {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        } else {
+            0
+        },
     });
-    object::hand_out(QUERY_HEAP, heap, iid, &HEAP_IIDS, out)
+    #[cfg(windows)]
+    let (key, uid) = ((&*heap as *const Heap) as usize, heap.shadow_uid);
+    let result = object::hand_out(QUERY_HEAP, heap, iid, &HEAP_IIDS, out);
+    #[cfg(windows)]
+    if result == object::S_OK && uid != 0 {
+        shadow_heaps().insert(key, (uid, desc.count));
+    }
+    result
+}
+
+#[cfg(windows)]
+pub(crate) fn shadow_visibility() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_METAL_QUERY_SHADOW").as_deref() == Ok("1"))
+}
+
+#[cfg(windows)]
+fn shadow_heaps() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<usize, (u64, u32)>> {
+    use std::collections::BTreeMap;
+    use std::sync::{LazyLock, Mutex};
+    static HEAPS: LazyLock<Mutex<BTreeMap<usize, (u64, u32)>>> = LazyLock::new(Mutex::default);
+    HEAPS.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// `this` is the live query heap in a title call. Only a stable number is
+/// recorded, so an in-flight list never depends on the heap object's address.
+#[cfg(windows)]
+pub(crate) fn shadow_heap_id(this: This, index: u32) -> Option<u64> {
+    let (uid, count) = *shadow_heaps().get(&(this as usize))?;
+    (index < count).then_some(uid)
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {

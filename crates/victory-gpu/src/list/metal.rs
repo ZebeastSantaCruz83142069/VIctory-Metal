@@ -1046,6 +1046,9 @@ impl Recording {
         let mut segment = std::mem::take(&mut self.current);
         segment.twin_uses = self.twin_uses.drain().map(|(_, u)| u).collect();
         segment.uploads = uploads;
+        if crate::query::shadow_visibility() {
+            segment.stream.discard_visibility_only();
+        }
         segment.stream.sealed();
         if crate::query::metal_census::consumers::on() {
             if self.query_recording == 0 {
@@ -4815,12 +4818,27 @@ extern "system" fn wait64(this: This, address: u64, comparison: u32, reference: 
     wait(this, ValueWait { address, bytes: 8, comparison, reference, mask: u64::MAX });
 }
 
-extern "system" fn begin_query(_: This, _heap: This, kind: u32, _index: u32) {
+extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
     crate::query::metal_census::begin(kind);
+    shadow_visibility_scope(this, heap, kind, index, true);
 }
 
-extern "system" fn end_query(_: This, _heap: This, kind: u32, _index: u32) {
+extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
     crate::query::metal_census::end(kind);
+    shadow_visibility_scope(this, heap, kind, index, false);
+}
+
+fn shadow_visibility_scope(this: This, heap: This, kind: u32, index: u32, begin: bool) {
+    if kind == 0 && crate::query::shadow_visibility()
+        && let Some(id) = crate::query::shadow_heap_id(heap, index)
+    {
+        with_state(this, |r| {
+            if r.query_recording == 0 {
+                r.query_recording = crate::query::metal_census::consumers::id();
+            }
+            r.current.stream.visibility_scope(begin, r.query_recording, id, index);
+        });
+    }
 }
 
 extern "system" fn resolve_queries(this: This, _heap: This, kind: u32, _first: u32, count: u32, buffer: This, offset: u64) {
