@@ -1494,14 +1494,7 @@ fn hand_out(
         .then(|| {
             let twins = SHADERS_B.lock().unwrap_or_else(|e| e.into_inner());
             let twins = twins.as_ref()?;
-            // Preserve the original stages alongside any selected twin.
-            // This lets a fragment-only experiment retain its mesh or vertex stage.
-            if !shaders.iter().any(|shader| twins.contains_key(&shader.full_hash)) {
-                return None;
-            }
-            Some(shaders.iter().map(|shader| {
-                twins.get(&shader.full_hash).cloned().unwrap_or_else(|| shader.clone())
-            }).collect::<Vec<_>>())
+            shaders.iter().map(|s| twins.get(&s.full_hash).cloned()).collect::<Option<Vec<_>>>()
         })
         .flatten()
         .map(|b| Arc::new(make::Pending::twin(b, &host)));
