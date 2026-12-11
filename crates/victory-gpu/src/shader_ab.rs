@@ -10,6 +10,7 @@
 //! `VICTORY_AB=none:<seconds>` to flip the side (`none` changes nothing else); the frame lines name each frame's side
 //! as with any `VICTORY_AB` run (harness `vm-ab2.py`).
 //!
+//! `ATOMIC_UMAX` compares the per-wave 64-bit maximum reduction.
 //! `HALVES_GROUP_SKIP` compares the opened-skip lowering while keeping the rest of the half-wave settings fixed.
 //! `<changes>`: names separated by commas, each turning a translation switch on, or off with a leading `-`:
 //! `LEGACY_FCMP`, `GROUP_FENCE`, `LOOSE_MINMAX`, `LOOSE_MED3`, `SHADER_CLEAN` (every clean-up pass), `FAST_MATH`,
@@ -38,6 +39,7 @@ enum Change {
     FastFlush(bool),
     FastFirst(bool),
     HalvesGroupSkip(bool),
+    AtomicUmax(bool),
     NativeF16(bool),
     F16Host(bool),
     F16Lean(bool),
@@ -68,6 +70,7 @@ fn parse(text: &str) -> Result<Vec<Change>, String> {
             "FAST_FLUSH" => out.push(Change::FastFlush(on)),
             "HALVES_FAST_FIRST" => out.push(Change::FastFirst(on)),
             "HALVES_GROUP_SKIP" => out.push(Change::HalvesGroupSkip(on)),
+            "ATOMIC_UMAX" => out.push(Change::AtomicUmax(on)),
             "NATIVE_F16" => out.push(Change::NativeF16(on)),
             "F16_HOST" => out.push(Change::F16Host(on)),
             "F16_LEAN" => out.push(Change::F16Lean(on)),
@@ -118,6 +121,7 @@ fn apply(a: Options, changes: &[Change]) -> Options {
             Change::FastFlush(on) => b.fast_flush = on,
             Change::FastFirst(on) => b.halves_fast_first = on,
             Change::HalvesGroupSkip(on) => b.halves_group_skip = on,
+            Change::AtomicUmax(on) => b.atomic_umax = on,
             Change::NativeF16(on) => b.native_f16 = on,
             Change::F16Host(on) => b.f16_host = on,
             Change::F16Lean(on) => b.f16_lean = on,
@@ -191,9 +195,8 @@ fn program_list(raw: &str) -> Vec<String> {
 }
 
 /// Whether the program `hash` gets a side-B twin: every program, unless `VICTORY_SHADER_AB_PROGRAMS=<hash>,...`
-/// names some; then only those. A pipeline with any program left out keeps its one translation on both sides, so a
-/// change can be judged for a few programs while every other shader stays on its warm cache entry (a change made to
-/// every program translates the whole title again).
+/// names some; then only those get a changed translation. Other stages of a selected
+/// pipeline use their original translation, and other pipelines keep one translation.
 #[cfg(windows)]
 pub(crate) fn listed(hash: &str) -> bool {
     static LIST: OnceLock<Option<Vec<String>>> = OnceLock::new();
@@ -222,6 +225,15 @@ pub(crate) fn options(container: &[u8]) -> Options {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atomic_umax_twin_changes_only_its_option() {
+        let base = Options { atomic_locks: true, atomic_lock_rounds: true, ..Options::default() };
+        let enabled = apply(base, &parse("ATOMIC_UMAX").unwrap());
+        assert!(enabled.atomic_umax);
+        assert!(enabled.atomic_locks && enabled.atomic_lock_rounds);
+        assert_eq!(apply(enabled, &parse("-ATOMIC_UMAX").unwrap()), base);
+    }
 
     #[test]
     fn group_skip_twin_changes_only_the_group_skip_option() {
