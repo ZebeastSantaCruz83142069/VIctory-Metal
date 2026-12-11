@@ -494,22 +494,24 @@ fn evict_dead_targets(frame: u64) {
                 evicted.push((k, t));
             }
         }
-    }
-    if evicted.is_empty() {
-        return;
-    }
-    {
-        let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(bm) = by.as_mut() {
-            for (k, t) in &evicted {
-                if let Some(v) = bm.get_mut(&t.memory) {
-                    v.retain(|x| x != k);
-                    if v.is_empty() {
-                        bm.remove(&t.memory);
+        // Keep the map locked until its reverse index is updated. A texture
+        // inserted at the same key cannot then lose its new index entry.
+        if !evicted.is_empty() {
+            let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(bm) = by.as_mut() {
+                for (k, t) in &evicted {
+                    if let Some(v) = bm.get_mut(&t.memory) {
+                        v.retain(|x| x != k);
+                        if v.is_empty() {
+                            bm.remove(&t.memory);
+                        }
                     }
                 }
             }
         }
+    }
+    if evicted.is_empty() {
+        return;
     }
     let bytes: u64 = evicted.iter().map(|(_, t)| t.est_bytes).sum();
     if super::governor::over() > 0 {
@@ -740,6 +742,21 @@ pub(crate) fn evict_unused(frame: u64) {
                     }
                 }
             }
+            // Match texture insertion's TEXTURES then BY_MEMORY lock order.
+            // This keeps a replacement at the same key from being unindexed.
+            if !by_remove.is_empty() {
+                let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(bm) = by.as_mut() {
+                    for (mem, k) in &by_remove {
+                        if let Some(v) = bm.get_mut(mem) {
+                            v.retain(|x| x != k);
+                            if v.is_empty() {
+                                bm.remove(mem);
+                            }
+                        }
+                    }
+                }
+            }
         }
         let removed_bytes = if stats || sweep.is_some() {
             evicted.iter().map(|t| t.est_bytes).sum::<u64>()
@@ -757,19 +774,6 @@ pub(crate) fn evict_unused(frame: u64) {
             let m = ev.get_or_insert_with(HashMap::new);
             for (_, k) in &by_remove {
                 m.insert(*k, frame);
-            }
-        }
-        if !by_remove.is_empty() {
-            let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(bm) = by.as_mut() {
-                for (mem, k) in by_remove {
-                    if let Some(v) = bm.get_mut(&mem) {
-                        v.retain(|x| *x != k);
-                        if v.is_empty() {
-                            bm.remove(&mem);
-                        }
-                    }
-                }
             }
         }
         if for_target[0] > 0 {
