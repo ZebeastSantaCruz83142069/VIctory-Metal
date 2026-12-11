@@ -2722,13 +2722,16 @@ impl Drop for Resource {
                 crate::metal::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
             }
             if emptied && crate::metal::on() {
-                let has_placed = PLACED_TEXTURES
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
+                // texture_at takes PLACED_TEXTURES before registering in
+                // TEXTURES_AT. Hold both reads until cleanup has finished so
+                // a new owner cannot register and create a replacement here.
+                let placed = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
+                let textures = TEXTURES_AT.read().unwrap_or_else(|e| e.into_inner());
+                let has_placed = placed
                     .range((at, [0; 14])..=(at, [u32::MAX; 14]))
                     .next()
                     .is_some();
-                if !has_placed {
+                if !has_placed && !textures.contains_key(&at) {
                     crate::metal::texture::forget_at(at);
                 }
             }
