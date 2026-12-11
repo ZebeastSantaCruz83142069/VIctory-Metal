@@ -47,6 +47,8 @@
 //! `VICTORY_METAL_GOVERNOR_GB=<GiB>` names a lower budget for the run:
 //! the lower of it and the system's holds. For a
 //! run that is to behave as a Mac with less memory.
+//! `VICTORY_METAL_GOVERNOR_EVICT_AGE=<frames>` sets a shorter minimum age
+//! for unused textures when reclamation is needed to reach the target.
 //! `VICTORY_METAL_RESET_ROOM_MB=<MiB>` is the room a reset needs.
 //!
 //! One line a minute says the budget, the target, the use and what was let
@@ -173,6 +175,23 @@ pub(crate) fn target_now() -> u64 {
 /// look; 0 at or under it, before the first look, and with the governor off.
 pub(crate) fn over() -> u64 {
     figures().map_or(0, |f| f.over(GROWN.load(Relaxed)))
+}
+
+/// Shorter retention while reclaiming bytes toward the governor's target.
+/// Zero, an unset value and longer ages keep the regular retention.
+pub(crate) fn eviction_age(min_age: u64) -> u64 {
+    static AGE: OnceLock<Option<u64>> = OnceLock::new();
+    let configured = *AGE.get_or_init(|| {
+        let age = std::env::var("VICTORY_METAL_GOVERNOR_EVICT_AGE")
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&age| age > 0)?;
+        tracing::info!(age, "VICTORY_METAL_GOVERNOR_EVICT_AGE: minimum age for textures reclaimed toward the budget");
+        Some(age)
+    });
+    configured.map_or(min_age, |age| age.min(min_age))
 }
 
 /// A texture of `bytes` is made in the texture heaps: counted with the

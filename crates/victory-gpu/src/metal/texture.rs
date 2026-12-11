@@ -638,6 +638,7 @@ pub(crate) fn evict_unused(frame: u64) {
     }
     // With `VICTORY_METAL_EVICT=off` only the governor, when it asks, takes textures unused for 30 frames.
     let (total_high, min_age, unused_high) = limits.unwrap_or((u64::MAX, if over > 0 { 30 } else { u64::MAX }, u64::MAX));
+    let pressure_age = if over > 0 { super::governor::eviction_age(min_age) } else { min_age };
     let unused_low = unused_high / 4;
     let (live_b, unused_b, mut cands) = {
         let map = TEXTURES.read().unwrap_or_else(|e| e.into_inner());
@@ -656,7 +657,7 @@ pub(crate) fn evict_unused(frame: u64) {
             } else {
                 ub += t.est_bytes;
                 let lu = t.last_used.load(Ordering::Relaxed);
-                if frame.saturating_sub(lu) >= min_age {
+                if frame.saturating_sub(lu) >= pressure_age {
                     cands.push((lu, k, t.memory, t.est_bytes));
                 }
             }
@@ -719,16 +720,19 @@ pub(crate) fn evict_unused(frame: u64) {
                     if fixed_done && gone_b >= over {
                         break;
                     }
-                    let ok = m.get(&k).is_some_and(|t| {
-                        !t.target
-                            && t.live_slots.load(Ordering::Acquire) == 0
-                            && frame.saturating_sub(t.last_used.load(Ordering::Relaxed)) >= min_age
+                    let required_age = if gone_b < over { pressure_age } else { min_age };
+                    let age = m.get(&k).and_then(|t| {
+                        if t.target || t.live_slots.load(Ordering::Acquire) != 0 {
+                            return None;
+                        }
+                        let age = frame.saturating_sub(t.last_used.load(Ordering::Relaxed));
+                        (age >= required_age).then_some(age)
                     });
-                    if ok && let Some(t) = m.remove(&k) {
+                    if let Some(age) = age && let Some(t) = m.remove(&k) {
                         t.evicted.store(true, Ordering::Release);
                         rem_unused = rem_unused.saturating_sub(sz);
                         gone_b += sz;
-                        if fixed_done {
+                        if fixed_done || age < min_age {
                             for_target = [for_target[0] + 1, for_target[1] + sz];
                         }
                         by_remove.push((mem, k));
