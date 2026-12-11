@@ -8,6 +8,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
+mod coverage;
+pub(crate) use coverage::ReadyScopes;
+
 #[derive(Clone, Copy)]
 pub(crate) struct Region {
     start: u64,
@@ -47,6 +50,7 @@ struct Site {
     word: usize,
     region: Region,
     buffer: Buffer,
+    scope: Option<coverage::Resolve>,
 }
 
 #[derive(Clone, Copy)]
@@ -80,11 +84,19 @@ pub(crate) struct SegmentTrace {
 }
 
 impl SegmentTrace {
-    pub(crate) fn resolve(&mut self, word: usize, region: Region, object: usize, base: u64) {
+    pub(crate) fn resolve(
+        &mut self,
+        word: usize,
+        region: Region,
+        object: usize,
+        base: u64,
+        scope: Option<(u64, u32, u32)>,
+    ) {
         self.resolves.push(Site {
             word,
             region,
             buffer: Buffer { object, base },
+            scope: scope.map(|(heap, first, last)| coverage::Resolve { word, heap, first, last }),
         });
     }
 
@@ -125,6 +137,7 @@ struct Queued {
 struct Census {
     recent: VecDeque<Queued>,
     uses: [Counts; 4],
+    coverage: coverage::Counts,
     declared_read_maps: u64,
     expired_regions: u64,
     active_maps: HashMap<usize, usize>,
@@ -241,12 +254,17 @@ pub(crate) fn submitted(
     trace: Option<&SegmentTrace>,
     stream: &Stream,
     words: &[u64],
+    scopes: Option<&mut ReadyScopes>,
 ) {
     if batch == 0 {
         return;
     }
     let mut census = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
     census.expire(frame);
+    if let Some(scopes) = scopes {
+        let resolves = trace.into_iter().flat_map(|trace| trace.resolves.iter().filter_map(|site| site.scope));
+        census.coverage.add(scopes.segment(queue, recording, words, resolves));
+    }
     if census.recent.is_empty() && trace.is_none_or(|t| t.resolves.is_empty()) {
         return;
     }
@@ -321,10 +339,11 @@ pub(super) fn report(frame: u64, started_frame: u64) {
     if !on() {
         return;
     }
-    let (uses, declared_read_maps, expired_regions, mapped_resolves, mapped_queries, map_limit_hits) = {
+    let (uses, coverage, declared_read_maps, expired_regions, mapped_resolves, mapped_queries, map_limit_hits) = {
         let mut census = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
         (
             std::mem::take(&mut census.uses),
+            std::mem::take(&mut census.coverage),
             std::mem::take(&mut census.declared_read_maps),
             std::mem::take(&mut census.expired_regions),
             std::mem::take(&mut census.mapped_resolves),
@@ -362,4 +381,14 @@ pub(super) fn report(frame: u64, started_frame: u64) {
         persistent_cpu_reads = "unknown",
         "metal: guest visibility query Map census"
     );
+    if coverage.same_segment + coverage.earlier_segment + coverage.unmatched != 0 {
+        tracing::info!(
+            started_frame,
+            frame,
+            same_segment = coverage.same_segment,
+            earlier_segment_same_ready_chunk = coverage.earlier_segment,
+            unmatched = coverage.unmatched,
+            "metal: guest visibility resolve marker coverage"
+        );
+    }
 }

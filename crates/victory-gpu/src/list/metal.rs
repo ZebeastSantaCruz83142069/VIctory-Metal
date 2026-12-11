@@ -4841,7 +4841,7 @@ fn shadow_visibility_scope(this: This, heap: This, kind: u32, index: u32, begin:
     }
 }
 
-extern "system" fn resolve_queries(this: This, _heap: This, kind: u32, _first: u32, count: u32, buffer: This, offset: u64) {
+extern "system" fn resolve_queries(this: This, heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64) {
     let destination = crate::resource::buffer_bytes(buffer);
     crate::query::metal_census::resolve(kind, count, buffer, offset, destination);
     let Some((at, len)) = destination else { return };
@@ -4849,9 +4849,16 @@ extern "system" fn resolve_queries(this: This, _heap: This, kind: u32, _first: u
     if kind <= 1 && offset.is_multiple_of(8) && consumers::on()
         && let Some(region) = Region::buffer(at as u64, len, offset, u64::from(count) * 8)
     {
+        let scope = if kind == 0 && crate::query::shadow_visibility() {
+            count.checked_sub(1).and_then(|tail| first.checked_add(tail)).and_then(|last| {
+                crate::query::shadow_heap_id(heap, last).map(|id| (id, first, last))
+            })
+        } else {
+            None
+        };
         with_state(this, |r| {
             let word = r.current.stream.words().len();
-            r.current.query_trace.get_or_insert_with(Box::default).resolve(word, region, buffer as usize, at as u64);
+            r.current.query_trace.get_or_insert_with(Box::default).resolve(word, region, buffer as usize, at as u64, scope);
         });
     }
     // As the D3D12 path: occlusion counts pass (1 << 20), binary ones 1,

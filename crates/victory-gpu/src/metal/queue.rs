@@ -531,6 +531,8 @@ fn pump(s: &mut State) -> u32 {
     let submit_chunk = |items: Vec<(Arc<Segment>, bool)>| {
         use crate::query::metal_census::consumers as query_consumers;
         let query_batch = if query_consumers::on() { query_consumers::id() } else { 0 };
+        let mut query_scopes = (query_batch != 0 && crate::query::shadow_visibility())
+            .then(query_consumers::ReadyScopes::default);
         let may_borrow = items.len() == 1 && borrow_stream();
         let mut recorded = None;
         let mut batch_words: Vec<u64> = Vec::new();
@@ -546,12 +548,12 @@ fn pump(s: &mut State) -> u32 {
         // `VICTORY_METAL_PUMP_WRAP_CACHE`; dropped before `_building`.
         let _wrap_cache = super::memory::pump_wrap_cache().then(super::memory::WrapCacheGuard::enter);
         for (segment, need_barrier) in items {
-            let note_query_consumers = |words: &[u64]| {
+            let mut note_query_consumers = |words: &[u64]| {
                 if query_batch != 0 {
                     query_consumers::submitted(
                         query_batch, segment.query_recording,
                         segment.title_queue.load(Ordering::Relaxed), crate::frame::current(),
-                        segment.query_trace.as_deref(), &segment.stream, words,
+                        segment.query_trace.as_deref(), &segment.stream, words, query_scopes.as_mut(),
                     );
                 }
             };
