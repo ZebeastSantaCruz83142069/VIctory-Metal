@@ -5757,6 +5757,28 @@ enum {
     K_VISIBILITY_SCOPE = 46, // diagnostic: begin, recording, heap, index
 };
 
+// Permit mesh merging in CV-free scan ranges of a mixed submission.
+// Malformed streams conservatively retain the old non-merged path.
+static int cv_merge_scan_has_cv(const u64 *words, u64 size, u64 start, u64 ahead_end)
+{
+    if (start > size || ahead_end > size || (ahead_end && ahead_end < start)) return 1;
+    for (u64 at = start; at < size;) {
+        u64 header = words[at], kind = header & 0xffff, len = (header >> 16) & 0xffff;
+        if (ahead_end ? at >= ahead_end : (kind == K_END_PASS || kind == K_PASS)) return 0;
+        if (!len || len > size - at || (ahead_end && len > ahead_end - at)) return 1;
+        if (kind == K_MESH_CV) return 1;
+        at += len;
+    }
+    return ahead_end && ahead_end != size;
+}
+
+static int cv_merge_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("VICTORY_METAL_CV_MERGE"); on = e && strcmp(e, "1") == 0; }
+    return on;
+}
+
 // This experiment samples private visibility results. It does not service a
 // guest ResolveQueryData or use the sampling buffer to make any draw decision.
 #define SHADOW_VISIBILITY_LIMIT 512
@@ -9870,7 +9892,7 @@ static NTSTATUS submit(void *p)
             if (scratch) memset(scratch.contents, 0, 16);
             if (indirect) clamped_at = calloc(indirect, sizeof(u64));
             if (mmg_records && mmg_env()) atomic_fetch_add(&mmg_funnel[0], 1);
-            if (indirect && mmg_records && !cv_records && mmg_env()) {
+            if (indirect && mmg_records && (!cv_records || cv_merge_on()) && mmg_env()) {
                 atomic_fetch_add(&mmg_funnel[1], 1);
                 mmg_at = calloc(indirect, sizeof(u64));
                 mmg_runs = calloc(mmg_records / 2 + 1, sizeof(struct mmg_run));
@@ -10909,7 +10931,10 @@ static NTSTATUS submit(void *p)
                         dispatch_clamp_batch(compute, scratch, jobs_off, ji);
                         RESET_COMPUTE_CACHE();
                         // VICTORY_METAL_MESH_MERGE: the runs among the draws just clamped (mmg_env notes).
-                        id<MTLComputePipelineState> mmg_p = (mmg_at && mmg_runs && tlab_ptr && mmg_now()) ? mmg_prep_pipeline() : nil;
+                        int mmg_scan_safe = !cv_records || (cv_merge_on() &&
+                            !cv_merge_scan_has_cv(w, a->words, at + len, ahead_end));
+                        id<MTLComputePipelineState> mmg_p = (mmg_at && mmg_runs && tlab_ptr && mmg_now() && mmg_scan_safe)
+                            ? mmg_prep_pipeline() : nil;
                         if (mmg_p) {
                             atomic_fetch_add(&mmg_funnel[2], 1);
                             enum { MMG_JOBS = 512 };
