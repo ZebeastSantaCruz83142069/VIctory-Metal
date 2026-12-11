@@ -555,6 +555,7 @@ static int ab_dic_only;    // VICTORY_METAL_AB=<s>:dic: only VICTORY_METAL_DIREC
 static int ab_dsort_only;  // VICTORY_METAL_AB=<s>:depth_sort: only VICTORY_METAL_MESH_MERGE_DEPTH_SORT turns
 static int ab_depth_buckets_only;
 static int ab_cv_merge_only;  // Only the mixed CV and merge path turns.
+static _Atomic u64 cv_merge_allowed, cv_merge_excluded;
 static u64 ab_t0, ab_presents, ab_gpu0, ab_phase;
 static _Atomic u64 ab_gpu_ns;  // GPU time of the completed title command buffers (gpu_word is read and reset elsewhere)
 // VICTORY_METAL_NOBOUNDS_AB (defined below): ab_present reports its twin counts each phase.
@@ -601,6 +602,9 @@ static void ab_present(void)
             ab_phase, ab_state ? "on" : "off", secs, ab_presents, (double)ab_presents / secs,
             ab_presents ? (double)(g - ab_gpu0) / 1e6 / (double)ab_presents : 0.0,
             (double)wall.tv_sec + (double)wall.tv_usec / 1e6);
+    if (ab_cv_merge_only)
+        fprintf(stderr, "victory_metal: CV_MERGE_AB: %llu CV-free ranges, %llu ranges held back this phase\n",
+                atomic_exchange(&cv_merge_allowed, 0), atomic_exchange(&cv_merge_excluded, 0));
     if (nb_on())
         fprintf(stderr, "victory_metal: NOBOUNDS_AB: %llu twins made, %llu failed, %llu twin binds this phase\n",
                 atomic_load(&nb_made), atomic_load(&nb_failed), atomic_exchange(&nb_used, 0));
@@ -10935,6 +10939,9 @@ static NTSTATUS submit(void *p)
                         // VICTORY_METAL_MESH_MERGE: the runs among the draws just clamped (mmg_env notes).
                         int mmg_scan_safe = !cv_records || (cv_merge_on() &&
                             !cv_merge_scan_has_cv(w, a->words, at + len, ahead_end));
+                        if (ab_period() && ab_cv_merge_only && cv_records && mmg_at) {
+                            atomic_fetch_add(mmg_scan_safe ? &cv_merge_allowed : &cv_merge_excluded, 1);
+                        }
                         id<MTLComputePipelineState> mmg_p = (mmg_at && mmg_runs && tlab_ptr && mmg_now() && mmg_scan_safe)
                             ? mmg_prep_pipeline() : nil;
                         if (mmg_p) {
