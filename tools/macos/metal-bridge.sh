@@ -5799,11 +5799,14 @@ static void shadow_visibility_plan(struct visibility_plan *plan, const u64 *word
 {
     struct open_scope { u64 begin; const u64 *key; bool duplicate; } open[SHADOW_VISIBILITY_LIMIT];
     unsigned count = 0;
-    bool draining = false, over_capacity = false, invalid = false;
+    u64 segment = 0;
+    bool over_capacity = false, invalid = false;
     for (u64 at = 0; at < size;) {
         u64 kind = words[at] & 0xffff, len = (words[at] >> 16) & 0xffff;
         if (!len || len > size - at) { invalid = true; break; }
-        if (kind == K_DRAIN || kind == K_SPATIAL_UPSCALE || kind == K_TEMPORAL_UPSCALE) draining = true;
+        // The temporal scaler may commit part of the submission. The
+        // spatial scaler uses the current buffer's compute encoder.
+        if (kind == K_DRAIN || kind == K_TEMPORAL_UPSCALE) segment = at;
         if (kind == K_VISIBILITY_SCOPE) {
             const u64 *o = words + at + 1;
             if (len != 5 || o[0] > 1) { invalid = true; break; }
@@ -5821,6 +5824,7 @@ static void shadow_visibility_plan(struct visibility_plan *plan, const u64 *word
                     struct open_scope start = open[i];
                     open[i] = open[--count];
                     if (start.duplicate) plan->unpaired++;
+                    else if (start.begin < segment) plan->boundary++;
                     // Earliest finish gives the largest non-overlapping sample.
                     // Overlapping scopes cannot share Metal's active result slot.
                     else if (plan->selected && start.begin < plan->pairs[plan->selected - 1].end) plan->overlap++;
@@ -5831,21 +5835,24 @@ static void shadow_visibility_plan(struct visibility_plan *plan, const u64 *word
         at += len;
     }
     plan->unpaired += count;
-    if (invalid || draining || over_capacity) {
-        plan->selected = plan->overlap = plan->unpaired = 0;
+    if (invalid || over_capacity) {
+        plan->selected = plan->overlap = plan->unpaired = plan->boundary = 0;
         if (invalid) plan->invalid = plan->candidates;
-        else if (over_capacity) plan->capacity = plan->candidates;
-        else plan->boundary = plan->candidates;
+        else plan->capacity = plan->candidates;
     }
 }
 
+struct visibility_observation {
+    unsigned buffer_index;
+    unsigned char closed;
+};
+
 struct visibility_shadow {
-    unsigned requested, slots;
+    unsigned requested, slots, sealed;
     int active;
     bool started, split, drew_direct, other_draw_command;
     struct visibility_pair pairs[SHADOW_VISIBILITY_LIMIT];
-    unsigned char closed[SHADOW_VISIBILITY_LIMIT];
-    unsigned buffer_index[SHADOW_VISIBILITY_LIMIT];
+    struct visibility_observation observations[SHADOW_VISIBILITY_LIMIT];
 };
 
 static bool shadow_visibility_pass_needed(const struct visibility_shadow *state, const u64 *words, u64 size, u64 at)
@@ -5866,7 +5873,7 @@ static void shadow_visibility_start(struct visibility_shadow *state, id<MTLRende
 {
     if (state && state->active >= 0 && !state->split && !state->started && render && buffer_index >= 0) {
         [render setVisibilityResultMode:MTLVisibilityResultModeCounting offset:(NSUInteger)state->active * sizeof(u64)];
-        state->buffer_index[state->active] = (unsigned)buffer_index;
+        state->observations[state->active].buffer_index = (unsigned)buffer_index;
         state->started = true;
     }
 }
@@ -5886,7 +5893,7 @@ static void shadow_visibility_scope(struct visibility_shadow *state, id<MTLRende
         if (state->active < 0 || at != state->pairs[state->active].end) return;
         if (state->started && render) {
             [render setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
-            state->closed[state->active] = state->other_draw_command ? 3 : state->drew_direct ? 2 : 1;
+            state->observations[state->active].closed = state->other_draw_command ? 3 : state->drew_direct ? 2 : 1;
         }
         state->active = -1;
         state->started = false;
@@ -5945,28 +5952,42 @@ static void shadow_visibility_report(struct visibility_stats delta)
             result.overlap, result.unpaired, result.stray_end, result.boundary, result.capacity, result.invalid, result.allocation);
 }
 
-static void shadow_visibility_completed(struct visibility_shadow *state, NSArray<id<MTLBuffer>> *buffers, bool completed)
+// Own each segment's results on the physical buffer that wrote them.
+static void shadow_visibility_attach(struct visibility_shadow *state, NSArray<id<MTLBuffer>> *buffers,
+                                     id<MTLCommandBuffer> commands)
 {
-    struct visibility_stats result = { .candidates = state->requested };
-    if (completed) {
-        result.lost = state->requested - state->slots;
-        for (unsigned i = 0; i < state->slots; i++) {
-            if (!state->closed[i] || state->buffer_index[i] >= buffers.count) { result.lost++; continue; }
-            const u64 *values = (const u64 *)buffers[state->buffer_index[i]].contents;
-            result.completed++;
-            if (state->closed[i] == 1) result.without_draw++;
-            else if (state->closed[i] == 3) {
-                if (values[i] == 0) result.other_zero++;
-                else result.other_nonzero++;
+    unsigned first = state->sealed, count = state->slots - first;
+    state->sealed = state->slots;
+    if (!count && !buffers.count) return;
+    size_t bytes = count * sizeof(struct visibility_observation);
+    struct visibility_observation *observations = bytes ? malloc(bytes) : NULL;
+    if (observations) memcpy(observations, state->observations + first, bytes);
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        // Capture the array even if allocation failed. These resources are
+        // unretained by this command buffer.
+        (void)buffers;
+        if (!count) return;
+        struct visibility_stats result = { .candidates = count };
+        if (done.status == MTLCommandBufferStatusCompleted && observations) {
+            for (unsigned i = 0; i < count; i++) {
+                struct visibility_observation item = observations[i];
+                if (!item.closed || item.buffer_index >= buffers.count) { result.lost++; continue; }
+                const u64 *values = (const u64 *)buffers[item.buffer_index].contents;
+                result.completed++;
+                if (item.closed == 1) result.without_draw++;
+                else if (item.closed == 3) {
+                    if (values[first + i] == 0) result.other_zero++;
+                    else result.other_nonzero++;
+                }
+                else if (values[first + i] == 0) result.zero++;
+                else result.nonzero++;
             }
-            else if (values[i] == 0) result.zero++;
-            else result.nonzero++;
+        } else {
+            result.failed = count;
         }
-    } else {
-        result.failed = state->requested;
-    }
-    free(state);
-    shadow_visibility_report(result);
+        free(observations);
+        shadow_visibility_report(result);
+    }];
 }
 
 // VICTORY_METAL_MESH_MERGE=report (diagnostics, off by default): what the title's mesh ExecuteIndirects look like in the
@@ -9575,7 +9596,6 @@ static NTSTATUS submit(void *p)
                     visibility->active = -1;
                     visibility->requested = plan.selected;
                     memcpy(visibility->pairs, plan.pairs, plan.selected * sizeof *plan.pairs);
-                    visibility_buffers = [NSMutableArray new];
                 }
             }
             unsigned rejected = plan.candidates - (visibility ? plan.selected : 0);
@@ -9813,6 +9833,12 @@ static NTSTATUS submit(void *p)
             if (residency_dirty) { [residency commit]; if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; } \
             os_unfair_lock_unlock(&residency_lock); \
             id<MTLCommandBuffer> _pre_cb = commands; \
+            if (visibility) { \
+                shadow_visibility_attach(visibility, visibility_buffers, _pre_cb); \
+                visibility_buffers = nil; \
+                visibility_buffer_index = -1; \
+                if (visibility->active >= 0) visibility->split = true; \
+            } \
             [_pre_cb addCompletedHandler:^(id<MTLCommandBuffer> done) { \
                 atomic_fetch_sub(&cb_inflight, 1); atomic_store(&cb_last_done_ns, now_ns()); \
                 if (done.status == MTLCommandBufferStatusError && error_word) { atomic_fetch_add(error_word, 1); report_error(done, 0, nil); } \
@@ -11494,7 +11520,8 @@ static NTSTATUS submit(void *p)
                     // each measured encoder its own storage through completion.
                     NSUInteger bytes = visibility->requested * sizeof(u64);
                     id<MTLBuffer> private_result = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-                    if (private_result.contents && visibility_buffers) {
+                    if (private_result.contents) {
+                        if (!visibility_buffers) visibility_buffers = [NSMutableArray new];
                         memset(private_result.contents, 0, bytes);
                         visibility_buffer_index = (int)visibility_buffers.count;
                         [visibility_buffers addObject:private_result];
@@ -12206,7 +12233,8 @@ static NTSTATUS submit(void *p)
             a->bad = at;
             if (rt_scratch_serial_slot) *rt_scratch_serial_slot = 0;
             if (visibility) {
-                shadow_visibility_report((struct visibility_stats){ .candidates = visibility->requested, .failed = visibility->requested });
+                unsigned failed = visibility->requested - visibility->sealed;
+                if (failed) shadow_visibility_report((struct visibility_stats){ .candidates = failed, .failed = failed });
                 free(visibility);
             }
             pthread_mutex_unlock(&submit_lock);
@@ -12251,6 +12279,12 @@ static NTSTATUS submit(void *p)
         static int cb_log = -1;
         if (cb_log < 0) cb_log = commit_lines_on() && getenv("VICTORY_METAL_COMMIT_LOG") != NULL;
         double cb_log_at = cb_log ? tl_now() : 0;
+        if (visibility) {
+            shadow_visibility_attach(visibility, visibility_buffers, commands);
+            unsigned lost = visibility->requested - visibility->sealed;
+            if (lost) shadow_visibility_report((struct visibility_stats){ .candidates = lost, .lost = lost });
+            free(visibility);
+        }
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             hd_note(serial);  // in-order completion (VICTORY_METAL_DONE_ORDER)
             if (done_order_mode == 5) {  // a failed command buffer may not have reached its ring signal
@@ -12268,7 +12302,6 @@ static NTSTATUS submit(void *p)
             (void)tlab;
             (void)rt_scratch;
             (void)cb_retain;
-            if (visibility) shadow_visibility_completed(visibility, visibility_buffers, done.status == MTLCommandBufferStatusCompleted);
             if (gt_copy) {
                 if (done.status == MTLCommandBufferStatusCompleted) gt_account(gt_sb, gt_copy, gt_count);
                 free(gt_copy);
